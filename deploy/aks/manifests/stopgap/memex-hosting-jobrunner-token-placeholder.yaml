@@ -11,7 +11,7 @@
 #
 # What removes it: the root fix, a governed remedy that retires the live-only volume and mount. Once no
 # memex pod mounts the volume, delete this placeholder with DeleteClusterManifest and delete this file.
-# Evidence: https://control.systemorph.com/rbuergi/Feedback/memex-pending-pod-cause-jobrunner-token-20261111
+# Evidence: https://control.net.meshweaver.cloud/rbuergi/Feedback/memex-pending-pod-cause-jobrunner-token-20261111
 apiVersion: v1
 kind: Secret
 type: Opaque
@@ -23,4 +23,4 @@ metadata:
     hosting.meshweaver.io/stopgap: "memex-314"
   annotations:
     hosting.meshweaver.io/stopgap: "TEMPORARY empty placeholder; the live-only volume hosting-jobrunner-token must be retired, then this Secret deleted (Systemorph/Memex#314)"
-    hosting.meshweaver.io/evidence: "https://control.systemorph.com/rbuergi/Feedback/memex-pending-pod-cause-jobrunner-token-20261111"
+    hosting.meshweaver.io/evidence: "https://control.net.meshweaver.cloud/rbuergi/Feedback/memex-pending-pod-cause-jobrunner-token-20261111"
