@@ -4597,6 +4597,97 @@ OUT="$(SC_COLIMA=up sc env MEMEX_LOCAL_LIB=1 bash -c '. "$1"; cmd_update() { ech
 case "$RC:$OUT" in 1:*UPDATE*|1:*"applied — the portal"*) bad "a half-moved Mac is not applied" "$OUT" ;; 1:*"not applied — the move is unfinished"*) [ -f "$SCH/set-control.pending" ] && ok "a failed step: the half-moved layers are not applied, the pending marker stays, exit 1" || bad "marker kept on failed step" "$(ls "$SCH")" ;; *) bad "failed step apply" "rc=$RC $OUT" ;; esac
 rm -rf "$SC"
 
+echo "── tailnet DNS: a private-network name resolves inside the portal VM (CoreDNS forwards it to MagicDNS) ──"
+TD="$(mktemp -d)"; mkdir -p "$TD/stubs" "$TD/home/.memex-local"
+TDH="$TD/home/.memex-local"
+# dig answers from $TD/dns ("<host> <ip>" lines) and records the resolver it was asked
+cat > "$TD/stubs/dig" <<STUB
+#!/bin/bash
+srv=""; host=""
+for a in "\$@"; do case "\$a" in @*) srv="\${a#@}" ;; +*|A) ;; *) host="\$a" ;; esac; done
+echo "\$srv \$host" >> "$TD/dig.calls"
+awk -v h="\$host" '\$1 == h { print \$2 }' "$TD/dns" 2>/dev/null
+exit 0
+STUB
+# kubectl keeps the ConfigMap value in $TD/cm (absent = no key) and records every call
+cat > "$TD/stubs/kubectl" <<STUB
+#!/bin/bash
+echo "\$*" >> "$TD/kubectl.calls"
+case " \$* " in
+  *" get configmap "*) [ -f "$TD/cm" ] && cat "$TD/cm"; exit 0 ;;
+  *" create configmap "*) for a in "\$@"; do case "\$a" in --from-file=*) cp "\${a#*=memex-tailnet.server=}" "$TD/cm.pending" ;; esac; done; echo "kind: ConfigMap"; exit 0 ;;
+  *" apply -f - "*) cat >/dev/null; mv -f "$TD/cm.pending" "$TD/cm"; exit 0 ;;
+  *" patch configmap "*) rm -f "$TD/cm"; exit 0 ;;
+  *" exec "*) [ "\${TD_RESOLVES:-}" = 1 ]; exit \$? ;;
+  *) exit 0 ;;
+esac
+STUB
+chmod +x "$TD/stubs/dig" "$TD/stubs/kubectl"
+td() { env PATH="$TD/stubs:$STUBS:$PATH" HOME="$TD/home" MEMEX_LOCAL_HOME="$TDH" MEMEX_LOCAL_LIB=1 "$@"; }
+td_seed() {
+  printf 'config:\n  memex_portal:\n    Hosting__ControlInbox__Url: "https://control.net.example.test/api/hooks/Hosting/PlatformBuilds"\n' > "$TDH/fleet.yaml"
+  printf 'config:\n  memex_portal:\n    Hosting__ReportTo: "https://control.net.example.test"\n' > "$TDH/backlease.yaml"
+  printf 'control.net.example.test 100.70.1.2\ncontrol.example.test 20.1.2.3\n' > "$TD/dns"
+  rm -f "$TD/cm" "$TD/kubectl.calls" "$TD/dig.calls"
+}
+# the range
+R=""; for ip in 100.64.0.1 100.127.255.254 100.100.100.100; do td bash -c '. "$1"; is_tailnet_ip "$2"' _ "$CLI" "$ip" || R="$R $ip"; done
+for ip in 100.63.255.255 100.128.0.1 10.0.0.1 1.2.3.4 100. abc ''; do td bash -c '. "$1"; is_tailnet_ip "$2"' _ "$CLI" "$ip" && R="$R !$ip"; done
+[ -z "$R" ] && ok "is_tailnet_ip: 100.64.0.0/10 only (both edges), nothing else" || bad "is_tailnet_ip" "$R"
+# which names: only the one MagicDNS answers with a tailnet address, asked of MagicDNS itself
+td_seed
+OUT="$(td bash -c '. "$1"; tailnet_dns_names' _ "$CLI" 2>&1)"
+[ "$OUT" = control.net.example.test ] && grep -qx '100.100.100.100 control.net.example.test' "$TD/dig.calls" \
+  && ok "the private control name (fleet inbox + back-lease, deduplicated) is forwarded; asked of 100.100.100.100" || bad "names" "$OUT / $(cat "$TD/dig.calls" 2>/dev/null)"
+printf 'config:\n  memex_portal:\n    Hosting__ControlInbox__Url: "https://control.example.test/api/hooks/Hosting/PlatformBuilds"\n' > "$TDH/fleet.yaml"
+printf 'config:\n  memex_portal:\n    Hosting__ReportTo: "https://control.example.test"\n' > "$TDH/backlease.yaml"
+OUT="$(td bash -c '. "$1"; tailnet_dns_names' _ "$CLI" 2>&1)"
+[ -z "$OUT" ] && ok "a public name (MagicDNS answers a public address) is never forwarded" || bad "public name" "$OUT"
+OUT="$(td env MEMEX_TAILNET_DNS_ZONES='tailnet.example.test Bad_Zone' bash -c '. "$1"; tailnet_dns_names' _ "$CLI" 2>/dev/null)"
+[ "$OUT" = tailnet.example.test ] && ok "a declared zone is forwarded; an invalid one is ignored" || bad "declared zones" "$OUT"
+td_seed
+OUT="$(td env MEMEX_TAILNET_DNS_ZONES=none bash -c '. "$1"; tailnet_dns_names' _ "$CLI" 2>&1)"
+[ -z "$OUT" ] && ok "MEMEX_TAILNET_DNS_ZONES=none turns the forward off" || bad "none" "$OUT"
+# MagicDNS answering nothing (tailscaled down) proves nothing: no forward
+printf '' > "$TD/dns"
+OUT="$(td bash -c '. "$1"; tailnet_dns_names; echo "rc=$?"' _ "$CLI" 2>&1)"
+[ "$OUT" = "rc=0" ] && ok "MagicDNS answering nothing: no name, and no abort under set -e" || bad "no answer" "$OUT"
+# apply: writes the server block, restarts CoreDNS; a second apply changes nothing; a move back removes it
+td_seed
+OUT="$(td bash -c '. "$1"; tailnet_dns_apply; echo "rc=$?"' _ "$CLI" 2>&1)"
+grep -qx 'control.net.example.test:53 {' "$TD/cm" && grep -qx '    forward . 100.100.100.100' "$TD/cm" && grep -q 'rollout restart deploy/coredns' "$TD/kubectl.calls" \
+  && grep -q -- '-n kube-system create configmap coredns-custom' "$TD/kubectl.calls" && case "$OUT" in *"rc=0"*) true ;; *) false ;; esac \
+  && ok "apply: kube-system/coredns-custom carries a server block forwarding the private name to MagicDNS, and CoreDNS restarts" || bad "apply" "$OUT / $(cat "$TD/cm" 2>/dev/null) / $(cat "$TD/kubectl.calls")"
+: > "$TD/kubectl.calls"
+OUT="$(td bash -c '. "$1"; tailnet_dns_apply' _ "$CLI" 2>&1)"
+! grep -q 'rollout\|create\|patch' "$TD/kubectl.calls" && case "$OUT" in *unchanged*) true ;; *) false ;; esac \
+  && ok "a second apply is idempotent: no write, no CoreDNS restart" || bad "idempotent" "$OUT / $(cat "$TD/kubectl.calls")"
+printf 'control.net.example.test 20.1.2.3\n' > "$TD/dns"; : > "$TD/kubectl.calls"
+OUT="$(td bash -c '. "$1"; tailnet_dns_apply' _ "$CLI" 2>&1)"
+[ ! -f "$TD/cm" ] && grep -q 'patch configmap coredns-custom --type=json' "$TD/kubectl.calls" && grep -q 'rollout restart deploy/coredns' "$TD/kubectl.calls" \
+  && ok "a Mac whose names are public again: our key is removed (a json patch of that key only) and CoreDNS restarts" || bad "removal" "$OUT / $(cat "$TD/kubectl.calls")"
+# a cluster that refuses the write is a warning, never an abort of the deploy that follows
+td_seed
+OUT="$(env PATH="$TD/stubs:$STUBS:$PATH" HOME="$TD/home" MEMEX_LOCAL_HOME="$TDH" MEMEX_LOCAL_LIB=1 bash -c '. "$1"; kubectl() { case " $* " in *" get "*) return 0 ;; esac; return 1; }; tailnet_dns_apply; echo "rc=$?"' _ "$CLI" 2>&1)"
+case "$OUT" in *"could not write kube-system/coredns-custom"*"rc=0"*) ok "a refused write warns and lets the deploy continue" ;; *) bad "refused write" "$OUT" ;; esac
+# doctor: declared + resolving is green; not declared is red with the remedy
+td_seed
+OUT="$(td bash -c '. "$1"; tailnet_dns_report' _ "$CLI" 2>&1)"
+case "$OUT" in *"NOT told to resolve it"*"remedy: memex-local update --skip-image"*) ok "doctor: a private name with no forward is red, naming the remedy" ;; *) bad "doctor red" "$OUT" ;; esac
+td bash -c '. "$1"; tailnet_dns_apply' _ "$CLI" >/dev/null 2>&1
+OUT="$(td env TD_RESOLVES=1 bash -c '. "$1"; tailnet_dns_report' _ "$CLI" 2>&1)"
+case "$OUT" in *"the portal resolves control.net.example.test"*) ok "doctor: declared and resolved from inside the portal pod is green" ;; *) bad "doctor green" "$OUT" ;; esac
+OUT="$(td bash -c '. "$1"; tailnet_dns_report' _ "$CLI" 2>&1)"
+case "$OUT" in *"declared but the portal does not resolve it"*) ok "doctor: declared but unresolved in the pod is red (the route to MagicDNS is the next suspect)" ;; *) bad "doctor unresolved" "$OUT" ;; esac
+# wiring: up and update (and so set-control, which applies with update --skip-image) declare it BEFORE the deploy
+for fn in cmd_up cmd_update; do
+  B="$(fn_body "$fn")"
+  a="$(grep -n 'tailnet_dns_apply' <<<"$B" | head -1 | cut -d: -f1)"; h="$(grep -n '^  helm_deploy' <<<"$B" | head -1 | cut -d: -f1)"
+  [ -n "$a" ] && [ -n "$h" ] && [ "$a" -lt "$h" ] && ok "$fn declares the tailnet forward before helm_deploy" || bad "$fn wiring" "apply=$a deploy=$h"
+done
+grep -q 'tailnet_dns_report' <<<"$(fn_body cmd_doctor)" && ok "memex-local doctor reports the tailnet forward" || bad "doctor wiring" ""
+rm -rf "$TD"
+
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

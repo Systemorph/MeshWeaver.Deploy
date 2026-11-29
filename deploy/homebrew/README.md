@@ -359,6 +359,20 @@ device bootstrap runs it when the managed `ControlUrl` changes (`deploy/macos/in
 owner's opt-in patterns (`AcceptJobsFrom` / `AcceptTokensFrom`) are not touched — the new name must already be
 admitted there.
 
+**A private control name resolves inside the VM too.** The Mac resolves a private-network name through tailscaled's
+MagicDNS resolver (100.100.100.100); the portal resolves through k3s CoreDNS inside the Colima VM, which knows nothing
+of the tailnet — so before this, a Mac moved to control's private name logged `Name or service not known` from the
+back-lease heartbeat on every beat while the Mac itself reached control. Every `up` and `update` (so also set-control's
+apply) now asks MagicDNS for each host this install reports to (fleet control inbox, back-lease `ReportTo`, registry,
+a pending set-control origin); each one MagicDNS answers with a 100.64.0.0/10 address gets a CoreDNS server block in
+`kube-system/coredns-custom` (key `memex-tailnet.server`) that forwards exactly that name to 100.100.100.100, and
+CoreDNS restarts when the block changed. A public name is never forwarded; a name that is public again has its block
+removed. `MEMEX_TAILNET_DNS_ZONES` adds declared zones (space-separated; `none` turns it off). `memex-local doctor`
+says, per private name, whether the forward is declared and whether the portal pod resolves it (`getent hosts`). The
+forward relies on the VM's packets to 100.100.100.100 leaving through the Mac's network stack into the tailnet
+interface — the same route the portal's connection to the resolved address takes; doctor's in-pod check is what
+proves it on a given Mac.
+
 **Kubelet's root lives on the VM's data disk.** A Colima VM has a ~19 GiB root disk and a large data disk
 at `/var/lib/rancher`. k3s puts kubelet's root (its "nodefs", what the node — and the Hosting heartbeat's
 `vm.diskFreeGi` — reports as its disk) on the root disk unless told otherwise, and control's placement
