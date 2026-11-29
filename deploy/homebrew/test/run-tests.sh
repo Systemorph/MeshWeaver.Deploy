@@ -4578,7 +4578,7 @@ OUT="$(SC_COLIMA=up sc env MEMEX_LOCAL_LIB=1 bash -c '. "$1"; cmd_update() { ret
 [ "$RC" = 1 ] && [ -f "$SCH/set-control.pending" ] && ok "a failed re-apply fails the command and keeps the pending marker" || bad "failed apply" "rc=$RC $OUT"
 # refusals: http://, a path, upper case, not joined
 sc_seed; cp "$SCH/fleet.yaml" "$SC/fleet.before"
-for u in http://control.net.example.test https://control.net.example.test/api https://Control.Net.example.test 'https://control.net.example.test?x=1' https://user@control.net.example.test; do
+for u in http://control.net.example.test https://control.net.example.test/api https://Control.Net.example.test 'https://control.net.example.test?x=1' https://user@control.net.example.test https://control.net.example.test:; do
   OUT="$(sc "$CLI" fleet set-control "$u" --no-apply 2>&1)"; RC=$?
   if [ "$RC" != 0 ] && cmp -s "$SC/fleet.before" "$SCH/fleet.yaml" && [ ! -e "$SCH/set-control.pending" ]; then ok "set-control refuses '$u' and changes nothing"; else bad "set-control refuses '$u'" "rc=$RC $OUT"; fi
 done
@@ -4591,6 +4591,10 @@ case "$RC:$OUT" in 0:*) bad "set-control on an unjoined Mac is refused" "exited 
 sc_seed; printf 'not a plist' > "$SC/home/Library/LaunchAgents/com.memex.local.buildhost-follow.build.plist"
 OUT="$(sc "$CLI" fleet set-control https://control.net.example.test --no-apply 2>&1)"; RC=$?
 [ "$RC" = 1 ] && grep -q 'Url: "https://control.example.test/' "$SCH/fleet.yaml" && ok "a follow-agent step that fails keeps the fleet layer on the old origin (retried) and fails the command" || bad "agent failure ordering" "rc=$RC $OUT / $(cat "$SCH/fleet.yaml")"
+# …and with a step failed the half-moved layers are NOT applied: no update, the pending marker kept, no success line (review on #443)
+sc_seed; printf 'not a plist' > "$SC/home/Library/LaunchAgents/com.memex.local.buildhost-follow.build.plist"
+OUT="$(SC_COLIMA=up sc env MEMEX_LOCAL_LIB=1 bash -c '. "$1"; cmd_update() { echo "UPDATE $*"; }; fleet_set_control https://control.net.example.test yes' _ "$CLI" 2>&1)"; RC=$?
+case "$RC:$OUT" in 1:*UPDATE*|1:*"applied — the portal"*) bad "a half-moved Mac is not applied" "$OUT" ;; 1:*"not applied — the move is unfinished"*) [ -f "$SCH/set-control.pending" ] && ok "a failed step: the half-moved layers are not applied, the pending marker stays, exit 1" || bad "marker kept on failed step" "$(ls "$SCH")" ;; *) bad "failed step apply" "rc=$RC $OUT" ;; esac
 rm -rf "$SC"
 
 echo

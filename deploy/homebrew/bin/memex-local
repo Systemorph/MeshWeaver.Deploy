@@ -3096,8 +3096,8 @@ control_origin_arg() {
     || die "fleet set-control: '$name' is not a host name (lower-case letters, digits, dashes and dots)"
   case ".$name." in *..*|*.-*|*-.*) die "fleet set-control: '$name' is not a host name (an empty label, or one that starts or ends with a dash)" ;; esac
   case "$name" in *.*) ;; *) die "fleet set-control: '$name' is not a fully qualified host name (no dot)" ;; esac
-  if [ -n "$port" ]; then
-    case "$port" in *[!0-9]*) die "fleet set-control: the port must be a number (got '$port')" ;; esac
+  if [ "$name" != "$host" ]; then
+    case "$port" in ''|*[!0123456789]*) die "fleet set-control: the port must be a number (got '$port')" ;; esac
     [ "${#port}" -le 5 ] || die "fleet set-control: the port must be a number (got '$port')"
   fi
   printf '%s' "$u"
@@ -3175,6 +3175,11 @@ fleet_set_control() {
     return "$rc"
   fi
   [ -f "$CONTROL_PENDING_FILE" ] || return "$rc"
+  # a step above failed: the fleet layer still names the OLD origin, so an apply now would restart the portal half-moved —
+  # nothing is applied, the pending marker stays, and the next run finishes the move and applies it once
+  if [ "$rc" != 0 ]; then
+    warn "not applied — the move is unfinished (above); the next 'memex-local fleet set-control $want' finishes and applies it"; return "$rc"
+  fi
   [ "$changed" = 1 ] || info "the layers already name $want, but their apply did not finish — applying now"
   if [ "$apply" != yes ]; then
     info "not applied (--no-apply) — the next 'memex-local fleet set-control $want' or 'memex-local update --skip-image' renders it"; return "$rc"

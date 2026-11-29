@@ -536,7 +536,9 @@ def set_control(profile: str, origin: str, sh: Runner, home: Optional[str] = Non
     """Re-points the installed agent at another control ORIGIN, keeping the path of its `--api` (a moved control
     instance — `memex-local fleet set-control`). Rewrites ONLY that argument of the agent's plist and reloads it the way
     --install does (bootout, bootstrap; RunAtLoad runs a pass at once, which moves the release's apiUrl — api_moved).
-    (exit, line): 0 = already there / no agent, 10 = re-pointed, 1 = refused or failed (nothing changed)."""
+    (exit, line): 0 = already there / no agent, 10 = re-pointed, 1 = refused or failed — nothing changed, EXCEPT when only
+    the reload failed: the plist then already names the new URL (the line says so) and the agent may be unloaded until
+    launchd loads it again (the next login, or a re-run of --install)."""
     origin = origin.rstrip("/")
     if not ORIGIN.match(origin):
         return 1, f"follow-set: refused — {origin!r} is not an https origin with a lower-case host and no path"
@@ -744,6 +746,32 @@ def self_test() -> int:
         for bad in ("http://control.new.example", "https://control.new.example/api", "https://Control.New.example", "https://u@control.new.example"):
             rc, line = set_control("build", bad, fake, home)
             check(f"set-control: {bad!r} is refused", rc == 1 and "refused" in line, (rc, line))
+        # the AGENT route (a full upgrade with the staged Mac values): the estate keeps every key, apiUrl moved or not
+        ag = os.path.join(t, "agent")
+        os.makedirs(ag)
+        open(os.path.join(ag, VALUES_FILE), "w").close()
+
+        class EstateHelm(ApiHelm):
+            def __call__(self, cmd: list) -> "tuple[int, str]":
+                if cmd[:3] == ["helm", "get", "values"]:
+                    self.calls.append(cmd)
+                    return 0, json.dumps({"buildHosts": {"mac": self.values, "apiUrl": self.api, "runnerRepository": "cr.example/r"}})
+                return super().__call__(cmd)
+
+        h = EstateHelm(old, "https://ops.example/api/builds")
+        follow_once(NEW, "latest", "build-host-mac", "build-mac", "colima-build", chart, "mac", control(good), h, agent=ag)
+        est = read_json(os.path.join(ag, "estate-values.json"))
+        check("api (agent route): a FULL upgrade carries the moved apiUrl and keeps the other estate keys",
+              h.upgrades() and "--reuse-values" not in h.upgrades()[0]
+              and est == {"buildHosts": {"apiUrl": NEW, "runnerRepository": "cr.example/r"}}, (est, h.upgrades()))
+        h = EstateHelm(old, NEW)
+        follow_once(NEW, "latest", "build-host-mac", "build-mac", "colima-build", chart, "mac", control(good), h, agent=ag)
+        est = read_json(os.path.join(ag, "estate-values.json"))
+        check("api (agent route): an UNCHANGED apiUrl survives a full upgrade (never dropped)",
+              est == {"buildHosts": {"apiUrl": NEW, "runnerRepository": "cr.example/r"}}, est)
+        check("api: estate_values always carries a buildHosts mapping (the override never meets a KeyError)",
+              estate_values({}) == {"buildHosts": {}}, estate_values({}))
+
         rc, line = set_control("lab", "https://control.new.example", fake, home)
         check("set-control: no agent installed → nothing to re-point (exit 0)", rc == 0 and "no follow agent" in line, (rc, line))
 
