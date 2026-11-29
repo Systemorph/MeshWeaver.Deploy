@@ -4527,6 +4527,72 @@ grep -q 'fleet_steer yes ||' <<<"$(sed -n '/^cmd_fleet() {/,/^}/p' "$CLI")" && o
 grep -q 'MEMEX_AUTOUPDATE_IMAGE=0 cmd_update --skip-image' <<<"$(fn_body fleet_steer)" && ok "the steer re-apply pulls no image (the portal's own self-updater moves it, on the declared line)" || bad "steer skip image" ""
 rm -rf "$FS"
 
+echo "── fleet set-control: a joined Mac moves to a new control URL, every stored copy, no re-join ──"
+SC="$(mktemp -d)"; mkdir -p "$SC/stubs" "$SC/home/.memex-local/enrol/buildhost" "$SC/home/Library/LaunchAgents"
+# launchctl records its calls; colima answers "not running" unless SC_COLIMA=up (the apply is exercised with cmd_update stubbed)
+printf '#!/bin/bash\necho "$*" >> "%s/launchctl.calls"\nexit 0\n' "$SC" > "$SC/stubs/launchctl"
+printf '#!/bin/bash\n[ "${SC_COLIMA:-}" = up ]\n' > "$SC/stubs/colima"
+chmod +x "$SC/stubs/launchctl" "$SC/stubs/colima"
+SCH="$SC/home/.memex-local"
+sc_seed() {
+  printf 'config:\n  memex_portal:\n    Hosting__Deployment: "studio-2"\n    Hosting__ControlInbox__Url: "https://control.example.test/api/hooks/Hosting/PlatformBuilds"\nsecrets:\n  memex_portal:\n    Hosting__ModuleReportSecret: "m-secret-value"\n    Hosting__ControlInbox__Secret: "c-secret-value"\n' > "$SCH/fleet.yaml"
+  printf 'config:\n  memex_portal:\n    Hosting__Deployment: "studio-2"\n    Hosting__ReportTo: "https://control.example.test"\n    Hosting__BackLease__Enabled: "true"\n    Hosting__BackLease__Accept__Jobs__From: "control.example.test"\n' > "$SCH/backlease.yaml"
+  chmod 600 "$SCH/fleet.yaml" "$SCH/backlease.yaml"
+  printf 'https://control.example.test/api/builds' > "$SCH/enrol/buildhost/api"
+  printf 'w-token' > "$SCH/enrol/buildhost/worker"
+  python3 -c 'import plistlib,sys; plistlib.dump({"Label": "com.memex.local.buildhost-follow.build", "ProgramArguments": ["/usr/bin/python3", "/x/follow-set.py", "--once", "--profile", "build", "--follow", "latest", "--api", "https://control.example.test/api/builds", "--chart", "/x/helm"], "StartInterval": 300}, open(sys.argv[1], "wb"))' \
+    "$SC/home/Library/LaunchAgents/com.memex.local.buildhost-follow.build.plist"
+  rm -f "$SCH/set-control.pending" "$SC/launchctl.calls"
+}
+sc() { env PATH="$SC/stubs:$STUBS:$PATH" HOME="$SC/home" MEMEX_LOCAL_HOME="$SCH" "$@"; }
+sc_seed
+cp "$SCH/fleet.yaml" "$SC/fleet.before"; cp "$SCH/backlease.yaml" "$SC/backlease.before"
+OUT="$(sc "$CLI" fleet set-control https://control.net.example.test --no-apply 2>&1)"; RC=$?
+api_of() { python3 -c 'import plistlib,sys; a=plistlib.load(open(sys.argv[1],"rb"))["ProgramArguments"]; print(a[a.index("--api")+1])' "$SC/home/Library/LaunchAgents/com.memex.local.buildhost-follow.build.plist"; }
+[ "$RC" = 0 ] \
+  && grep -qx '    Hosting__ControlInbox__Url: "https://control.net.example.test/api/hooks/Hosting/PlatformBuilds"' "$SCH/fleet.yaml" \
+  && grep -qx '    Hosting__ReportTo: "https://control.net.example.test"' "$SCH/backlease.yaml" \
+  && [ "$(cat "$SCH/enrol/buildhost/api")" = https://control.net.example.test/api/builds ] \
+  && [ "$(api_of)" = https://control.net.example.test/api/builds ] \
+  && ok "set-control rewrites every stored copy, each keeping its path (fleet inbox, back-lease ReportTo, kept build api, follow agent --api)" \
+  || bad "set-control rewrites" "rc=$RC $OUT / $(cat "$SCH/fleet.yaml" "$SCH/backlease.yaml" "$SCH/enrol/buildhost/api") / $(api_of)"
+[ "$(diff "$SC/fleet.before" "$SCH/fleet.yaml" | grep -c '^[<>]')" = 2 ] && [ "$(diff "$SC/backlease.before" "$SCH/backlease.yaml" | grep -c '^[<>]')" = 2 ] \
+  && grep -q 'Hosting__ModuleReportSecret: "m-secret-value"' "$SCH/fleet.yaml" && grep -q 'Hosting__ControlInbox__Secret: "c-secret-value"' "$SCH/fleet.yaml" \
+  && grep -q 'Accept__Jobs__From: "control.example.test"' "$SCH/backlease.yaml" && [ "$(cat "$SCH/enrol/buildhost/worker")" = w-token ] \
+  && ok "…and nothing else: one line per layer changed, both secrets, the opt-in and the kept tokens untouched" || bad "set-control touched more" "$(diff "$SC/fleet.before" "$SCH/fleet.yaml"; diff "$SC/backlease.before" "$SCH/backlease.yaml")"
+[ "$(ls -l "$SCH/fleet.yaml" | cut -c1-10)" = "-rw-------" ] && [ "$(ls -l "$SCH/backlease.yaml" | cut -c1-10)" = "-rw-------" ] \
+  && ok "…both layers stay 0600" || bad "layer modes" "$(ls -l "$SCH")"
+grep -q 'bootout' "$SC/launchctl.calls" 2>/dev/null && grep -q 'bootstrap' "$SC/launchctl.calls" && ok "…the follow agent is reloaded (bootout, bootstrap)" || bad "agent reload" "$(cat "$SC/launchctl.calls" 2>/dev/null)"
+case "$OUT" in *"Hosting__ControlInbox__Url https://control.example.test/api/hooks/Hosting/PlatformBuilds -> https://control.net.example.test/api/hooks/Hosting/PlatformBuilds"*"not applied (--no-apply)"*) ok "…it prints what it changed, and --no-apply says it did not apply" ;; *) bad "set-control output" "$OUT" ;; esac
+case "$OUT" in *secret-value*|*w-token*) bad "set-control prints no secret" "$OUT" ;; *) ok "…and prints no secret" ;; esac
+[ "$(cat "$SCH/set-control.pending" 2>/dev/null)" = https://control.net.example.test ] && ok "…an apply not done yet is recorded (set-control.pending)" || bad "pending marker" "$(ls "$SCH")"
+# the apply: `update --skip-image` (as fleet steer), the pending marker cleared only once it succeeded
+OUT="$(SC_COLIMA=up sc env MEMEX_LOCAL_LIB=1 bash -c '. "$1"; cmd_update() { echo "UPDATE $*"; }; fleet_set_control https://control.net.example.test yes' _ "$CLI" 2>&1)"; RC=$?
+case "$RC:$OUT" in 0:*"apply did not finish — applying now"*"UPDATE --skip-image"*"applied"*) [ ! -e "$SCH/set-control.pending" ] && ok "a second run with the apply pending applies it (update --skip-image) and clears the marker" || bad "pending cleared" "$(ls "$SCH")" ;; *) bad "pending apply" "rc=$RC $OUT" ;; esac
+: > "$SC/launchctl.calls"; cp "$SCH/fleet.yaml" "$SC/fleet.after"
+OUT="$(SC_COLIMA=up sc env MEMEX_LOCAL_LIB=1 bash -c '. "$1"; cmd_update() { echo "UPDATE $*"; }; fleet_set_control https://control.net.example.test yes' _ "$CLI" 2>&1)"; RC=$?
+case "$RC:$OUT" in 0:*"already points at https://control.net.example.test — nothing changed"*) case "$OUT" in *UPDATE*) bad "an idempotent run re-applies nothing" "$OUT" ;; *) cmp -s "$SC/fleet.after" "$SCH/fleet.yaml" && [ ! -s "$SC/launchctl.calls" ] && ok "idempotent: a second run says so and changes, reloads and applies nothing" || bad "idempotent run changed" "$(cat "$SC/launchctl.calls")" ;; esac ;; *) bad "idempotent run" "rc=$RC $OUT" ;; esac
+# a failed apply keeps the marker (the next run — or the device bootstrap — applies again)
+sc_seed
+OUT="$(SC_COLIMA=up sc env MEMEX_LOCAL_LIB=1 bash -c '. "$1"; cmd_update() { return 1; }; fleet_set_control https://control.net.example.test yes' _ "$CLI" 2>&1)"; RC=$?
+[ "$RC" = 1 ] && [ -f "$SCH/set-control.pending" ] && ok "a failed re-apply fails the command and keeps the pending marker" || bad "failed apply" "rc=$RC $OUT"
+# refusals: http://, a path, upper case, not joined
+sc_seed; cp "$SCH/fleet.yaml" "$SC/fleet.before"
+for u in http://control.net.example.test https://control.net.example.test/api https://Control.Net.example.test 'https://control.net.example.test?x=1' https://user@control.net.example.test; do
+  OUT="$(sc "$CLI" fleet set-control "$u" --no-apply 2>&1)"; RC=$?
+  if [ "$RC" != 0 ] && cmp -s "$SC/fleet.before" "$SCH/fleet.yaml" && [ ! -e "$SCH/set-control.pending" ]; then ok "set-control refuses '$u' and changes nothing"; else bad "set-control refuses '$u'" "rc=$RC $OUT"; fi
+done
+OUT="$(sc "$CLI" fleet set-control http://control.net.example.test 2>&1)"; case "$OUT" in *"must be https://"*) ok "…naming the rule (https)" ;; *) bad "https rule named" "$OUT" ;; esac
+OUT="$(sc "$CLI" fleet set-control https://control.net.example.test/api 2>&1)"; case "$OUT" in *"ORIGIN only"*) ok "…naming the rule (origin only, paths are kept)" ;; *) bad "origin rule named" "$OUT" ;; esac
+rm -f "$SCH/fleet.yaml"
+OUT="$(sc "$CLI" fleet set-control https://control.net.example.test --no-apply 2>&1)"; RC=$?
+case "$RC:$OUT" in 0:*) bad "set-control on an unjoined Mac is refused" "exited 0: $OUT" ;; *"has not joined the fleet"*) grep -q 'control.example.test"$' "$SCH/backlease.yaml" && ok "set-control on a Mac that has not joined is REFUSED, touching nothing (not even the back-lease layer)" || bad "unjoined touched backlease" "$(cat "$SCH/backlease.yaml")" ;; *) bad "unjoined refusal" "rc=$RC $OUT" ;; esac
+# a failing follow agent step leaves the fleet layer (the origin the bootstrap compares) on the OLD origin, so it is retried
+sc_seed; printf 'not a plist' > "$SC/home/Library/LaunchAgents/com.memex.local.buildhost-follow.build.plist"
+OUT="$(sc "$CLI" fleet set-control https://control.net.example.test --no-apply 2>&1)"; RC=$?
+[ "$RC" = 1 ] && grep -q 'Url: "https://control.example.test/' "$SCH/fleet.yaml" && ok "a follow-agent step that fails keeps the fleet layer on the old origin (retried) and fails the command" || bad "agent failure ordering" "rc=$RC $OUT / $(cat "$SCH/fleet.yaml")"
+rm -rf "$SC"
+
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

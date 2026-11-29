@@ -933,6 +933,9 @@ OUT="$(env FLEET_BOOTSTRAP_LIB=1 FLEET_BOOTSTRAP_DRY_RUN=1 FLEET_BREW_PREFIX="$R
 case "$OUT" in *"predates the sign-in hand-over — upgrading it from the tap"*) ok "a memex-local that predates the sign-in hand-over is upgraded from the tap" ;; *) bad "memex-local upgrade" "$OUT" ;; esac
 printf '#!/bin/bash\n# FLEET_SIGNIN_HANDOVER\n' > "$RS/brewx/opt/memex-local/libexec/memex-local"
 OUT="$(env FLEET_BOOTSTRAP_LIB=1 FLEET_BOOTSTRAP_DRY_RUN=1 FLEET_BREW_PREFIX="$RS/brewx" FLEET_LOG_DIR="$RS/log" bash -c '. "$0"; step_tools jroe' "$FB" 2>&1)"
+case "$OUT" in *"predates 'fleet set-control'"*"upgrading it from the tap"*) ok "a memex-local without 'fleet set-control' is upgraded from the tap (a moved ControlUrl needs it — 1.15.0)" ;; *) bad "set-control upgrade" "$OUT" ;; esac
+printf '#!/bin/bash\n# FLEET_SIGNIN_HANDOVER\nfleet_set_control() { :; }\n' > "$RS/brewx/opt/memex-local/libexec/memex-local"
+OUT="$(env FLEET_BOOTSTRAP_LIB=1 FLEET_BOOTSTRAP_DRY_RUN=1 FLEET_BREW_PREFIX="$RS/brewx" FLEET_LOG_DIR="$RS/log" bash -c '. "$0"; step_tools jroe' "$FB" 2>&1)"
 case "$OUT" in *"tools: all present"*) case "$OUT" in *upgrade*) bad "a current memex-local is not upgraded" "$OUT" ;; *) ok "…and a current one is left alone" ;; esac ;; *) bad "current memex-local" "$OUT" ;; esac
 # 7. the readings: world-readable, no secrets
 [ "$(stat -f%Lp "$RS/st/join")" = 644 ] && ! grep -rqiE 'secret|password|token=[^<]' "$RS/st" && ok "every reading is 0644 and carries no secret" || bad "readings mode/secret" "$(ls -l "$RS/st")"
@@ -940,6 +943,42 @@ case "$OUT" in *"tools: all present"*) case "$OUT" in *upgrade*) bad "a current 
 FB_EVAL='STUCK_NAME=""; WAIT_NAME=""; finish_stage jroe' fb FLEET_STATE_DIR="$RS/st" FLEET_USER_HOME="$RS/home" FLEET_LOG_DIR="$RS/log" >/dev/null
 case "$(rd stage)" in "done "*) ok "a run with nothing stuck writes stage = done" ;; *) bad "stage done" "$(rd stage)" ;; esac
 rm -rf "$RS"
+
+echo "── control follows the profile: a changed ControlUrl moves a joined Mac (fleet set-control), nothing else does (1.15.0) ──"
+CF="$(mktemp -d)"; mkdir -p "$CF/home/.memex-local"
+cf_fleet() { printf 'config:\n  memex_portal:\n    Hosting__ControlInbox__Url: "%s/api/hooks/Hosting/PlatformBuilds"\n' "$1" > "$CF/home/.memex-local/fleet.yaml"; }
+# as_user is recorded instead of run; its exit is CF_RC
+cfrun() { : > "$CF/calls"; OUT="$(env FLEET_BOOTSTRAP_LIB=1 FLEET_LOG_DIR="$CF/log" FLEET_STATE_DIR="$CF/st" FLEET_USER_HOME="$CF/home" FLEET_MANAGED_PREFS="$CF/none" CF_CALLS="$CF/calls" "$@" \
+  bash -c '. "$0"; as_user() { shift; printf "%s\n" "$*" >> "$CF_CALLS"; echo "ok  applied"; return "${CF_RC:-0}"; }
+    step_control_follow jroe /x/memex-local "$(setting FLEET_CONTROL_URL ControlUrl)"; echo "rc=$?"' "$FB" 2>&1)"; }
+cfr() { head -1 "$CF/st/control" 2>/dev/null; }
+cf_fleet https://control.example.test
+cfrun FLEET_CONTROL_URL=https://control.example.test
+[ ! -s "$CF/calls" ] && case "$OUT:$(cfr)" in *"rc=0":"ok "*"reports to https://control.example.test"*) true ;; *) false ;; esac \
+  && ok "the profile's ControlUrl names the origin the Mac reports to: nothing is run (reading control = ok)" || bad "same origin" "$(cat "$CF/calls") / $OUT / $(cfr)"
+cfrun FLEET_CONTROL_URL=https://control.example.test/
+[ ! -s "$CF/calls" ] && ok "…a trailing slash or a path on ControlUrl is the same origin (nothing run)" || bad "same origin slash" "$(cat "$CF/calls")"
+cfrun FLEET_CONTROL_URL=https://control.net.example.test
+grep -qx '/x/memex-local fleet set-control https://control.net.example.test' "$CF/calls" && [ "$(wc -l < "$CF/calls" | tr -d ' ')" = 1 ] \
+  && case "$OUT:$(cfr)" in *"rc=0":"moved "*"https://control.example.test -> https://control.net.example.test") true ;; *) false ;; esac \
+  && ok "a DIFFERENT ControlUrl origin: 'memex-local fleet set-control <origin>' as the person, once (reading control = moved old -> new)" || bad "differing origin" "$(cat "$CF/calls") / $OUT / $(cfr)"
+cfrun FLEET_CONTROL_URL=https://control.net.example.test CF_RC=1
+case "$OUT:$(cfr)" in *"FAILED (exit 1)"*"retried next run"*"rc=1":"failed "*) ok "a failed set-control is logged, read as failed and fails the step (retried next run)" ;; *) bad "failed set-control" "$OUT / $(cfr)" ;; esac
+: > "$CF/home/.memex-local/set-control.pending"
+cfrun FLEET_CONTROL_URL=https://control.example.test
+grep -qx '/x/memex-local fleet set-control https://control.example.test' "$CF/calls" && case "$OUT" in *"apply is still pending"*) true ;; *) false ;; esac \
+  && ok "the same origin but a move's apply still pending: set-control runs again (it applies)" || bad "pending apply" "$(cat "$CF/calls") / $OUT"
+rm -f "$CF/home/.memex-local/set-control.pending"
+cfrun FLEET_CONTROL_URL=not-a-url
+[ ! -s "$CF/calls" ] && case "$(cfr)" in "failed "*) true ;; *) false ;; esac && ok "a ControlUrl that is not a URL is never handed on (reading control = failed)" || bad "bad ControlUrl" "$(cat "$CF/calls") / $(cfr)"
+OUT="$(env FLEET_BOOTSTRAP_LIB=1 FLEET_BOOTSTRAP_DRY_RUN=1 FLEET_LOG_DIR="$CF/log" FLEET_STATE_DIR="$CF/st" FLEET_USER_HOME="$CF/home" bash -c '. "$0"; step_control_follow jroe /x/memex-local https://control.net.example.test' "$FB" 2>&1)"
+case "$OUT" in *"DRY-RUN: sudo -u jroe"*"/x/memex-local fleet set-control https://control.net.example.test"*) ok "…a dry run prints the set-control it would run" ;; *) bad "dry run set-control" "$OUT" ;; esac
+# the wiring: only the joined-and-finished branch follows the profile; an unjoined Mac keeps today's join path
+SMB="$(sed -n '/^step_memex() {/,/^}/p' "$FB")"
+fin="$(grep -n 'write_reading join ok "joined as $machine, finished"' <<<"$SMB" | cut -d: -f1)"; fol="$(grep -n 'step_control_follow ' <<<"$SMB" | cut -d: -f1)"
+[ "$(grep -c 'step_control_follow ' <<<"$SMB")" = 1 ] && [ -n "$fin" ] && [ "$fol" -gt "$fin" ] && [ "$fol" -lt "$(grep -n 'run_join "$user" "$machine" "$control" "$mlocal" full' <<<"$SMB" | cut -d: -f1)" ] \
+  && ok "step_memex follows the profile ONLY for a joined, finished Mac (once, after 'finished'; never on the join path)" || bad "control follow wiring" "$SMB"
+rm -rf "$CF"
 
 echo "── energy enabler: a sleeping Mac cannot receive the Energy Saver profile — only 'pmset -c sleep 0' until it arrives (1.8.0) ──"
 EN="$(mktemp -d)"; mkdir -p "$EN/bin"

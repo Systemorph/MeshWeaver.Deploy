@@ -3064,6 +3064,135 @@ fleet_steer() {
   return 1
 }
 
+# ── MOVING A JOINED MAC TO A NEW CONTROL URL (`memex-local fleet set-control <https origin>`) ────────────────────────────
+# A join writes control's URL ONCE, and nothing rewrote it: when the control instance moved for people to a private network
+# name, every joined Mac kept reporting to the old one. set-control rewrites EVERY stored copy of the control origin to the
+# new one, each keeping its own path, and touches nothing else (no secret, no other key):
+#   1. the back-lease layer   Hosting__ReportTo                  (BACKLEASE_FILE — heartbeat, module report, idle governor)
+#   2. the kept build items   api  (<origin>/api/builds)         (BUILD_KEEP_DIR — a build host not attached yet)
+#   3. the follow agent       --api (<origin>/api/builds)        (follow-set.py --set-control: the plist, reloaded; its next
+#                             pass moves the build host release's buildHosts.apiUrl, where the runners claim)
+#   4. the fleet layer        Hosting__ControlInbox__Url (<origin>/api/hooks/Hosting/PlatformBuilds)   (FLEET_FILE) — LAST:
+#                             it is the origin the device bootstrap compares, so a step above that failed is retried there.
+# It then applies the layers the way `fleet steer` applies a changed line — `update --skip-image` (chart only, the portal
+# restarts) — and CONTROL_PENDING_FILE holds the origin until that apply succeeded, so a failed or deferred apply is redone
+# by the next run (by hand or by the bootstrap) even though every file already names the new origin.
+readonly CONTROL_PENDING_FILE="$LOCAL_HOME/set-control.pending"
+
+# The origin (scheme://host[:port]) of a URL; nothing for something that is not one.
+url_origin() { printf '%s' "$1" | sed -nE 's|^(https?://[^/?#]+).*|\1|p'; }
+
+# A control origin as set-control admits it: https, a lower-case host name (letters, digits, dashes, at least one dot), an
+# optional port, NO path, query, fragment or user. One trailing slash is dropped. Prints the origin, or dies naming the rule.
+control_origin_arg() {
+  local u="${1%/}" host name port
+  case "$u" in https://*) ;; *) die "fleet set-control: the control URL must be https:// (got '$1')" ;; esac
+  host="${u#https://}"
+  case "$host" in ''|*/*|*'?'*|*'#'*|*@*) die "fleet set-control: give the control instance's ORIGIN only — https://<host>, no path, query or user (got '$1'); every stored path is kept" ;; esac
+  name="${host%%:*}"; port=""; [ "$name" = "$host" ] || port="${host#*:}"
+  # the alphabet SPELLED OUT, never a range: a glob or regex range follows the locale (is_public_host, 2fdbd44)
+  case "$name" in *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*) die "fleet set-control: write the host in lower case (got '$name')" ;; esac
+  [ -z "$(printf '%s' "$name" | LC_ALL=C tr -d 'abcdefghijklmnopqrstuvwxyz0123456789.-')" ] \
+    || die "fleet set-control: '$name' is not a host name (lower-case letters, digits, dashes and dots)"
+  case ".$name." in *..*|*.-*|*-.*) die "fleet set-control: '$name' is not a host name (an empty label, or one that starts or ends with a dash)" ;; esac
+  case "$name" in *.*) ;; *) die "fleet set-control: '$name' is not a fully qualified host name (no dot)" ;; esac
+  if [ -n "$port" ]; then
+    case "$port" in *[!0-9]*) die "fleet set-control: the port must be a number (got '$port')" ;; esac
+    [ "${#port}" -le 5 ] || die "fleet set-control: the port must be a number (got '$port')"
+  fi
+  printf '%s' "$u"
+}
+
+# Sets key $2 of values layer $1 (its line `    Key: "value"`) to $3, keeping the indentation and every other line byte for
+# byte; the file stays 0600. The value is a validated URL (no quote, no backslash).
+layer_set_value() {
+  local f="$1" k="$2" v="$3" tmp
+  tmp="$(umask 077; mktemp "$f.XXXXXX")" || return 1
+  awk -v k="$k" -v v="$v" '!done && $1 == k":" { match($0, /^[ \t]*/); print substr($0, 1, RLENGTH) k ": \"" v "\""; done = 1; next } { print }' "$f" > "$tmp" \
+    && chmod 600 "$tmp" && mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+}
+
+# The follow-set.py this memex-local ships (the brew install's share/backlease; a checkout's deploy/backlease).
+follow_set_script() {
+  local s="${MEMEX_FOLLOW_SET:-}"
+  [ -n "$s" ] || s="$(resolve_share)/backlease/follow-set.py"
+  [ -f "$s" ] || s="$SELF_DIR/../../backlease/follow-set.py"
+  printf '%s' "$s"
+}
+
+# $1 = the new origin (validated), $2 = yes|no (apply). Exit 0 = done (or nothing to do), 1 = a step or the apply failed.
+fleet_set_control() {
+  local want="$1" apply="${2:-yes}" cur new rc=0 out frc changed=0 layers=0
+  [ -f "$FLEET_FILE" ] || die "fleet set-control: this Mac has not joined the fleet (no $FLEET_FILE) — set-control moves a JOINED Mac; join with 'memex-local fleet join --control $want --id <id>'"
+  cur="$(fleet_value Hosting__ControlInbox__Url)"
+  [ -n "$(url_origin "$cur")" ] || die "fleet set-control: $FLEET_FILE names no control inbox URL (Hosting__ControlInbox__Url) — re-run 'memex-local fleet join'"
+  # 1. the back-lease layer
+  if [ -f "$BACKLEASE_FILE" ]; then
+    cur="$(backlease_control)"
+    if [ -n "$(url_origin "$cur")" ]; then
+      new="$want${cur#"$(url_origin "$cur")"}"
+      if [ "$cur" != "$new" ]; then
+        if layer_set_value "$BACKLEASE_FILE" Hosting__ReportTo "$new"; then ok "back-lease layer: Hosting__ReportTo $cur -> $new"; changed=1; layers=1
+        else warn "back-lease layer: could not rewrite $BACKLEASE_FILE — nothing changed there"; rc=1; fi
+      fi
+    fi
+  fi
+  # 2. the kept build items (a build host not attached yet: `buildhost attach` reads its api from here)
+  if [ -s "$BUILD_KEEP_DIR/api" ]; then
+    cur="$(cat "$BUILD_KEEP_DIR/api")"
+    if [ -n "$(url_origin "$cur")" ]; then
+      new="$want${cur#"$(url_origin "$cur")"}"
+      if [ "$cur" != "$new" ]; then
+        if ( umask 077; printf '%s' "$new" > "$BUILD_KEEP_DIR/api.new" ) && mv -f "$BUILD_KEEP_DIR/api.new" "$BUILD_KEEP_DIR/api"; then
+          ok "kept build items: api $cur -> $new"; changed=1
+        else warn "kept build items: could not rewrite $BUILD_KEEP_DIR/api"; rc=1; fi
+      fi
+    fi
+  fi
+  # 3. the follow agent (and through its next pass the build host release's apiUrl)
+  if [ -f "$HOME/Library/LaunchAgents/com.memex.local.buildhost-follow.$BUILD_PROFILE.plist" ]; then
+    frc=0; out="$(python3 "$(follow_set_script)" --set-control "$want" --profile "$BUILD_PROFILE" 2>&1)" || frc=$?
+    case "$frc" in
+      0)  ;;
+      10) ok "build host: ${out#follow-set: }"; changed=1 ;;
+      *)  warn "build host: ${out:-follow-set.py --set-control failed (exit $frc)}"; rc=1 ;;
+    esac
+  fi
+  # 4. the fleet layer — LAST (the origin the device bootstrap compares)
+  if [ "$rc" = 0 ]; then
+    cur="$(fleet_value Hosting__ControlInbox__Url)"
+    new="$want${cur#"$(url_origin "$cur")"}"
+    if [ "$cur" != "$new" ]; then
+      if layer_set_value "$FLEET_FILE" Hosting__ControlInbox__Url "$new"; then ok "fleet layer: Hosting__ControlInbox__Url $cur -> $new"; changed=1; layers=1
+      else warn "fleet layer: could not rewrite $FLEET_FILE"; rc=1; fi
+    fi
+  else
+    warn "fleet layer: NOT moved while a step above failed — the next 'fleet set-control $want' (or the device bootstrap's next run) retries"
+  fi
+  if [ "$layers" = 1 ]; then ( umask 077; printf '%s\n' "$want" > "$CONTROL_PENDING_FILE" ); fi
+  if [ "$changed" = 0 ] && [ ! -f "$CONTROL_PENDING_FILE" ]; then
+    [ "$rc" = 0 ] && ok "this Mac already points at $want — nothing changed"
+    return "$rc"
+  fi
+  [ -f "$CONTROL_PENDING_FILE" ] || return "$rc"
+  [ "$changed" = 1 ] || info "the layers already name $want, but their apply did not finish — applying now"
+  if [ "$apply" != yes ]; then
+    info "not applied (--no-apply) — the next 'memex-local fleet set-control $want' or 'memex-local update --skip-image' renders it"; return "$rc"
+  fi
+  if ! colima_running; then
+    warn "Colima is not running — not applied; the next 'memex-local fleet set-control $want' applies it"; return "$rc"
+  fi
+  # chart only, as `fleet steer` re-applies a changed line: the portal restarts on the moved layers (heartbeat, module
+  # report and announcements go to the new origin). A subshell: a die inside `update` fails THIS command, loudly.
+  if ( MEMEX_SKIP_OLLAMA=1 MEMEX_AUTOUPDATE_IMAGE=0 cmd_update --skip-image ); then
+    rm -f "$CONTROL_PENDING_FILE"
+    ok "applied — the portal restarted reporting to $want"
+  else
+    warn "the re-apply FAILED (above) — the layers name $want; the next 'memex-local fleet set-control $want' applies them again"; rc=1
+  fi
+  return "$rc"
+}
+
 cmd_fleet() {
   local sub="${1:-status}"; shift || true
   case "$sub" in
@@ -3255,6 +3384,20 @@ cmd_fleet() {
       colima_running || die "Colima is not running — 'memex-local up' first"
       fleet_wait_heartbeat "$hb_wait"
       ;;
+    set-control)
+      local sc_url="" sc_apply=yes
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --no-apply) sc_apply=no ;;
+          -*) die "fleet set-control: unknown flag '$1'" ;;
+          *) [ -z "$sc_url" ] || die "fleet set-control: one URL only (got '$sc_url' and '$1')"; sc_url="$1" ;;
+        esac
+        shift
+      done
+      [ -n "$sc_url" ] || die "usage: memex-local fleet set-control https://<control host> [--no-apply]"
+      sc_url="$(control_origin_arg "$sc_url")" || exit 1
+      fleet_set_control "$sc_url" "$sc_apply"
+      ;;
     status)
       [ $# -eq 0 ] || die "fleet status: unknown flag '$1'"
       if [ -f "$FLEET_FILE" ]; then
@@ -3269,7 +3412,7 @@ cmd_fleet() {
         info "not joined — memex-local fleet join --control https://<control-instance> --id <id>"
       fi
       ;;
-    *) die "usage: memex-local fleet {join --control <https url> --id <id> [--no-open] [--wait <min>] [--code-file <f>] [--no-update] [--no-observability] [--no-buildhost] [--accept-jobs=<patterns> | --no-accept-jobs] [--accept-tokens=<patterns> | --no-accept-tokens] [--token-models <m>] [--residency <X>] [--heartbeat-wait <min>] | heartbeat [--wait <min>] | doctor | steer [--no-apply] | status}" ;;
+    *) die "usage: memex-local fleet {join --control <https url> --id <id> [--no-open] [--wait <min>] [--code-file <f>] [--no-update] [--no-observability] [--no-buildhost] [--accept-jobs=<patterns> | --no-accept-jobs] [--accept-tokens=<patterns> | --no-accept-tokens] [--token-models <m>] [--residency <X>] [--heartbeat-wait <min>] | heartbeat [--wait <min>] | doctor | steer [--no-apply] | set-control <https origin> [--no-apply] | status}" ;;
   esac
 }
 
@@ -8225,6 +8368,14 @@ COMMANDS:
                   loads at the next restart, then '[BackLease] heartbeat posted … HTTP 200'; a plan
                   tier that refuses Hosting stops it with the remedy. 'heartbeat' waits again.
                   'status' shows the fingerprints.
+  fleet set-control <https://host> [--no-apply]
+                  MOVE A JOINED MAC TO A NEW CONTROL URL (no re-join, no Approve): rewrites every
+                  stored copy of the control origin, each keeping its path — the fleet layer's
+                  control inbox, the back-lease layer's ReportTo, the kept build items' api and the
+                  build host's follow agent (whose next pass moves the runners' apiUrl) — then
+                  re-applies the chart (update --skip-image). https, a lower-case host, no path.
+                  Idempotent: says so and changes nothing when the Mac already points there.
+                  The device bootstrap runs it when the managed ControlUrl changes.
   ca adopt [--key-file <file> | --key-stdin] [--cert <pem>] [--sha256 <hex>] | status
                   The FLEET LOCAL CA: a fleet-wide CA name-constrained to localhost, *.localhost,
                   127.0.0.1 and ::1, trusted through a device-management profile (so no person has
