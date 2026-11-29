@@ -7280,9 +7280,11 @@ floors_above_running() {
     printf '%s %s %s\n' "$pkg" "$floor" "$running"
   done
 }
-# The running portal's log (the current pods, the last day) — fails when it cannot be read.
+# The running portal's WHOLE log since its pod started — fails when it cannot be read. Whole, not a time window: a floor is
+# stated when the package is read (at boot, and on a reconcile), so a portal up longer than any window would otherwise read
+# as "nothing refused" while it refuses Hosting (review on #454).
 portal_recent_log() {
-  kubectl logs deploy/memex-portal-deployment -n "$NAMESPACE" --all-containers --since="${1:-24h}" 2>/dev/null
+  kubectl logs deploy/memex-portal-deployment -n "$NAMESPACE" --all-containers 2>/dev/null
 }
 # Sets FLOOR_STATE (ok | below | unread) and FLOOR_BELOW (the "<package> <floor> <running>" lines) from the running portal.
 FLOOR_STATE=""; FLOOR_BELOW=""
@@ -7290,7 +7292,7 @@ read_portal_floors() {
   local log
   FLOOR_BELOW=""
   if ! kubectl -n "$NAMESPACE" get deploy/memex-portal-deployment >/dev/null 2>&1; then FLOOR_STATE="unread"; return 0; fi
-  if ! log="$(portal_recent_log "${1:-24h}")"; then FLOOR_STATE="unread"; return 0; fi
+  if ! log="$(portal_recent_log)"; then FLOOR_STATE="unread"; return 0; fi
   FLOOR_BELOW="$(printf '%s\n' "$log" | portal_floor_verdicts | floors_above_running)"
   if [ -n "$FLOOR_BELOW" ]; then FLOOR_STATE="below"; else FLOOR_STATE="ok"; fi
 }
@@ -7315,7 +7317,7 @@ skip_image_floor_source() {
       fi
       warn "--skip-image restarts on the cached image, which is BELOW a package floor — $(floor_below_sentence). That package stays refused until the image moves: run 'memex-local update'${channel:+ --channel $channel}" >&2 ;;
     unread)
-      warn "--skip-image: could not read the running portal's package floors (no portal log) — restarting on the cached image, which may be BELOW a package's floor; if a package is then refused ('memex-local doctor' says), run 'memex-local update'" >&2 ;;
+      warn "--skip-image: could not read the running portal's package floors (no portal deployed, or its log unreadable) — restarting on the cached image, which may be BELOW a package's floor; if a package is then refused ('memex-local doctor' says), run 'memex-local update'" >&2 ;;
   esac
   printf '%s' "$source"
 }
@@ -7324,7 +7326,7 @@ skip_image_floor_source() {
 floor_status_report() {
   read_portal_floors
   case "$FLOOR_STATE" in
-    ok) ok "no package is held or refused for its platform floor (portal log, last 24 h)" ;;
+    ok) ok "no package is held or refused for its platform floor (the running portal's log since its start)" ;;
     below) warn "refused for the platform floor: $(floor_below_sentence) — the image is older than the package needs: memex-local update"; return 1 ;;
     *) warn "could not read the portal log for package floors (is the portal deployed?)"; return 1 ;;
   esac
@@ -7423,7 +7425,7 @@ cmd_update() {
   # chart-only restart that still landed below a floor therefore re-runs as a full pull ONCE (the migration Job included: a
   # newer image may need its schema step), instead of leaving that package — Hosting's heartbeat above all — silently off.
   if [ "$image_source" = "skip" ]; then
-    read_portal_floors 20m
+    read_portal_floors
     if [ "$FLOOR_STATE" = "below" ]; then
       if registry_mode && [ -z "$channel" ] && [ -z "${MEMEX_FLOOR_REPULL:-}" ]; then
         warn "the restarted portal refused a package for its platform floor — $(floor_below_sentence) — re-running as a full pull of the newest $GHCR image"
