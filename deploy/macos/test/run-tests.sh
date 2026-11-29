@@ -471,8 +471,62 @@ OUT="$(env FLEET_TS_FORMULA_API="file://$T/tailscale.json" FLEET_BOOTSTRAP_DRY_R
   FLEET_CONTROL_URL=https://control.example.test bash "$FB" 2>&1)"; RC=$?
 case "$RC:$OUT" in 0:*"memex: provisioning the local stack"*"the join follows once the stack verifies"*) ok "a dry run with a control URL plans the provisioning from real probes" ;; *) bad "dry run with ControlUrl" "rc=$RC: $OUT" ;; esac
 case "$OUT" in *"joined as"*) bad "a dry run never claims a join" "$OUT" ;; *) ok "a dry run never claims a join" ;; esac
-OUT="$(env FLEET_BOOTSTRAP_DRY_RUN=1 FLEET_CONSOLE_USER=root FLEET_LOG_DIR="$T/logs" bash "$FB" 2>&1)"; RC=$?
-case "$RC:$OUT" in 0:*"no one is logged in"*) ok "no one at the console: nothing to do, exit 0" ;; *) bad "no console user" "rc=$RC: $OUT" ;; esac
+OUT="$(env FLEET_BOOTSTRAP_DRY_RUN=1 FLEET_CONSOLE_USER=root FLEET_USERS_DIR="$T/nousers" FLEET_MANAGED_PREFS="$T/none" FLEET_LOG_DIR="$T/logs" bash "$FB" 2>&1)"; RC=$?
+case "$RC:$OUT" in 0:*"no one is logged in"*) ok "no one at the console and no joined owner: nothing to do, exit 0" ;; *) bad "no console user" "rc=$RC: $OUT" ;; esac
+
+echo "── headless: a JOINED Mac runs without a console login (1.16.0, control triage 2026-11-29) ──"
+ME="$(id -un)"; MYUID="$(id -u)"
+mkdir -p "$T/hlusers/$ME/.memex-local" "$T/hlusers/daemon/.memex-local" "$T/hlusers/nobody-here"
+: > "$T/hlusers/$ME/.memex-local/fleet.yaml"
+[ "$(FB_EVAL='fleet_owner' fb FLEET_USERS_DIR="$T/hlusers" FLEET_MANAGED_PREFS="$T/none")" = "$ME" ] \
+  && ok "the one account whose memex-local home carries fleet.yaml is the headless owner" || bad "fleet_owner scan" "$(FB_EVAL='fleet_owner' fb FLEET_USERS_DIR="$T/hlusers" FLEET_MANAGED_PREFS="$T/none" 2>&1)"
+: > "$T/hlusers/daemon/.memex-local/fleet.yaml"
+FB_EVAL='fleet_owner && echo got || echo none' fb FLEET_USERS_DIR="$T/hlusers" FLEET_MANAGED_PREFS="$T/none" | grep -qx none \
+  && ok "two joined accounts are ambiguous: no owner, nothing runs" || bad "fleet_owner ambiguous" "accepted"
+rm -f "$T/hlusers/daemon/.memex-local/fleet.yaml"
+mkdir -p "$T/hlhome/.memex-local"; : > "$T/hlhome/.memex-local/fleet.yaml"
+[ "$(FB_EVAL='fleet_owner' fb FLEET_OWNER_USER="$ME" FLEET_USER_HOME="$T/hlhome" FLEET_USERS_DIR="$T/nousers" FLEET_MANAGED_PREFS="$T/none")" = "$ME" ] \
+  && ok "FLEET_OWNER_USER names the owner explicitly" || bad "fleet_owner explicit" "not returned"
+FB_EVAL='fleet_owner && echo got || echo none' fb FLEET_OWNER_USER="$ME" FLEET_USER_HOME="$T/nohome" FLEET_USERS_DIR="$T/nousers" FLEET_MANAGED_PREFS="$T/none" | grep -qx none \
+  && ok "a named owner that has not joined (no fleet.yaml) is no headless owner" || bad "fleet_owner unjoined" "accepted"
+OUT="$(env FLEET_TS_FORMULA_API="file://$T/tailscale.json" FLEET_BOOTSTRAP_DRY_RUN=1 FLEET_CONSOLE_USER=root FLEET_OWNER_USER="$ME" FLEET_USER_HOME="$T/hlhome" FLEET_BREW_PREFIX="$T/brew" FLEET_LOG_DIR="$T/hllogs" \
+  FLEET_TS_DIR="$T/tsbin" FLEET_LAUNCHDAEMONS_DIR="$T/ld" FLEET_TAILSCALED_SOCKET="$T/no.sock" FLEET_TAILSCALED_STATE_DIR="$T/ts" FLEET_MANAGED_PREFS="$T/none" FLEET_MACHINE_ID=studio-2 $FB_HERMETIC \
+  FLEET_STATE_DIR="$T/hlstate" bash "$FB" 2>&1)"; RC=$?
+case "$OUT" in *"no console session — this Mac has joined, so the run continues headless as its owner $ME"*"run for console user $ME"*) ok "no console login on a joined Mac: the run continues as its owner instead of exiting" ;; *) bad "headless main" "rc=$RC: $OUT" ;; esac
+case "$OUT" in *"no one is logged in"*) bad "headless main never stops at 'no one is logged in'" "$OUT" ;; *) ok "…and it does not stop at 'no one is logged in'" ;; esac
+
+echo "── Background agents: root loads the copies memex-local left in launchd-bg (1.16.0) ──"
+BG="$T/bgh"; mkdir -p "$BG/home/.memex-local/launchd-bg" "$BG/bin"
+printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>com.memex.local</string><key>LimitLoadToSessionType</key><string>Background</string></dict></plist>\n' > "$BG/home/.memex-local/launchd-bg/com.memex.local.plist"
+cat > "$BG/bin/launchctl" <<STUB
+#!/bin/bash
+echo "launchctl \$*" >> "$BG/calls"
+case "\$1 \$2" in
+  "print gui/$MYUID") [ -n "\${BG_GUI:-}" ] && exit 0; exit 125 ;;
+  "print gui/$MYUID/"*) [ -n "\${BG_GUI:-}" ] && exit 0; exit 113 ;;
+  "print user/$MYUID/"*) [ -n "\${BG_USER:-}" ] && exit 0; exit 113 ;;
+esac
+[ "\$1" = bootstrap ] && [ -n "\${BG_FAIL:-}" ] && exit 5
+exit 0
+STUB
+chmod +x "$BG/bin/launchctl"
+bgrun() { : > "$BG/calls"; OUT="$(FB_EVAL="step_background_agents $ME; echo RC=\$?" fb PATH="$BG/bin:$PATH" FLEET_USER_HOME="$BG/home" FLEET_STATE_DIR="$BG/state" FLEET_LOG_DIR="$BG/logs" "$@" 2>&1)"; }
+bgrun
+case "$OUT" in *"loaded com.memex.local into user/$MYUID"*"RC=0"*) grep -q "^launchctl bootstrap user/$MYUID $BG/home/.memex-local/launchd-bg/com.memex.local.plist" "$BG/calls" && grep -q '^ok ' "$BG/state/launchd" \
+  && ok "no console session, the copy not loaded: root bootstraps it into user/<uid> and the reading is ok" || bad "bg load" "$(cat "$BG/calls") $(cat "$BG/state/launchd" 2>&1)" ;; *) bad "bg load" "$OUT" ;; esac
+bgrun BG_USER=1
+! grep -q '^launchctl bootstrap' "$BG/calls" && ok "a copy already loaded in user/<uid> is left alone (idempotent)" || bad "bg idempotent" "$(cat "$BG/calls")"
+bgrun BG_GUI=1 BG_USER=1
+grep -q "^launchctl bootout user/$MYUID/com.memex.local" "$BG/calls" && ! grep -q '^launchctl bootstrap' "$BG/calls" \
+  && ok "the person is at the console and the job runs in gui/<uid>: its Background twin is booted out (one copy)" || bad "bg twin" "$(cat "$BG/calls")"
+bgrun BG_FAIL=1
+case "$OUT" in *"FAILED to load com.memex.local"*"RC=1"*) grep -q '^failed .* com.memex.local$' "$BG/state/launchd" && ok "a refused bootstrap fails the step and names the agent in the reading" || bad "bg fail reading" "$(cat "$BG/state/launchd" 2>&1)" ;; *) bad "bg fail" "$OUT" ;; esac
+ln -s "$BG/home/.memex-local/launchd-bg/com.memex.local.plist" "$BG/home/.memex-local/launchd-bg/com.evil.plist"
+bgrun
+case "$OUT" in *"REFUSED"*"com.evil.plist"*) ! grep -q 'com.evil' "$BG/calls" && ok "a symlinked copy is refused, never loaded" || bad "bg symlink loaded" "$(cat "$BG/calls")" ;; *) bad "bg symlink" "$OUT" ;; esac
+rm -f "$BG/home/.memex-local/launchd-bg/com.evil.plist"
+grep -q 'step_background_agents "$user"' "$FB" && awk '/^main\(\) \{/{on=1} on' "$FB" | grep -q 'step_background_agents' \
+  && ok "main runs the Background-agent step every run" || bad "main wires step_background_agents" "missing"
 
 echo "── the second Mac Studio's defects, pinned (2026-11-09) ─────────────"
 # Defect 2 (bootstrap 1.3.2, Deploy #214): the Command Line Tools come FIRST — a failed install stops the run before
@@ -1319,6 +1373,7 @@ jin
 OUT="$(jrc)"
 WANT="memex-local backlease accept jobs --off
 launchctl bootout gui/$JUID/com.memex.local.buildhost-follow.build
+launchctl bootout user/$JUID/com.memex.local.buildhost-follow.build
 memex-local buildhost priority off
 colima stop -p build
 memex-local update
@@ -1327,7 +1382,7 @@ case "$OUT" in *"says NO but this Mac is still in the build queue"*"RC=0"*)
   [ "$(cat "$JR/calls")" = "$WANT" ] && [ ! -e "$JR/vm-running" ] && [ ! -e "$JR/home/Library/LaunchAgents/com.memex.local.buildhost-follow.build.plist" ] \
     && grep -q '__Jobs__Enabled: "false"' "$JR/home/.memex-local/backlease.yaml" && grep -q '^taken-out .*AcceptJobsMacStudio=false; done: accept-off follow-off priority-off vm-stopped updated idle-off' "$JR/st/jobs" \
     && [ ! -e "$JR/st/jobs.update-pending" ] \
-    && ok "NO on a Mac still in the queue: accept --off, follow agent booted out and its plist removed, priority off, ONLY the build VM stopped, update, then the idle governor last — reading taken-out" \
+    && ok "NO on a Mac still in the queue: accept --off, follow agent booted out of both domains and its plist removed, priority off, ONLY the build VM stopped, update, then the idle governor last — reading taken-out" \
     || bad "take-out calls" "$(cat "$JR/calls" "$JR/st/jobs" 2>&1)" ;; *) bad "take-out" "$OUT" ;; esac
 ! grep -qiE 'ollama|llama|kill|colima stop( |$)[^-]|colima stop -p default|colima delete' "$JR/calls" && ok "the take-out touches no other process: no Ollama, no model server, no kill, no other Colima profile" || bad "other process touched" "$(cat "$JR/calls")"
 OUT="$(jrc)"

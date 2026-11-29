@@ -24,6 +24,19 @@ MeshWeaver.Plugins `Hosting/MacStudioFleet.md` §2b and §2b.2.
 | memex | registry mode (once — never re-written); the local CA created without the keychain prompt; `memex-local up` until `memex-local verify` passes, `memex-local fleet join --wait <JoinWaitMinutes, default 10>` (it POLLS control for its own code, signed with its throw-away key, and resumes next run; a code dropped at `~/.memex-local/enrol/<id>.code` is the fallback; the code's pre-auth key then joins the network at once) with the owner's answers (`--accept-jobs=…` or `--no-accept-jobs --no-buildhost`, `--accept-tokens=… --token-models … [--residency …]` or `--no-accept-tokens`), and a joined Mac's unfinished back-lease enrolment resumed from its stored credentials | no `ControlUrl` yet, or the approval is pending (the link is in the log and in `~/.memex-local/enrol/<id>.link`) |
 | control follows the profile | on EVERY run of a joined, finished Mac (1.15.0): the ORIGIN of the managed `ControlUrl` is compared with the origin the Mac reports to (`Hosting__ControlInbox__Url` in `~/.memex-local/fleet.yaml`). The same origin and no move pending: nothing is run. A different origin, or a move whose apply is still pending (`~/.memex-local/set-control.pending`): `memex-local fleet set-control <origin>` as the person — every stored copy of the control origin re-pointed (the fleet layer, the back-lease layer, the kept build items, the build host's follow agent) and the chart re-applied (`update --skip-image`). No re-join, no Approve. A Mac that has not joined keeps the join path above. Reading `control`: `ok` / `moved` / `failed` | — **fails** (exit 1, retried next run) when set-control fails; a `memex-local` without `fleet set-control` is upgraded from the tap first |
 
+**A joined Mac runs without a console login** (1.16.0). A Mac Studio that restarts standalone has nobody at the
+console, and until 1.16.0 `main()` stopped at "no one is logged in" — so no profile change reached it until a person
+logged in. Now, with no console user, the run continues as the Mac's **owner**: `FleetUser` in the profile (or
+`FLEET_OWNER_USER`) when it names an account that has joined, else the ONE account under `/Users` whose
+`~/.memex-local/fleet.yaml` exists (two are ambiguous: nothing runs). A Mac that has not joined still waits for a person.
+Every run then loads the owner's **Background agents**: without a console session there is no `gui/<uid>` launchd
+domain (`launchctl` answers `125`), so memex-local loads each LaunchAgent as a copy with
+`LimitLoadToSessionType=Background` into `user/<uid>`, kept in `~/.memex-local/launchd-bg/`
+(`deploy/homebrew/share/launchd-agent.sh`). launchd can refuse that to a non-root caller, and nothing loads those copies
+at boot, so the bootstrap (root) bootstraps every copy not loaded into `user/<uid>` — and, while the person IS at the
+console and the job already runs in `gui/<uid>`, boots its Background twin out. A copy that is a symlink or not owned by
+the owner is refused. Reading `launchd`: `ok <n> of <m> …` / `failed <labels>`.
+
 **Moving the fleet to a new control URL = change `ControlUrl` in the Intune spec** (1.15.0). A join writes control's
 URL once, and until 1.15.0 the profile's `ControlUrl` was read only to START one, so a joined Mac never followed a moved
 control instance. Now every run of a joined Mac compares the profile's `ControlUrl` origin with the one the Mac reports

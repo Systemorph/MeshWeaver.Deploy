@@ -82,6 +82,52 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 HOME = os.environ.get("MEMEX_LOCAL_HOME") or os.path.join(os.path.expanduser("~"), ".memex-local")
 
 Runner = Callable[[list], "tuple[int, str]"]
+
+
+# ─── the launchd domain (the same rule as memex-local's share/launchd-agent.sh) ─────────────────────────────────
+# A LaunchAgent in gui/<uid> exists only while the person is logged in at the CONSOLE. On an SSH-only fleet Mac
+# `launchctl bootstrap gui/<uid>` answers "125: Domain does not support specified action" (control triage 2026-11-29),
+# and the SAME plist in user/<uid> is refused ("5: Input/output error": a LaunchAgent defaults to the Aqua session).
+# So without a console session the agent is loaded as a COPY with LimitLoadToSessionType=Background into user/<uid>,
+# kept in <memex-local home>/launchd-bg — where the fleet bootstrap (root, hourly) also finds it after a reboot.
+def bg_copy(dst: str) -> str:
+    d = os.environ.get("MEMEX_LAUNCHD_BG_DIR") or os.path.join(HOME, "launchd-bg")
+    return os.path.join(d, os.path.basename(dst))
+
+
+def agent_unload(dst: str, sh: Runner) -> None:
+    label = os.path.basename(dst)[: -len(".plist")] if dst.endswith(".plist") else os.path.basename(dst)
+    uid = os.getuid()
+    sh(["launchctl", "bootout", f"gui/{uid}/{label}"])
+    sh(["launchctl", "bootout", f"user/{uid}/{label}"])
+    try:
+        os.remove(bg_copy(dst))
+    except OSError:
+        pass
+
+
+def agent_load(dst: str, sh: Runner) -> "tuple[int, str, str]":
+    """(rc, launchctl output, domain). Idempotent: the job leaves both domains first."""
+    uid = os.getuid()
+    agent_unload(dst, sh)
+    if sh(["launchctl", "print", f"gui/{uid}"])[0] == 0:
+        rc, out = sh(["launchctl", "bootstrap", f"gui/{uid}", dst])
+        return rc, out, f"gui/{uid}"
+    copy = bg_copy(dst)
+    os.makedirs(os.path.dirname(copy), exist_ok=True)
+    with open(dst, "rb") as fh:
+        doc = plistlib.load(fh)
+    doc["LimitLoadToSessionType"] = "Background"
+    with open(copy + ".tmp", "wb") as fh:
+        plistlib.dump(doc, fh)
+    os.replace(copy + ".tmp", copy)
+    rc, out = sh(["launchctl", "bootstrap", f"user/{uid}", copy])
+    if rc != 0 and uid != 0 and sh(["sudo", "-n", "true"])[0] == 0:
+        rc, out = sh(["sudo", "-n", "launchctl", "bootstrap", f"user/{uid}", copy])
+    if rc != 0:
+        out = (f"{out.strip()[:200]} — no console session; the Background copy {copy} stays written and the fleet bootstrap "
+               f"(root, hourly) loads it, or by hand: sudo launchctl bootstrap user/{uid} {copy}")
+    return rc, out, f"user/{uid}"
 Fetcher = Callable[[str], "tuple[int, str]"]
 
 
@@ -515,13 +561,11 @@ def install(a, sh: Runner) -> int:
     dst = os.path.join(agents, f"{LABEL}.{a.profile}.plist")
     with open(dst, "w", encoding="utf-8") as fh:
         fh.write(plist(script, chart, a))
-    domain = f"gui/{os.getuid()}"
-    sh(["launchctl", "bootout", domain, dst])
-    rc, out = sh(["launchctl", "bootstrap", domain, dst])
+    rc, out, domain = agent_load(dst, sh)
     if rc != 0:
-        print(f"ERROR: launchctl could not load {dst}: {out.strip()[:300]}", file=sys.stderr)
+        print(f"ERROR: launchctl could not load {dst} ({domain}): {out.strip()[:400]}", file=sys.stderr)
         return 1
-    print(f"   follow agent {LABEL}.{a.profile} loaded: every {a.interval}s, channel {a.follow} → release build-host-{a.channel}")
+    print(f"   follow agent {LABEL}.{a.profile} loaded in {domain}: every {a.interval}s, channel {a.follow} → release build-host-{a.channel}")
     return 0
 
 
@@ -566,18 +610,16 @@ def set_control(profile: str, origin: str, sh: Runner, home: Optional[str] = Non
     with open(tmp, "wb") as fh:
         plistlib.dump(doc, fh)
     os.replace(tmp, dst)
-    domain = f"gui/{os.getuid()}"
-    sh(["launchctl", "bootout", domain, dst])
-    rc, out = sh(["launchctl", "bootstrap", domain, dst])
+    rc, out, domain = agent_load(dst, sh)
     if rc != 0:
-        return 1, f"follow-set: re-pointed {dst} to {new} (was {old}) but launchctl could not load it: {out.strip()[:300]}"
+        return 1, f"follow-set: re-pointed {dst} to {new} (was {old}) but launchctl could not load it in {domain}: {out.strip()[:400]}"
     return 10, f"follow-set: the follow agent now reads {new} (was {old}) — its next pass moves the runners' apiUrl"
 
 
 def uninstall(a, sh: Runner) -> int:
     dst = os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents", f"{LABEL}.{a.profile}.plist")
     if os.path.exists(dst):
-        sh(["launchctl", "bootout", f"gui/{os.getuid()}", dst])
+        agent_unload(dst, sh)
         os.remove(dst)
     print(f"follow agent {LABEL}.{a.profile} removed")
     return 0
@@ -738,8 +780,51 @@ def self_test() -> int:
         check("set-control: the agent's --api is re-pointed, its path kept, every other argument untouched",
               rc == 10 and got[got.index("--api") + 1] == NEW and got[got.index("--chart") + 1] == "/x/helm"
               and got[got.index("--follow") + 1] == "latest", (rc, line, got))
-        check("set-control: the agent is reloaded (bootout, bootstrap)",
-              [c[:2] for c in calls] == [["launchctl", "bootout"], ["launchctl", "bootstrap"]], calls)
+        uid = os.getuid()
+        check("set-control: the agent is reloaded (bootout of both domains, then bootstrap into the console session's gui domain)",
+              [c[:3] for c in calls] == [["launchctl", "bootout", f"gui/{uid}/{LABEL}.build"], ["launchctl", "bootout", f"user/{uid}/{LABEL}.build"],
+                                         ["launchctl", "print", f"gui/{uid}"], ["launchctl", "bootstrap", f"gui/{uid}"]], calls)
+        # NO console session (an SSH-only fleet Mac): gui/<uid> answers 125 → a Background copy into user/<uid>
+        bgd = os.path.join(t, "bg")
+        os.environ["MEMEX_LAUNCHD_BG_DIR"] = bgd
+        try:
+            calls.clear()
+
+            def headless(cmd: list) -> "tuple[int, str]":
+                calls.append(cmd)
+                if cmd[:2] == ["launchctl", "print"]:
+                    return 125, "Domain does not support specified action"
+                return 0, ""
+            rc, out, dom = agent_load(dst, headless)
+            copy = os.path.join(bgd, os.path.basename(dst))
+            with open(copy, "rb") as fh:
+                bg = plistlib.load(fh)
+            with open(dst, "rb") as fh:
+                orig = plistlib.load(fh)
+            check("headless: loaded into user/<uid> from a Background copy (the original plist is untouched)",
+                  rc == 0 and dom == f"user/{uid}" and ["launchctl", "bootstrap", f"user/{uid}", copy] in calls
+                  and bg.get("LimitLoadToSessionType") == "Background" and "LimitLoadToSessionType" not in orig
+                  and bg["ProgramArguments"] == orig["ProgramArguments"], (rc, dom, calls))
+            calls.clear()
+
+            def refused(cmd: list) -> "tuple[int, str]":
+                calls.append(cmd)
+                if cmd[:2] == ["launchctl", "print"]:
+                    return 125, ""
+                if cmd[:2] == ["launchctl", "bootstrap"] or cmd[:2] == ["sudo", "-n"]:
+                    return 5, "Input/output error"
+                return 0, ""
+            rc, out, dom = agent_load(dst, refused)
+            check("headless, bootstrap refused: non-zero, the copy stays for the fleet bootstrap, and the line names the root command",
+                  rc != 0 and os.path.isfile(copy) and f"sudo launchctl bootstrap user/{uid} {copy}" in out, (rc, out))
+            calls.clear()
+            agent_unload(dst, headless)
+            check("unload: boots the job out of BOTH domains and removes the Background copy",
+                  ["launchctl", "bootout", f"gui/{uid}/{LABEL}.build"] in calls and ["launchctl", "bootout", f"user/{uid}/{LABEL}.build"] in calls
+                  and not os.path.exists(copy), calls)
+        finally:
+            del os.environ["MEMEX_LAUNCHD_BG_DIR"]
+        calls.clear()
         calls.clear()
         rc, line = set_control("build", "https://control.new.example/", fake, home)
         check("set-control: a second run is a no-op (nothing reloaded)", rc == 0 and not calls and "already reads" in line, (rc, line, calls))

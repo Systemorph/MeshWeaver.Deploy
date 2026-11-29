@@ -75,7 +75,7 @@
 # every command that would change the machine instead of running it.
 set -uo pipefail
 
-readonly FLEET_BOOTSTRAP_VERSION="1.15.0"
+readonly FLEET_BOOTSTRAP_VERSION="1.16.0"
 readonly BREW_PREFIX="${FLEET_BREW_PREFIX:-/opt/homebrew}"
 readonly TAILSCALED_LABEL="com.meshweaver.fleet.tailscaled"
 readonly TAILSCALED_PLIST="${FLEET_LAUNCHDAEMONS_DIR:-/Library/LaunchDaemons}/${TAILSCALED_LABEL}.plist"
@@ -133,6 +133,34 @@ console_user() {
   [ -n "$u" ] || u="$(stat -f%Su /dev/console 2>/dev/null || true)"
   case "$u" in ''|root|loginwindow|_mbsetupuser) return 1 ;; esac
   printf '%s' "$u"
+}
+
+# 🖥️ HEADLESS (1.16.0, control triage 2026-11-29). A Mac Studio that restarts standalone has NO console login, and until
+# 1.16.0 main() stopped at "no one is logged in" — every reading on two Studios stayed at the day before their restart
+# for ten days while the loader ran the pinned bootstrap hourly, and no profile change (ControlUrl, participation) was
+# acted on. A Mac that has JOINED does not need a person at the console: the owner is the account whose memex-local home
+# carries the fleet layer (~/.memex-local/fleet.yaml). FLEET_OWNER_USER (or the profile key FleetUser) names it
+# explicitly; otherwise exactly ONE account under /Users may carry a fleet layer — two are ambiguous and nothing runs.
+# A Mac that has not joined still waits for a console login: the join's first steps (the setup sign-in, notifications)
+# are for a person.
+fleet_owner() {
+  local u d found="" n=0
+  u="${FLEET_OWNER_USER:-}"
+  [ -n "$u" ] || u="$(setting FLEET_OWNER_USER_PREF FleetUser)"
+  if [ -n "$u" ]; then
+    id -u "$u" >/dev/null 2>&1 || return 1
+    [ -f "$(user_home "$u")/.memex-local/fleet.yaml" ] || return 1
+    printf '%s' "$u"; return 0
+  fi
+  for d in "${FLEET_USERS_DIR:-/Users}"/*; do
+    [ -f "$d/.memex-local/fleet.yaml" ] || continue
+    u="$(basename "$d")"
+    case "$u" in root|Shared|Guest|loginwindow|_*) continue ;; esac
+    id -u "$u" >/dev/null 2>&1 || continue
+    found="$u"; n=$((n + 1))
+  done
+  [ "$n" = 1 ] || return 1
+  printf '%s' "$found"
 }
 
 user_home() {
@@ -400,6 +428,8 @@ write_reading() {
 notify_user() {
   local user="$1" title="$2" msg="$3" uid
   uid="$(id -u "$user" 2>/dev/null)" || { log "notify: no uid for $user"; return 0; }
+  # a headless run (no console session) has no Notification Center to post into — the log line says it already
+  [ "${FLEET_HEADLESS_RUN:-}" = 1 ] && { log "notify: no console session for $user — not posted ($title)"; return 0; }
   run launchctl asuser "$uid" sudo -u "$user" /usr/bin/osascript -e 'on run argv' \
     -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' "$title" "$msg" 2>/dev/null \
     || log "notify: could not post the notification to $user (the log line above says the same)"
@@ -1351,7 +1381,7 @@ user_agent_present() {
   local user="$1" label="$2" uid
   [ -f "$(user_home "$user")/Library/LaunchAgents/$label.plist" ] && return 0
   uid="$(id -u "$user" 2>/dev/null)" || return 1
-  launchctl print "gui/$uid/$label" >/dev/null 2>&1
+  launchctl print "gui/$uid/$label" >/dev/null 2>&1 || launchctl print "user/$uid/$label" >/dev/null 2>&1
 }
 # Is the build VM (Colima profile $BUILD_VM_PROFILE, never the portal's) running? A read-only probe as the person.
 build_vm_running() { probe_as_user "$1" colima status -p "$BUILD_VM_PROFILE"; }
@@ -1366,6 +1396,41 @@ jobs_bootout() {
   local uid; uid="$(id -u "$1" 2>/dev/null)" || return 0
   if [ "${FLEET_BOOTSTRAP_DRY_RUN:-}" = "1" ]; then run launchctl bootout "gui/$uid/$2"; return 0; fi
   launchctl bootout "gui/$uid/$2" >/dev/null 2>&1 || true
+  # the Background copy an SSH-only session loaded (memex-local share/launchd-agent.sh) — and its file, or the next run
+  # of step_background_agents would load it again
+  launchctl bootout "user/$uid/$2" >/dev/null 2>&1 || true
+  rm -f "$(user_home "$1")/.memex-local/launchd-bg/$2.plist"
+}
+
+# BACKGROUND AGENTS (1.16.0). Without a console session memex-local loads each LaunchAgent as a Background copy
+# (~/.memex-local/launchd-bg/<label>.plist, LimitLoadToSessionType=Background) into user/<uid> — but launchd may refuse
+# that to a non-root caller, and NOTHING loads those copies at boot. So every run, as root: each copy not loaded in
+# user/<uid> is bootstrapped there, and while the person IS at the console (gui/<uid> exists, where launchd loads
+# ~/Library/LaunchAgents itself at login) a Background twin of a job already in gui/<uid> is booted out — one copy of
+# each agent. A user/<uid> job runs AS that user (launchd ignores UserName outside the system domain), so loading a
+# user-owned plist as root grants it nothing; a copy that is a symlink or not owned by the user is refused anyway.
+# Reading `launchd`: "ok <n> loaded" / "failed <labels>".
+step_background_agents() {
+  local user="$1" uid dir f label loaded=0 failed="" n=0 owner
+  uid="$(id -u "$user" 2>/dev/null)" || return 0
+  dir="$(user_home "$user")/.memex-local/launchd-bg"
+  [ -d "$dir" ] || return 0
+  for f in "$dir"/*.plist; do
+    [ -f "$f" ] || continue
+    n=$((n + 1)); label="$(basename "$f" .plist)"
+    owner="$(stat -f%Su "$f" 2>/dev/null || stat -c%U "$f" 2>/dev/null || true)"
+    if [ -L "$f" ] || [ "$owner" != "$user" ]; then log "launchd: REFUSED $f — not a regular file owned by $user"; failed="$failed $label"; continue; fi
+    if launchctl print "gui/$uid" >/dev/null 2>&1 && launchctl print "gui/$uid/$label" >/dev/null 2>&1; then
+      launchctl print "user/$uid/$label" >/dev/null 2>&1 && { log "launchd: $label runs in gui/$uid (console login) — its Background twin is booted out"; run launchctl bootout "user/$uid/$label" >/dev/null 2>&1 || true; }
+      loaded=$((loaded + 1)); continue
+    fi
+    if launchctl print "user/$uid/$label" >/dev/null 2>&1; then loaded=$((loaded + 1)); continue; fi
+    if run launchctl bootstrap "user/$uid" "$f"; then log "launchd: loaded $label into user/$uid (Background — no console session)"; loaded=$((loaded + 1))
+    else log "launchd: FAILED to load $label into user/$uid ($f)"; failed="$failed $label"; fi
+  done
+  [ "$n" -gt 0 ] || return 0
+  if [ -n "$failed" ]; then write_reading launchd failed "${failed# }"; return 1; fi
+  write_reading launchd ok "$loaded of $n Background agent(s) loaded for $user"
 }
 
 step_jobs_reconcile() {
@@ -1640,7 +1705,14 @@ poll_join_main() {
 main() {
   [ "$(id -u)" = "0" ] || [ "${FLEET_BOOTSTRAP_DRY_RUN:-}" = "1" ] || { log "must run as root (the device-management layer runs it as system)"; exit 2; }
   local user machine failed=0
-  if ! user="$(console_user)"; then log "no one is logged in at the console yet — nothing to do until a person logs in (next run continues)"; exit 0; fi
+  if ! user="$(console_user)"; then
+    if user="$(fleet_owner)"; then
+      export FLEET_HEADLESS_RUN=1
+      log "no console session — this Mac has joined, so the run continues headless as its owner $user"
+    else
+      log "no one is logged in at the console yet, and no single joined owner was found (FLEET_OWNER_USER / FleetUser names one) — nothing to do until a person logs in (next run continues)"; exit 0
+    fi
+  fi
   # FIRST: an expired password makes this Mac unreachable over SSH — said before anything else
   check_password "$user"
   machine="$(machine_id)"
@@ -1674,6 +1746,8 @@ main() {
   [ "$failed" = 0 ] && { track network step_network "$machine" "$user" || failed=1; }
   [ "$failed" = 0 ] && { track memex step_memex "$user" "$machine" || failed=1; }
   finish_stage "$user"
+  # after memex (which writes the copies), and whatever it said: a reboot with nobody logged in left them unloaded
+  step_background_agents "$user" || deferred_failed=1
   # an hourly run that finds the Mac joined removes a leftover poller (never from inside the poller: that is its own job)
   if [ -z "${FLEET_IN_POLLER:-}" ] && [ -f "$(user_home "$user")/.memex-local/fleet.yaml" ]; then remove_join_poller "joined"; fi
   [ "$deferred_failed" = 0 ] || failed=1

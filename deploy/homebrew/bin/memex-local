@@ -487,6 +487,11 @@ resolve_repo() {
 # shellcheck source=../share/tools.sh
 . "$(resolve_share)/tools.sh"
 trap tools_deactivate EXIT
+# Where a LaunchAgent is loaded: gui/<uid> with a console session, else a Background copy in user/<uid> — an SSH-only
+# fleet Mac has no gui domain (share/launchd-agent.sh: every la_* below; control triage 2026-11-29).
+export MEMEX_LAUNCHD_BG_DIR="$LOCAL_HOME/launchd-bg"   # follow-set.py reads it too
+# shellcheck source=../share/launchd-agent.sh
+. "$(resolve_share)/launchd-agent.sh"
 
 need() {
   local bin="$1" brew="$2" name line floor verdict note
@@ -1185,16 +1190,15 @@ install_backlease_sampler() {
       -e "s|__NAMESPACE__|${NAMESPACE}|g" \
       -e "s|__SHARE__|${share}|g" \
       "$share/com.memex.local.backlease.plist" > "$BACKLEASE_PLIST_DST"
-  launchctl bootout "gui/$(id -u)" "$BACKLEASE_PLIST_DST" >/dev/null 2>&1 || true
-  launchctl bootstrap "gui/$(id -u)" "$BACKLEASE_PLIST_DST"
-  ok "launchd agent '$BACKLEASE_PLIST_LABEL' loaded (logs: $BACKLEASE_LOG)"
+  if la_load "$BACKLEASE_PLIST_DST"; then ok "launchd agent '$BACKLEASE_PLIST_LABEL' loaded in $LA_LAST_DOMAIN (logs: $BACKLEASE_LOG)"
+  else warn "launchd agent '$BACKLEASE_PLIST_LABEL' NOT loaded — no heartbeat until it is (the line above names why and what loads it)"; fi
   # one sample now, so `status` has something to read before the first tick
   MEMEX_BACKLEASE_DIR="$BACKLEASE_DIR" MEMEX_PORT="$HOST_PORT" MEMEX_HOSTNAME="$HOSTNAME_LOCAL" MEMEX_NAMESPACE="$NAMESPACE" bash "$BACKLEASE_SAMPLER" --once || warn "the first sample could not be taken — the agent retries every ${interval}s"
 }
 
 uninstall_backlease_sampler() {
   if [ -f "$BACKLEASE_PLIST_DST" ]; then
-    launchctl bootout "gui/$(id -u)" "$BACKLEASE_PLIST_DST" >/dev/null 2>&1 || true
+    la_unload "$BACKLEASE_PLIST_DST"
     rm -f "$BACKLEASE_PLIST_DST"
     ok "launchd agent '$BACKLEASE_PLIST_LABEL' removed"
   fi
@@ -1260,7 +1264,7 @@ cmd_backlease() {
       if [ -f "$BACKLEASE_FILE" ]; then
         ok "BACK-LEASE ON — this Mac reports to $(backlease_control) as '$(backlease_deployment)', heartbeat every $(backlease_interval)s"
         info "values file:   $BACKLEASE_FILE (layered after the registry file by helm_deploy)"
-        if launchctl print "gui/$(id -u)/${BACKLEASE_PLIST_LABEL}" >/dev/null 2>&1; then ok "host sampler '$BACKLEASE_PLIST_LABEL' loaded"; else warn "host sampler '$BACKLEASE_PLIST_LABEL' NOT loaded — re-run 'memex-local backlease enroll …'"; fi
+        if la_loaded "$BACKLEASE_PLIST_LABEL"; then ok "host sampler '$BACKLEASE_PLIST_LABEL' loaded ($(la_where "$BACKLEASE_PLIST_LABEL"))"; else warn "host sampler '$BACKLEASE_PLIST_LABEL' NOT loaded — re-run 'memex-local backlease enroll …'"; fi
         if [ -f "$BACKLEASE_DIR/readings.json" ]; then
           local sampled; sampled="$(awk -F'"sampledAt":"' 'NF>1 {split($2,a,"\""); print a[1]}' "$BACKLEASE_DIR/readings.json")"
           info "last reading:  ${sampled:-unknown} ($BACKLEASE_DIR/readings.json)"
@@ -1270,7 +1274,7 @@ cmd_backlease() {
         fi
         accept_load; accept_summary
         if [ -n "$ACC_TOK_IDLE" ]; then
-          if launchctl print "gui/$(id -u)/${IDLE_PLIST_LABEL}" >/dev/null 2>&1; then ok "idle governor '$IDLE_PLIST_LABEL' loaded (log: $IDLE_LOG)"
+          if la_loaded "$IDLE_PLIST_LABEL"; then ok "idle governor '$IDLE_PLIST_LABEL' loaded ($(la_where "$IDLE_PLIST_LABEL"); log: $IDLE_LOG)"
           else warn "idle governor '$IDLE_PLIST_LABEL' NOT loaded — the idle-only models are never served ('memex-local buildhost idle apply')"; fi
         fi
         # A JOINED Mac carries the pairing secret in fleet.yaml (the join writes it from its enrolment code, and
@@ -1537,8 +1541,7 @@ install_cert_agent() {
 </dict>
 </plist>
 PLIST
-  launchctl bootout "gui/$(id -u)" "$CERT_PLIST_DST" >/dev/null 2>&1 || true
-  launchctl bootstrap "gui/$(id -u)" "$CERT_PLIST_DST" >/dev/null 2>&1 && ok "daily renewal armed (launchd $CERT_PLIST_LABEL; lego renews within 30 days of expiry)" \
+  la_load "$CERT_PLIST_DST" && ok "daily renewal armed (launchd $CERT_PLIST_LABEL in $LA_LAST_DOMAIN; lego renews within 30 days of expiry)" \
     || warn "could not load the renewal agent $CERT_PLIST_LABEL"
 }
 
@@ -1594,7 +1597,7 @@ ENV
       if [ ! -f "$CERT_ENV" ]; then info "no certificate configured — memex-local cert config … < secret, then memex-local cert issue"; return 0; fi
       local domain; domain="$(cert_value CERT_DOMAIN)"
       if [ -n "$(cert_expiry "$domain")" ]; then ok "certificate for $domain valid until $(cert_expiry "$domain")"; else warn "no certificate for $domain yet — memex-local cert issue"; fi
-      if launchctl print "gui/$(id -u)/${CERT_PLIST_LABEL}" >/dev/null 2>&1; then ok "daily renewal agent loaded ($CERT_PLIST_LABEL)"; else warn "renewal agent $CERT_PLIST_LABEL NOT loaded — memex-local cert issue arms it"; fi
+      if la_loaded "$CERT_PLIST_LABEL"; then ok "daily renewal agent loaded ($CERT_PLIST_LABEL, $(la_where "$CERT_PLIST_LABEL"))"; else warn "renewal agent $CERT_PLIST_LABEL NOT loaded — memex-local cert issue arms it"; fi
       ;;
     *) die "usage: memex-local cert {config --domain <name> --email <e> --client-id <id> --tenant <id> --subscription <id> --resource-group <rg> --zone <zone> < secret | issue | status}" ;;
   esac
@@ -2752,7 +2755,7 @@ fleet_doctor() {
       *) case "$(idle_state)" in stopped|draining) doc_ok "build VM '$BUILD_PROFILE' $(idle_state) for an idle-only model — $(idle_state_line)" ;; *) doc_red "build VM '$BUILD_PROFILE' is not running ($size)" "colima start -p $BUILD_PROFILE" ;; esac ;; esac
     accept_load
     if [ -n "$ACC_TOK_IDLE" ]; then
-      if launchctl print "gui/$(id -u)/${IDLE_PLIST_LABEL}" >/dev/null 2>&1; then doc_ok "idle-only models ${ACC_TOK_IDLE}: governor loaded — $(idle_state_line)"
+      if la_loaded "$IDLE_PLIST_LABEL"; then doc_ok "idle-only models ${ACC_TOK_IDLE}: governor loaded — $(idle_state_line)"
       else doc_red "idle-only models ${ACC_TOK_IDLE} declared but the governor '$IDLE_PLIST_LABEL' is NOT loaded — they are never served" "memex-local buildhost idle apply"; fi
     fi
     if printf '%s' "$size" | grep -q Running; then
@@ -4324,23 +4327,22 @@ cmd_relay() {
       local share; share="$(resolve_share)"
       sed -e "s|__BINARY__|${RELAY_BIN}|g" -e "s|__LOG__|${RELAY_LOG}|g" \
           "$share/com.memex.local.relay.plist" > "$RELAY_PLIST_DST"
-      launchctl bootout "gui/$(id -u)" "$RELAY_PLIST_DST" >/dev/null 2>&1 || true
-      launchctl bootstrap "gui/$(id -u)" "$RELAY_PLIST_DST"
-      ok "launchd agent '$RELAY_PLIST_LABEL' loaded (log: $RELAY_LOG)"
+      if la_load "$RELAY_PLIST_DST"; then ok "launchd agent '$RELAY_PLIST_LABEL' loaded in $LA_LAST_DOMAIN (log: $RELAY_LOG)"
+      else warn "launchd agent '$RELAY_PLIST_LABEL' NOT loaded (the line above names why and what loads it)"; fi
       info "ONE step only you can do: System Settings > Privacy & Security > Full Disk Access > + > $RELAY_BIN"
       info "(then: memex-local relay status — the agent restarts itself within 30 s)"
       ;;
     status)
       [ $# -eq 0 ] || die "relay status: unknown flag '$1'"
       if [ -x "$RELAY_BIN" ]; then "$RELAY_BIN" status || true; else info "relay is not installed — memex-local relay pair --instance <url> --owner <id> --binary <dir>"; return 0; fi
-      if launchctl print "gui/$(id -u)/${RELAY_PLIST_LABEL}" >/dev/null 2>&1; then ok "launchd agent '$RELAY_PLIST_LABEL' loaded"; else warn "launchd agent '$RELAY_PLIST_LABEL' NOT loaded"; fi
+      if la_loaded "$RELAY_PLIST_LABEL"; then ok "launchd agent '$RELAY_PLIST_LABEL' loaded ($(la_where "$RELAY_PLIST_LABEL"))"; else warn "launchd agent '$RELAY_PLIST_LABEL' NOT loaded"; fi
       [ -f "$RELAY_LOG" ] && { info "last log lines (no chat content is ever logged):"; tail -n 5 "$RELAY_LOG" | sed 's/^/    /'; }
       ;;
     off)
       local forget=""; [ "${1:-}" = "--forget" ] && forget=1 && shift
       [ $# -eq 0 ] || die "relay off: unknown flag '$1'"
       if [ -f "$RELAY_PLIST_DST" ]; then
-        launchctl bootout "gui/$(id -u)" "$RELAY_PLIST_DST" >/dev/null 2>&1 || true
+        la_unload "$RELAY_PLIST_DST"
         rm -f "$RELAY_PLIST_DST"
         ok "launchd agent '$RELAY_PLIST_LABEL' removed — the cloud now states this Mac as not connected"
       else
@@ -5280,8 +5282,7 @@ install_ollama_agent() {                 # $1 = bind address (default 127.0.0.1 
 </dict>
 </plist>
 PLIST
-  launchctl bootout "gui/$(id -u)" "$OLLAMA_PLIST_DST" >/dev/null 2>&1 || true
-  launchctl bootstrap "gui/$(id -u)" "$OLLAMA_PLIST_DST"
+  la_load "$OLLAMA_PLIST_DST" || warn "the Ollama agent '$OLLAMA_PLIST_LABEL' is NOT loaded (the line above names why and what loads it)"
 }
 
 # Ollama has no authentication, so it must never listen LAN-wide by default. The portal in the VM reaches
@@ -5428,7 +5429,7 @@ ensure_chat_model() {
     if [ -n "$v" ] && ! version_ge "$v" "$DEFAULT_MODEL_MIN_OLLAMA"; then
       warn "Ollama $v is older than $DEFAULT_CHAT_MODEL needs ($DEFAULT_MODEL_MIN_OLLAMA)"
       if command -v brew >/dev/null 2>&1 && brew upgrade ollama >/dev/null 2>&1; then
-        brew services restart ollama >/dev/null 2>&1 || launchctl kickstart -k "gui/$(id -u)/${OLLAMA_PLIST_LABEL}" >/dev/null 2>&1 || true
+        brew services restart ollama >/dev/null 2>&1 || launchctl kickstart -k "$(la_domain_of "$OLLAMA_PLIST_LABEL" || printf 'gui/%s' "$(id -u)")/${OLLAMA_PLIST_LABEL}" >/dev/null 2>&1 || true
         ollama_wait_ready || true
         v="$(ollama_server_version)"
       fi
@@ -5476,9 +5477,17 @@ install_launchd() {
       -e "s|__LOCAL_HOME__|${LOCAL_HOME}|g" \
       "$share/com.memex.local.plist" > "$PLIST_DST"
   # Reload idempotently.
-  launchctl bootout "gui/$(id -u)" "$PLIST_DST" >/dev/null 2>&1 || true
-  launchctl bootstrap "gui/$(id -u)" "$PLIST_DST"
-  ok "launchd agent '$PLIST_LABEL' loaded (logs: $PF_LOG)"
+  if la_load "$PLIST_DST"; then
+    ok "launchd agent '$PLIST_LABEL' loaded in $LA_LAST_DOMAIN (logs: $PF_LOG)"
+  else
+    # 🚨 Never end `up`/`update` here: with no launchd job the forward is held as a background process (as on a .pkg
+    # headless host), so the portal is reachable now; the job loads at the fleet bootstrap's next run or a console login.
+    warn "the launchd port-forward is not loaded — holding ${HOST_PORT} -> ingress :443 as a background process until it is"
+    if ! { [ -f "$PF_PID" ] && kill -0 "$(cat "$PF_PID")" 2>/dev/null; }; then
+      MEMEX_PORT="$HOST_PORT" MEMEX_LOCAL_SHARE="$share" MEMEX_LOCAL_HOME="$LOCAL_HOME" nohup /bin/bash "$PF_SCRIPT" >> "$PF_LOG" 2>&1 &
+      echo $! > "$PF_PID"
+    fi
+  fi
   # 🚨 NOT a gate — verify_usable is, and it runs next in every caller. This wait exists so that
   # what the gate reports is the POD's state and not a race against the host transport, which is
   # why a port-forward that never binds must warn and let the run continue to that report rather
@@ -5525,7 +5534,7 @@ uninstall_launchd() {
     rm -f "$PF_PID"
   fi
   if [ -f "$PLIST_DST" ]; then
-    launchctl bootout "gui/$(id -u)" "$PLIST_DST" >/dev/null 2>&1 || true
+    la_unload "$PLIST_DST"
     rm -f "$PLIST_DST"
     ok "launchd agent '$PLIST_LABEL' removed"
   fi
@@ -6663,18 +6672,17 @@ install_instances_agent() {
   mkdir -p "$HOME/Library/LaunchAgents" "$INSTANCES_DIR/jobs" "$INSTANCES_DIR/running" "$INSTANCES_DIR/results"
   sed -e "s|__MEMEX_LOCAL__|${self}|g" -e "s|__HOME__|${LOCAL_HOME}|g" -e "s|__LOG__|${INSTANCES_LOG}|g" \
       "$share/com.memex.local.instances.plist" > "$INSTANCES_PLIST_DST"
-  launchctl bootout "gui/$(id -u)" "$INSTANCES_PLIST_DST" >/dev/null 2>&1 || true
-  if launchctl bootstrap "gui/$(id -u)" "$INSTANCES_PLIST_DST" >/dev/null 2>&1; then
-    ok "launchd agent '$INSTANCES_PLIST_LABEL' loaded — the executor of new instances (logs: $INSTANCES_LOG)"
+  if la_load "$INSTANCES_PLIST_DST" >/dev/null; then
+    ok "launchd agent '$INSTANCES_PLIST_LABEL' loaded in $LA_LAST_DOMAIN — the executor of new instances (logs: $INSTANCES_LOG)"
   else
-    warn "could not load the launchd agent '$INSTANCES_PLIST_LABEL' (no GUI session?) — the first instance's 'new instance' jobs wait in $INSTANCES_DIR/jobs"
+    warn "could not load the launchd agent '$INSTANCES_PLIST_LABEL' (the line above names why) — the first instance's 'new instance' jobs wait in $INSTANCES_DIR/jobs"
     return 1
   fi
 }
 
 uninstall_instances_agent() {
   if [ -f "$INSTANCES_PLIST_DST" ]; then
-    launchctl bootout "gui/$(id -u)" "$INSTANCES_PLIST_DST" >/dev/null 2>&1 || true
+    la_unload "$INSTANCES_PLIST_DST"
     rm -f "$INSTANCES_PLIST_DST"
     ok "launchd agent '$INSTANCES_PLIST_LABEL' removed"
   fi
@@ -6700,7 +6708,7 @@ cmd_instances() {
       run) instances_exec agent-run ;;
       run-once) instances_exec agent-run --once ;;
       status)
-        if launchctl print "gui/$(id -u)/${INSTANCES_PLIST_LABEL}" >/dev/null 2>&1; then ok "launchd agent '$INSTANCES_PLIST_LABEL' loaded (logs: $INSTANCES_LOG)"
+        if la_loaded "$INSTANCES_PLIST_LABEL"; then ok "launchd agent '$INSTANCES_PLIST_LABEL' loaded ($(la_where "$INSTANCES_PLIST_LABEL"); logs: $INSTANCES_LOG)"
         elif [ -f "$INSTANCES_AGENT_OFF" ]; then warn "launchd agent '$INSTANCES_PLIST_LABEL' is turned off — memex-local instances agent on"
         else warn "launchd agent '$INSTANCES_PLIST_LABEL' NOT loaded — memex-local instances agent on"; fi
         local d n
@@ -6953,8 +6961,8 @@ cmd_status() {
     kubectl get pods -n "$INGRESS_NS" 2>&1 || true
   fi
   step "launchd port-forward"
-  if launchctl print "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1; then
-    ok "agent '$PLIST_LABEL' loaded"
+  if la_loaded "$PLIST_LABEL"; then
+    ok "agent '$PLIST_LABEL' loaded ($(la_where "$PLIST_LABEL"))"
   else
     warn "agent '$PLIST_LABEL' not loaded"
   fi
@@ -8123,18 +8131,17 @@ install_buildhost_idle_agent() {
   mkdir -p "$HOME/Library/LaunchAgents" "$BACKLEASE_DIR"
   sed -e "s|__MEMEX_LOCAL__|${self}|g" -e "s|__HOME__|${LOCAL_HOME}|g" -e "s|__LOG__|${IDLE_LOG}|g" -e "s|__PROFILE__|${BUILD_PROFILE}|g" \
       "$share/com.memex.local.buildhost-idle.plist" > "$IDLE_PLIST_DST"
-  launchctl bootout "gui/$(id -u)" "$IDLE_PLIST_DST" >/dev/null 2>&1 || true
-  if launchctl bootstrap "gui/$(id -u)" "$IDLE_PLIST_DST" >/dev/null 2>&1; then
-    ok "launchd agent '$IDLE_PLIST_LABEL' loaded — idle-only models ($ACC_TOK_IDLE) run only while CI leaves the build VM idle (log: $IDLE_LOG)"
+  if la_load "$IDLE_PLIST_DST" >/dev/null; then
+    ok "launchd agent '$IDLE_PLIST_LABEL' loaded in $LA_LAST_DOMAIN — idle-only models ($ACC_TOK_IDLE) run only while CI leaves the build VM idle (log: $IDLE_LOG)"
   else
-    warn "could not load the launchd agent '$IDLE_PLIST_LABEL' (no GUI session?) — the idle-only models are never served; the build VM keeps serving CI"
+    warn "could not load the launchd agent '$IDLE_PLIST_LABEL' (the line above names why) — the idle-only models are never served; the build VM keeps serving CI"
     return 1
   fi
 }
 
 uninstall_buildhost_idle_agent() {
   if [ -f "$IDLE_PLIST_DST" ]; then
-    launchctl bootout "gui/$(id -u)" "$IDLE_PLIST_DST" >/dev/null 2>&1 || true
+    la_unload "$IDLE_PLIST_DST"
     rm -f "$IDLE_PLIST_DST"
     ok "launchd agent '$IDLE_PLIST_LABEL' removed"
   fi
@@ -8185,7 +8192,7 @@ cmd_buildhost_idle() {
     status)
       accept_load
       info "idle-only models: ${ACC_TOK_IDLE:-none declared} — $(idle_state_line)"
-      if launchctl print "gui/$(id -u)/${IDLE_PLIST_LABEL}" >/dev/null 2>&1; then ok "governor '$IDLE_PLIST_LABEL' loaded (log: $IDLE_LOG)"
+      if la_loaded "$IDLE_PLIST_LABEL"; then ok "governor '$IDLE_PLIST_LABEL' loaded ($(la_where "$IDLE_PLIST_LABEL"); log: $IDLE_LOG)"
       else info "governor '$IDLE_PLIST_LABEL' not loaded"; fi
       [ -f "$IDLE_LOG" ] && tail -5 "$IDLE_LOG" | sed 's/^/  /'
       return 0 ;;
