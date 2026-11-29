@@ -2055,6 +2055,52 @@ pgrep -f "$HL/home/.memex-local/port-forward.sh" >/dev/null 2>&1 \
   || ok "the headless tests leave no port-forward process behind"
 rm -rf "$HL"
 
+echo "── SSH-only Mac (no console session): agents load as Background copies in user/<uid> (control triage 2026-11-29) ──"
+LA="$(mktemp -d)"; mkdir -p "$LA/stubs" "$LA/home/Library/LaunchAgents" "$LA/home/.memex-local"
+LAUID="$(id -u)"
+# launchctl: no gui domain (125, as measured over SSH); bootstrap answers LA_BOOT_RC; every call logged
+cat > "$LA/stubs/launchctl" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$FAKE_LAUNCHCTL_LOG"
+case "$1 $2" in "print gui/"*) exit 125 ;; "print user/"*) exit 113 ;; esac
+[ "$1" = bootstrap ] && exit "${LA_BOOT_RC:-0}"
+exit 0
+EOF
+printf '#!/bin/bash\nexit 1\n' > "$LA/stubs/sudo"
+chmod +x "$LA/stubs/launchctl" "$LA/stubs/sudo"
+LASH="$HERE/../share/launchd-agent.sh"
+printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key><string>com.memex.local.backlease</string><key>ProgramArguments</key><array><string>/bin/true</string></array></dict></plist>\n' \
+  > "$LA/home/Library/LaunchAgents/com.memex.local.backlease.plist"
+lal() { : > "$LA/launchctl.log"; OUT="$(env PATH="$LA/stubs:$PATH" HOME="$LA/home" MEMEX_LOCAL_HOME="$LA/home/.memex-local" FAKE_LAUNCHCTL_LOG="$LA/launchctl.log" "$@" 2>&1)"; RC=$?; }
+lal bash "$LASH" load "$LA/home/Library/LaunchAgents/com.memex.local.backlease.plist"
+COPY="$LA/home/.memex-local/launchd-bg/com.memex.local.backlease.plist"
+[ "$RC" = 0 ] && [ "$OUT" = "user/$LAUID" ] && grep -qx "bootstrap user/$LAUID $COPY" "$LA/launchctl.log" \
+  && ok "no gui domain: the agent is bootstrapped into user/<uid> from its Background copy (never gui/<uid>)" || bad "la load headless" "rc=$RC out=$OUT $(cat "$LA/launchctl.log")"
+! grep -q "^bootstrap gui/" "$LA/launchctl.log" && ok "…and gui/<uid> is never bootstrapped" || bad "no gui bootstrap" "$(cat "$LA/launchctl.log")"
+python3 -I -c 'import plistlib,sys; d=plistlib.load(open(sys.argv[1],"rb")); o=plistlib.load(open(sys.argv[2],"rb")); sys.exit(0 if d.get("LimitLoadToSessionType")=="Background" and "LimitLoadToSessionType" not in o and d["ProgramArguments"]==o["ProgramArguments"] else 1)' \
+  "$COPY" "$LA/home/Library/LaunchAgents/com.memex.local.backlease.plist" \
+  && ok "the copy carries LimitLoadToSessionType=Background and the same job; the LaunchAgents plist is untouched" || bad "background copy" "$(cat "$COPY" 2>&1)"
+grep -qx "bootout gui/$LAUID/com.memex.local.backlease" "$LA/launchctl.log" && grep -qx "bootout user/$LAUID/com.memex.local.backlease" "$LA/launchctl.log" \
+  && ok "the reload boots the job out of BOTH domains first (idempotent)" || bad "bootout both" "$(cat "$LA/launchctl.log")"
+lal env LA_BOOT_RC=5 bash "$LASH" load "$LA/home/Library/LaunchAgents/com.memex.local.backlease.plist"
+case "$RC:$OUT" in 0:*) bad "a refused bootstrap is not a success" "$OUT" ;; *"fleet bootstrap"*"sudo launchctl bootstrap user/$LAUID $COPY"*) [ -f "$COPY" ] && ok "a refused user/<uid> bootstrap fails, keeps the copy for the fleet bootstrap and names the root command" || bad "copy kept" "" ;; *) bad "refused bootstrap" "rc=$RC: $OUT" ;; esac
+lal bash "$LASH" unload "$LA/home/Library/LaunchAgents/com.memex.local.backlease.plist"
+[ ! -e "$COPY" ] && grep -qx "bootout user/$LAUID/com.memex.local.backlease" "$LA/launchctl.log" && ok "unload boots out both domains and removes the Background copy" || bad "la unload" "$(cat "$LA/launchctl.log")"
+# install_launchd on an SSH-only Mac whose bootstrap is refused: `up` does not end at 'Bootstrap failed: 125'
+lal env LA_BOOT_RC=5 MEMEX_PF_BIND_BUDGET=2 MEMEX_LOCAL_LIB=1 bash -c 'PATH="$3:$2:$PATH"; . "$1"; install_launchd; echo "RC=$?"' _ "$CLI" "$STUBS" "$LA/stubs"
+case "$OUT" in *"not loaded — holding"*"RC=0"*) [ -s "$LA/home/.memex-local/port-forward.pid" ] && ok "up over SSH with launchd refusing: the port-forward is held as a background process and up continues" || bad "pf fallback pid" "$OUT" ;; *) bad "pf fallback" "$OUT" ;; esac
+HELD="$(cat "$LA/home/.memex-local/port-forward.pid" 2>/dev/null)"
+lal env MEMEX_PF_BIND_BUDGET=2 MEMEX_LOCAL_LIB=1 bash -c 'PATH="$3:$2:$PATH"; . "$1"; install_launchd; echo "RC=$?"' _ "$CLI" "$STUBS" "$LA/stubs"
+sleep 1
+case "$OUT" in *"loaded in user/$LAUID"*"RC=0"*) { [ -z "$HELD" ] || ! kill -0 "$HELD" 2>/dev/null; } && [ ! -e "$LA/home/.memex-local/port-forward.pid" ] \
+  && ok "once the launchd job loads, the forward held as a process is stopped and its pid record removed (one forward per port)" || bad "held forward reaped" "pid $HELD still alive: $OUT" ;; *) bad "held forward reaped" "$OUT" ;; esac
+env PATH="$LA/stubs:$STUBS:$PATH" HOME="$LA/home" MEMEX_LOCAL_HOME="$LA/home/.memex-local" FAKE_LAUNCHCTL_LOG="$LA/launchctl.log" MEMEX_LOCAL_LIB=1 \
+  bash -c '. "$1"; uninstall_launchd' _ "$CLI" >/dev/null 2>&1
+pkill -f "$LA/home/.memex-local/port-forward.sh" 2>/dev/null; sleep 1
+! grep -nE 'launchctl (bootstrap|bootout) "gui/\$\(id -u\)"' "$CLI" >/dev/null && ok "memex-local loads no agent straight into gui/<uid> any more (every site goes through la_load/la_unload)" \
+  || bad "a gui-only launchctl site is left" "$(grep -nE 'launchctl (bootstrap|bootout) "gui/\$\(id -u\)"' "$CLI")"
+rm -rf "$LA"
+
 echo "── auto-update: a Homebrew install follows the tap by default ────"
 # A fake keg: the CLI copied under …/Cellar/memex-local/<v>/libexec, which is what makes it a brew
 # install, plus a brew stub that reads/writes the installed version and the keg's share/ in a state dir.
