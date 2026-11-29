@@ -542,7 +542,8 @@ def portal_resources(spec, vm=None):
 
     mem_mi = int(mem_gi * 1024)
     limit_mem = "%dGi" % (mem_mi // 1024) if mem_mi % 1024 == 0 else "%dMi" % mem_mi
-    return {"requests": {"cpu": fmt_cpu(max(0.25, cpu / 2)), "memory": "%dMi" % max(1024, mem_mi // 2)},
+    # the 1 GiB floor never exceeds the limit (a request above its limit is refused at admission)
+    return {"requests": {"cpu": fmt_cpu(min(cpu, max(0.25, cpu / 2))), "memory": "%dMi" % min(mem_mi, max(1024, mem_mi // 2))},
             "limits": {"cpu": fmt_cpu(cpu), "memory": limit_mem}}
 
 
@@ -776,26 +777,48 @@ def wait_ready(name, progress, timeout=900):
     progress.step("Rollout", "Done", "portal ready")
 
 
-def wait_migration(name, progress, timeout=600):
+MIGRATION_POLL_S = float(os.environ.get("MEMEX_INSTANCES_MIGRATION_POLL_S", "3"))
+
+
+def wait_migration(name, progress, timeout=None):
     """Wait for THIS release's migration Job (memex-migration-<revision>, the newest one) to complete. Every restart
     this executor issues comes AFTER it: the instances run the node's moving `:latest` tags (shared with the first
     instance), so a fresh pod may start a NEWER build than this instance's database was migrated for, and the
     portal's DbVersionGate then refuses to start (db_version 65 < expected 66 on an enterprise client's local
     instance, 2026-11-29). A Job that does not complete fails the operation: the portal is never restarted onto a
     database its build was not migrated for."""
+    if timeout is None:
+        timeout = int(os.environ.get("MEMEX_INSTANCES_MIGRATION_TIMEOUT_S", "600"))
     progress.step("Migration", "Running", "waiting for the migration Job (it runs on every helm upgrade)")
     jobs = kget_json("-n", namespace(name), "get", "jobs", "-l", "app.kubernetes.io/component=memex-migration")
     items = sorted((jobs or {}).get("items") or [], key=lambda j: j.get("metadata", {}).get("creationTimestamp", ""))
     if not items:
         raise Failed("no migration Job in %s after helm upgrade — the portal is not restarted onto an unmigrated database" % namespace(name))
     job = items[-1].get("metadata", {}).get("name", "")
-    p = run(kubectl("-n", namespace(name), "wait", "--for=condition=complete", "job/" + job, "--timeout=%ds" % timeout),
-            progress, timeout=timeout + 30, check=False)
-    if p.returncode != 0:
+    # Polled, not `kubectl wait --for=condition=complete`: that waits out its whole timeout on a Job that already
+    # FAILED (backoffLimit spent), so a broken migration surfaced only after ten minutes. Here Failed ends it at once.
+    # The Job's own init container waits for Postgres, so a database still starting (a `start`) is not a failure.
+    deadline = time.time() + timeout
+    verdict = "timeout"
+    while True:
+        st = (kget_json("-n", namespace(name), "get", "job", job) or {}).get("status") or {}
+        conds = {c.get("type"): c.get("status") for c in st.get("conditions") or []}
+        if st.get("succeeded") or conds.get("Complete") == "True":
+            verdict = "complete"
+            break
+        if conds.get("Failed") == "True":
+            verdict = "failed"
+            break
+        if time.time() >= deadline:
+            break
+        time.sleep(MIGRATION_POLL_S)
+    if verdict != "complete":
         logs = run(kubectl("-n", namespace(name), "logs", "job/" + job, "--tail=30"), check=False, quiet=True)
         for line in (logs.stdout or "").splitlines():
             progress.log(line)
-        raise Failed("the migration Job %s of %s did not complete within %d s — the portal was not restarted (its last log lines are in the log)" % (job, name, timeout))
+        progress.step("Migration", "Failed", job)
+        raise Failed("the migration Job %s of %s %s — the portal was not restarted (its last log lines are in the log)" % (
+            job, name, "FAILED" if verdict == "failed" else "did not complete within %d s" % timeout))
     progress.step("Migration", "Done", job)
 
 

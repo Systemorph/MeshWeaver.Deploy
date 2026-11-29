@@ -2870,7 +2870,7 @@ case "$a" in
   *" -n memex get secret memex-portal-secrets "*) printf '{"data":{"Authentication__Microsoft__ClientSecret":"%s"}}' "$(printf 'sign-in-secret-value-0123' | base64)" ;;
   *" -n memex get deployment memex-portal-deployment "*) printf '{"spec":{"template":{"spec":{"containers":[{"name":"memex-portal","image":"ghcr.io/systemorph/memex-portal-ai:latest"}]}}}}' ;;
   *" -n memex-proof get jobs "*) printf '{"items":[{"metadata":{"name":"memex-migration-1","creationTimestamp":"2026-11-08T00:00:00Z"}},{"metadata":{"name":"memex-migration-2","creationTimestamp":"2026-11-09T00:00:00Z"}}]}' ;;
-  *" wait --for=condition=complete "*) [ -n "${FAKE_MIG_FAIL:-}" ] && exit 1 ;;
+  *" -n memex-proof get job memex-migration-2 "*) if [ -n "${FAKE_MIG_FAIL:-}" ]; then printf '{"status":{"failed":7,"conditions":[{"type":"Failed","status":"True"}]}}'; else printf '{"status":{"succeeded":1,"conditions":[{"type":"Complete","status":"True"}]}}'; fi ;;
   *" -n memex get jobs "*) printf '{"items":[{"metadata":{"creationTimestamp":"2026-11-08T00:00:00Z"},"spec":{"template":{"spec":{"containers":[{"image":"ghcr.io/systemorph/memex-migration:latest"}]}}}}]}' ;;
   *" get namespace "*) [ -e "$IX_LOG/ns-exists" ] && printf '{}' || exit 1 ;;
   *" create namespace "*) printf 'apiVersion: v1\nkind: Namespace\n' ;;
@@ -3010,6 +3010,8 @@ r = m.portal_resources({"resources": {"cpu": 4, "memoryGi": 7}}, {"vmCpu": 6, "v
 assert r == {"requests": {"cpu": "2", "memory": "3584Mi"}, "limits": {"cpu": "4", "memory": "7Gi"}}, r
 r = m.portal_resources({"resources": {"cpu": 8, "memoryGi": 12}}, {"vmCpu": 6, "vmMemoryGi": 9.5})
 assert r == {"requests": {"cpu": "3", "memory": "4864Mi"}, "limits": {"cpu": "6", "memory": "9728Mi"}}, r
+r = m.portal_resources({"resources": {"cpu": 2, "memoryGi": 2}}, {"vmCpu": 0.2, "vmMemoryGi": 0.8})
+assert r == {"requests": {"cpu": "200m", "memory": "819Mi"}, "limits": {"cpu": "200m", "memory": "819Mi"}}, r  # floors never above the limit
 r = m.portal_resources({"resources": {"cpu": 0.5, "memoryGi": 2}})
 assert r == {"requests": {"cpu": "250m", "memory": "1024Mi"}, "limits": {"cpu": "500m", "memory": "2Gi"}}, r
 PY2
@@ -3017,7 +3019,7 @@ PY2
 : > "$IX/kubectl.log"; : > "$IX/helm.log"
 job local-instance-proof-update-a "$(J local-instance-proof-update-a update proof ',"spec":{}')"; runonce
 case "$(res local-instance-proof-update-a)" in "Succeeded|"*) ;; *) bad "update" "$(res local-instance-proof-update-a) $(cat "$IX/agent.out")" ;; esac
-W="$(grep -n 'wait --for=condition=complete job/memex-migration-2' "$IX/kubectl.log" | head -1 | cut -d: -f1)"
+W="$(grep -n 'get job memex-migration-2' "$IX/kubectl.log" | head -1 | cut -d: -f1)"
 RR="$(grep -n 'rollout restart deployment/memex-portal-deployment' "$IX/kubectl.log" | head -1 | cut -d: -f1)"
 [ -n "$W" ] && [ -n "$RR" ] && [ "$W" -lt "$RR" ] && [ "$(grep -c '^upgrade' "$IX/helm.log")" = 1 ] \
   && ok "update: helm upgrade, then the newest migration Job (memex-migration-2) completes, then the portal restarts" || bad "update order" "$(cat "$IX/kubectl.log")"
@@ -3026,13 +3028,13 @@ python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); assert v["pluginCat
 # A migration that does not complete fails the update and never restarts the portal onto the unmigrated database.
 : > "$IX/kubectl.log"
 job local-instance-proof-update-b "$(J local-instance-proof-update-b update proof ',"spec":{}')"; ix FAKE_MIG_FAIL=1 "$CLI" instances agent run-once >"$IX/agent.out" 2>&1
-case "$(res local-instance-proof-update-b)" in "Failed|"*"migration Job memex-migration-2"*"not restarted"*) ! grep -q 'rollout restart' "$IX/kubectl.log" \
-  && ok "a migration that does not complete fails the update, naming the Job, and the portal is NOT restarted" || bad "restart after failed migration" "$(cat "$IX/kubectl.log")" ;;
+case "$(res local-instance-proof-update-b)" in "Failed|"*"migration Job memex-migration-2"*"FAILED"*"not restarted"*) ! grep -q 'rollout restart' "$IX/kubectl.log" \
+  && ok "a FAILED migration Job fails the update at once (polled, never a 600 s wait), naming the Job, and the portal is NOT restarted" || bad "restart after failed migration" "$(cat "$IX/kubectl.log")" ;;
   *) bad "failed migration" "$(res local-instance-proof-update-b)" ;; esac
 # follow-images (memex-local update, after moving the node's images): every running instance migrates, then restarts.
 : > "$IX/kubectl.log"
 OUT="$(ix "$CLI" instances follow-images 2>&1)"; RC=$?
-W="$(grep -n 'wait --for=condition=complete' "$IX/kubectl.log" | head -1 | cut -d: -f1)"; RR="$(grep -n 'rollout restart' "$IX/kubectl.log" | head -1 | cut -d: -f1)"
+W="$(grep -n 'get job memex-migration-2' "$IX/kubectl.log" | head -1 | cut -d: -f1)"; RR="$(grep -n 'rollout restart' "$IX/kubectl.log" | head -1 | cut -d: -f1)"
 [ "$RC" = 0 ] && [ -n "$W" ] && [ -n "$RR" ] && [ "$W" -lt "$RR" ] && ok "instances follow-images: the running instance is migrated, then restarted" || bad "follow-images" "rc=$RC $OUT $(cat "$IX/kubectl.log")"
 grep -q 'instances_exec follow-images' "$CLI" && ok "memex-local update hands every further instance to follow-images after it moved the images" || bad "update → follow-images" ""
 touch "$IX/ns-exists"
