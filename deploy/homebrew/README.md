@@ -431,7 +431,7 @@ memex-local instances create proof --host proof.<machine>.net.<domain> --owner-i
 memex-local instances list [--json]          # the inventory (below)
 memex-local instances stop proof             # portal + database scaled to 0, data kept
 memex-local instances start proof            # capacity-checked, scaled back to 1
-memex-local instances update proof [--cpu 3] # re-layers, onto the image the first instance runs now
+memex-local instances update proof [--cpu 3] # re-layers, migrates (waits for the release's migration Job), then restarts
 memex-local instances remove proof --confirm proof   # helm uninstall + the namespace, database and data volumes
 ```
 
@@ -439,14 +439,27 @@ memex-local instances remove proof --confirm proof   # helm uninstall + the name
 `llm.yaml`), registry mode, the fleet-host template, then the instance's own two layers in
 `~/.memex-local/instance-state/<name>/` — `values.json` (registry id `<machine>-<name>` at the SAME registry as
 the first instance, OPEN registration; `PluginCatalog__InstallByDefault__N` = `Plugins/Hosting` then the spec's
-packages, with `InstallPreInstalledPackages`; the owner as `Auth__GlobalAdmins__0` + `Instance__Owner__Id/Email`;
-`Portal__InstanceName`; the resources as requests and limits; the Ingress for the host with its TLS Secret; the
+packages, with `InstallPreInstalledPackages`, and one NAMED registry `pluginCatalog.registries[{name, url, ref}]` per
+`<Source>` those entries use (`Plugins` first), each at the registry URL — the platform matches an entry's `<Source>`
+against the registries' NAMES, so `registryUrl` alone (one source named by its URL) installed nothing; the owner as `Auth__GlobalAdmins__0` + `Instance__Owner__Id/Email`;
+`Portal__InstanceName`; the resources: LIMITS = the spec, clamped to the VM's allocatable size, REQUESTS = half
+the limits — the chart rolls surge-first (maxSurge 1 / maxUnavailable 0), so during a roll both pods are scheduled,
+and the capacity check reserves the full spec (steady request + surge request); with requests equal to limits a
+4 CPU / 7 GiB instance on a 6 CPU / 10 GiB VM rolled into a surge pod that stayed Pending; the Ingress for the host with its TLS Secret; the
 first instance's Microsoft sign-in, invitation-only, development sign-in off; the model endpoints pointed at the
 instance's OWN namespace) and `secret-values.json` (0600: its Postgres password, master key, the sign-in secret).
 The sign-in and the inherited model keys are read from the first instance's RENDERED configuration (its
 ConfigMap and Secret), so they are what it actually runs, whichever layer set them. **Excluded:** the back-lease,
 fleet, build-host, publish, internal and bridge layers and the first instance's overlay — those are the first
 instance's own (its heartbeat, its keys, its names).
+
+**Migration before every restart.** The instances run the node's moving `:latest` tags, shared with the first
+instance, so any fresh pod may start a newer build than the instance's database was migrated for — the portal's
+`DbVersionGate` then refuses to start. So `update` and `start` re-render the release (a fresh
+`memex-migration-<revision>` Job), wait for that Job to complete, and only then restart the portal; a Job that does
+not complete fails the operation and nothing is restarted. `memex-local update`, after it moved the images, runs
+`instances follow-images`: the same migrate-then-restart for every running instance (a stopped one migrates at its
+`start`).
 
 **Refused** (nothing changed, exit 3): a name not `^[a-z][a-z0-9-]{1,22}[a-z0-9]$`, a reserved one (`memex
 control build e2e www api default monitoring ingress-nginx kube-system`, `kube-*`), a package not

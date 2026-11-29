@@ -511,7 +511,42 @@ EMBEDDING_KEYS = ("Embedding__Provider", "Embedding__Endpoint", "Embedding__Mode
 SIGNIN_KEYS = ("Authentication__Microsoft__ClientId", "Authentication__Microsoft__TenantId")
 
 
-def build_layers(name, spec, first_cfg, client_secret, portal_image, migration_image, pg_password, master_key):
+def package_sources(packages):
+    """The <Source> of each <Source>/<Package> entry, in first-use order, each once."""
+    out = []
+    for p in packages:
+        src = p.split("/", 1)[0]
+        if src not in out:
+            out.append(src)
+    return out
+
+
+def portal_resources(spec, vm=None):
+    """The portal container's requests and limits. The LIMITS are the spec (what the instance may use), clamped to
+    the VM's allocatable size when it is known (a limit above the VM is a promise the VM cannot keep). The REQUESTS
+    are HALF the limits: the chart rolls surge-first (maxSurge 1 / maxUnavailable 0 — load-bearing for the bake
+    gate, never changed here), so during every roll the old and the new pod are both scheduled, and with
+    requests == limits the surge pod needed a second full allotment: 4 CPU / 7 GiB on a 6 CPU / 10 GiB VM stayed
+    Pending for 36 hours (an enterprise client's local instance, 2026-11-27). check_capacity reserves the full spec
+    — the steady pod's request plus the surge pod's — so an admitted instance can always roll."""
+    cpu = float(spec["resources"]["cpu"])
+    mem_gi = float(spec["resources"]["memoryGi"])
+    if vm:
+        if vm.get("vmCpu"):
+            cpu = min(cpu, float(vm["vmCpu"]))
+        if vm.get("vmMemoryGi"):
+            mem_gi = min(mem_gi, float(vm["vmMemoryGi"]))
+
+    def fmt_cpu(v):
+        return str(int(v)) if float(v).is_integer() else "%dm" % int(round(v * 1000))
+
+    mem_mi = int(mem_gi * 1024)
+    limit_mem = "%dGi" % (mem_mi // 1024) if mem_mi % 1024 == 0 else "%dMi" % mem_mi
+    return {"requests": {"cpu": fmt_cpu(max(0.25, cpu / 2)), "memory": "%dMi" % max(1024, mem_mi // 2)},
+            "limits": {"cpu": fmt_cpu(cpu), "memory": limit_mem}}
+
+
+def build_layers(name, spec, first_cfg, client_secret, portal_image, migration_image, pg_password, master_key, vm=None):
     """(values, secrets) — the two per-instance layers, as data (written as JSON, which helm reads as YAML).
     The back-lease, fleet, build-host and publish layers are deliberately ABSENT: they belong to the Mac's first
     instance (its heartbeat, its keys, its build host, its public names)."""
@@ -552,17 +587,23 @@ def build_layers(name, spec, first_cfg, client_secret, portal_image, migration_i
         # the Mac's measured window belongs to ITS model; another model's stays undeclared (blank = not rendered)
         portal_cfg["OpenAICompatible__ContextWindowTokens__0__Model"] = ""
         portal_cfg["OpenAICompatible__ContextWindowTokens__0__Tokens"] = ""
-    cpu = spec["resources"]["cpu"]
-    mem = "%dGi" % spec["resources"]["memoryGi"]
     values = {
         "portal": {"image": portal_image},
         "migration": {"image": migration_image},
         "persistDataVolume": False,
         "persistence": {"data": {"claimName": "memex-data", "create": True, "size": "%dGi" % spec["resources"]["storageGi"],
                                  "storageClass": STORAGE_CLASS, "accessMode": "ReadWriteOnce"}},
-        "resources": {"portal": {"requests": {"cpu": str(cpu), "memory": mem}, "limits": {"cpu": str(cpu), "memory": mem}}},
+        "resources": {"portal": portal_resources(spec, vm)},
+        # 🚨 NAMED sources, one per <Source> the package set uses (Hosting first, so `Plugins` always): every
+        # InstallByDefault entry is <Source>/<Package>, and the platform matches the <Source> against the NAMES of
+        # its registries. registryUrl alone is ONE source named by its URL, so no entry matched and the instance
+        # installed nothing ("N InstallByDefault pattern(s) name a source this installation does not have") —
+        # measured on an enterprise client's local instance, 2026-11-27. The same URL serves every source: the
+        # registry decides what this instance is granted.
         "pluginCatalog": {"registryUrl": env("MEMEX_INSTANCES_REGISTRY_URL"), "instanceId": "%s-%s" % (machine(), name),
-                          "homeUrl": "https://" + host, "installByDefault": []},
+                          "homeUrl": "https://" + host, "installByDefault": [],
+                          "registries": [{"name": src, "url": env("MEMEX_INSTANCES_REGISTRY_URL"), "ref": "HEAD"}
+                                         for src in package_sources(packages)]},
         "ingress": {"enabled": True, "host": host, "additionalHosts": [], "tlsSecret": "%s-tls" % namespace(name),
                     "clusterIssuer": "none"},
         "config": {"memex_portal": portal_cfg},
@@ -735,6 +776,29 @@ def wait_ready(name, progress, timeout=900):
     progress.step("Rollout", "Done", "portal ready")
 
 
+def wait_migration(name, progress, timeout=600):
+    """Wait for THIS release's migration Job (memex-migration-<revision>, the newest one) to complete. Every restart
+    this executor issues comes AFTER it: the instances run the node's moving `:latest` tags (shared with the first
+    instance), so a fresh pod may start a NEWER build than this instance's database was migrated for, and the
+    portal's DbVersionGate then refuses to start (db_version 65 < expected 66 on an enterprise client's local
+    instance, 2026-11-29). A Job that does not complete fails the operation: the portal is never restarted onto a
+    database its build was not migrated for."""
+    progress.step("Migration", "Running", "waiting for the migration Job (it runs on every helm upgrade)")
+    jobs = kget_json("-n", namespace(name), "get", "jobs", "-l", "app.kubernetes.io/component=memex-migration")
+    items = sorted((jobs or {}).get("items") or [], key=lambda j: j.get("metadata", {}).get("creationTimestamp", ""))
+    if not items:
+        raise Failed("no migration Job in %s after helm upgrade — the portal is not restarted onto an unmigrated database" % namespace(name))
+    job = items[-1].get("metadata", {}).get("name", "")
+    p = run(kubectl("-n", namespace(name), "wait", "--for=condition=complete", "job/" + job, "--timeout=%ds" % timeout),
+            progress, timeout=timeout + 30, check=False)
+    if p.returncode != 0:
+        logs = run(kubectl("-n", namespace(name), "logs", "job/" + job, "--tail=30"), check=False, quiet=True)
+        for line in (logs.stdout or "").splitlines():
+            progress.log(line)
+        raise Failed("the migration Job %s of %s did not complete within %d s — the portal was not restarted (its last log lines are in the log)" % (job, name, timeout))
+    progress.step("Migration", "Done", job)
+
+
 def health(name):
     """(health, detail) — the instance's own /health, read THROUGH THE CLUSTER (the API server's service proxy),
     never through the private network."""
@@ -764,7 +828,7 @@ def deploy(name, spec, progress):
     s = instance_secrets(name)
     progress.redact.update({s["postgresPassword"], s["masterKey"]})
     values, secret_values = build_layers(name, spec, first_cfg, client_secret, portal_image, migration_image,
-                                         s["postgresPassword"], s["masterKey"])
+                                         s["postgresPassword"], s["masterKey"], capacity())
     d = state_dir(name)
     write_json_atomic(os.path.join(d, "values.json"), values, 0o600)
     write_json_atomic(os.path.join(d, "secret-values.json"), secret_values, 0o600)
@@ -843,7 +907,9 @@ def op_update(name, change, progress):
         scale(name, 0, progress)
         progress.step("Rollout", "Skipped", "the instance is stopped — the new configuration applies at the next start")
         return "updated %s (stopped; applies at start)" % name
-    # :latest under IfNotPresent: the same tag may name new bytes the first instance already runs — a fresh pod takes them.
+    # :latest under IfNotPresent: the same tag may name new bytes the first instance already runs — a fresh pod takes
+    # them, so the restart comes only after THIS database is migrated for them.
+    wait_migration(name, progress)
     run(kubectl("-n", namespace(name), "rollout", "restart", "deployment/memex-portal-deployment"), progress)
     wait_ready(name, progress)
     h, detail = health(name)
@@ -861,6 +927,11 @@ def op_start(name, progress):
     spec["stopped"] = False
     save_spec(name, spec)
     progress.result["url"] = "https://" + spec["hostName"]
+    # The node's :latest may have moved while the instance was stopped: re-render and migrate (helm upgrade runs a
+    # fresh migration Job), then restart the portal so it does not sit in the gate's back-off.
+    deploy(name, spec, progress)
+    wait_migration(name, progress)
+    run(kubectl("-n", namespace(name), "rollout", "restart", "deployment/memex-portal-deployment"), progress)
     wait_ready(name, progress, timeout=600)
     h, detail = health(name)
     progress.step("Health", "Done" if h in ("Healthy", "Degraded") else "Failed", detail)
@@ -1305,7 +1376,8 @@ USAGE = """usage: memex-local instances <command>
   start <name> | stop <name> | remove <name> --confirm <name>
   list [--json]
   agent {on|off|status|run|run-once}
-  renew-certs"""
+  renew-certs
+  follow-images     (memex-local update runs it: migrate, then restart, every running instance onto the new images)"""
 
 
 def parse_flags(argv, allowed):
@@ -1380,6 +1452,17 @@ def cli(argv):
         for i in inv["instances"]:
             print("  %-24s %-9s %-5s %-11s %s  %s" % (i["name"], i["state"], i["ready"], i["health"], i["url"] or "-", i["healthDetail"]))
         return 0
+    if cmd == "follow-images":
+        # memex-local update runs this after it moved the node's images: every running instance is migrated for
+        # the new build, then restarted onto it (an update with no change). A stopped one migrates at its start.
+        rc = 0
+        for n in instance_names():
+            if (load_spec(n) or {}).get("stopped"):
+                print("info %s is stopped — it migrates at its next start" % n)
+                continue
+            if run_job({"operation": "update", "name": n, "spec": {}, "confirm": None}, Progress()) != 0:
+                rc = 1
+        return rc
     if cmd == "renew-certs":
         p = Progress()
         for n in instance_names():

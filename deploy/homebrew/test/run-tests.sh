@@ -2869,6 +2869,8 @@ case "$a" in
   *" -n memex get configmap memex-portal-config "*) printf '{"data":{"Authentication__Microsoft__ClientId":"00000000-client","Authentication__Microsoft__TenantId":"00000000-tenant","Hosting__Deployment":"mac-1","Hosting__BackLease__Enabled":"true","Embedding__Provider":"OpenAICompatible","Embedding__Endpoint":"http://ollama.memex.svc.cluster.local:11434/v1","Embedding__Model":"bge-m3","OpenAICompatible__DataResidency":"CH"}}' ;;
   *" -n memex get secret memex-portal-secrets "*) printf '{"data":{"Authentication__Microsoft__ClientSecret":"%s"}}' "$(printf 'sign-in-secret-value-0123' | base64)" ;;
   *" -n memex get deployment memex-portal-deployment "*) printf '{"spec":{"template":{"spec":{"containers":[{"name":"memex-portal","image":"ghcr.io/systemorph/memex-portal-ai:latest"}]}}}}' ;;
+  *" -n memex-proof get jobs "*) printf '{"items":[{"metadata":{"name":"memex-migration-1","creationTimestamp":"2026-11-08T00:00:00Z"}},{"metadata":{"name":"memex-migration-2","creationTimestamp":"2026-11-09T00:00:00Z"}}]}' ;;
+  *" wait --for=condition=complete "*) [ -n "${FAKE_MIG_FAIL:-}" ] && exit 1 ;;
   *" -n memex get jobs "*) printf '{"items":[{"metadata":{"creationTimestamp":"2026-11-08T00:00:00Z"},"spec":{"template":{"spec":{"containers":[{"image":"ghcr.io/systemorph/memex-migration:latest"}]}}}}]}' ;;
   *" get namespace "*) [ -e "$IX_LOG/ns-exists" ] && printf '{}' || exit 1 ;;
   *" create namespace "*) printf 'apiVersion: v1\nkind: Namespace\n' ;;
@@ -2965,7 +2967,11 @@ assert v["pluginCatalog"]["registryUrl"] == "https://registry.example.com"
 assert v["ingress"]["host"] == "proof.mac-1.net.example.com" and v["ingress"]["tlsSecret"] == "memex-proof-tls"
 assert [c["PluginCatalog__InstallByDefault__%d" % i] for i in range(2)] == ["Plugins/Hosting", "Plugins/Notes"]
 assert c["PluginCatalog__InstallPreInstalledPackages"] == "true"
-assert v["resources"]["portal"]["requests"] == {"cpu": "2", "memory": "6Gi"}
+# requests BELOW limits: the surge-first roll schedules the old and the new pod together (half each = the spec)
+assert v["resources"]["portal"]["limits"] == {"cpu": "2", "memory": "6Gi"}, v["resources"]
+assert v["resources"]["portal"]["requests"] == {"cpu": "1", "memory": "3072Mi"}, v["resources"]
+# one NAMED registry per <Source> the packages use (Hosting first → Plugins), each at the registry URL
+assert v["pluginCatalog"]["registries"] == [{"name": "Plugins", "url": "https://registry.example.com", "ref": "HEAD"}], v["pluginCatalog"]
 assert v["persistDataVolume"] is False and v["persistence"]["data"]["create"] is True and v["persistence"]["data"]["size"] == "20Gi"
 assert c["Authentication__Microsoft__ClientId"] == "00000000-client" and c["Authentication__EnableDevLogin"] == "false"
 assert c["Embedding__Endpoint"] == "http://ollama.memex-proof.svc.cluster.local:11434/v1", c["Embedding__Endpoint"]
@@ -2995,6 +3001,40 @@ want = {"name", "namespace", "release", "hostName", "url", "state", "ready", "he
 assert want <= set(i), set(i) ^ want
 assert i["state"] == "Running" and i["health"] == "Healthy" and i["nameResolves"] is False and i["registeredAs"] == "mac-1-proof", i
 PY2
+# Several sources → one named registry each, in first-use order; limits clamped to the VM; requests half the limits.
+python3 -I - "$HERE/../share/instances.py" <<'PY2' && ok "named registries: one per <Source> (Plugins first, each once); resources: requests half the limits, limits clamped to the VM" || bad "registries/resources units" ""
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("instances", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+assert m.package_sources(["Plugins/Hosting", "Plugins/Essentials", "Reinsurance/Claims", "Acme/X", "Reinsurance/Portfolio"]) == ["Plugins", "Reinsurance", "Acme"]
+r = m.portal_resources({"resources": {"cpu": 4, "memoryGi": 7}}, {"vmCpu": 6, "vmMemoryGi": 9.7})
+assert r == {"requests": {"cpu": "2", "memory": "3584Mi"}, "limits": {"cpu": "4", "memory": "7Gi"}}, r
+r = m.portal_resources({"resources": {"cpu": 8, "memoryGi": 12}}, {"vmCpu": 6, "vmMemoryGi": 9.5})
+assert r == {"requests": {"cpu": "3", "memory": "4864Mi"}, "limits": {"cpu": "6", "memory": "9728Mi"}}, r
+r = m.portal_resources({"resources": {"cpu": 0.5, "memoryGi": 2}})
+assert r == {"requests": {"cpu": "250m", "memory": "1024Mi"}, "limits": {"cpu": "500m", "memory": "2Gi"}}, r
+PY2
+# update: helm upgrade (a fresh migration Job) → the NEWEST Job completes → only THEN the restart.
+: > "$IX/kubectl.log"; : > "$IX/helm.log"
+job local-instance-proof-update-a "$(J local-instance-proof-update-a update proof ',"spec":{}')"; runonce
+case "$(res local-instance-proof-update-a)" in "Succeeded|"*) ;; *) bad "update" "$(res local-instance-proof-update-a) $(cat "$IX/agent.out")" ;; esac
+W="$(grep -n 'wait --for=condition=complete job/memex-migration-2' "$IX/kubectl.log" | head -1 | cut -d: -f1)"
+RR="$(grep -n 'rollout restart deployment/memex-portal-deployment' "$IX/kubectl.log" | head -1 | cut -d: -f1)"
+[ -n "$W" ] && [ -n "$RR" ] && [ "$W" -lt "$RR" ] && [ "$(grep -c '^upgrade' "$IX/helm.log")" = 1 ] \
+  && ok "update: helm upgrade, then the newest migration Job (memex-migration-2) completes, then the portal restarts" || bad "update order" "$(cat "$IX/kubectl.log")"
+python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); assert v["pluginCatalog"]["registries"][0]["name"] == "Plugins"' "$ST/values.json" \
+  && ok "update re-renders the named registries (they are part of the instance's own layer, never hand-added)" || bad "update keeps registries" "$(cat "$ST/values.json")"
+# A migration that does not complete fails the update and never restarts the portal onto the unmigrated database.
+: > "$IX/kubectl.log"
+job local-instance-proof-update-b "$(J local-instance-proof-update-b update proof ',"spec":{}')"; ix FAKE_MIG_FAIL=1 "$CLI" instances agent run-once >"$IX/agent.out" 2>&1
+case "$(res local-instance-proof-update-b)" in "Failed|"*"migration Job memex-migration-2"*"not restarted"*) ! grep -q 'rollout restart' "$IX/kubectl.log" \
+  && ok "a migration that does not complete fails the update, naming the Job, and the portal is NOT restarted" || bad "restart after failed migration" "$(cat "$IX/kubectl.log")" ;;
+  *) bad "failed migration" "$(res local-instance-proof-update-b)" ;; esac
+# follow-images (memex-local update, after moving the node's images): every running instance migrates, then restarts.
+: > "$IX/kubectl.log"
+OUT="$(ix "$CLI" instances follow-images 2>&1)"; RC=$?
+W="$(grep -n 'wait --for=condition=complete' "$IX/kubectl.log" | head -1 | cut -d: -f1)"; RR="$(grep -n 'rollout restart' "$IX/kubectl.log" | head -1 | cut -d: -f1)"
+[ "$RC" = 0 ] && [ -n "$W" ] && [ -n "$RR" ] && [ "$W" -lt "$RR" ] && ok "instances follow-images: the running instance is migrated, then restarted" || bad "follow-images" "rc=$RC $OUT $(cat "$IX/kubectl.log")"
+grep -q 'instances_exec follow-images' "$CLI" && ok "memex-local update hands every further instance to follow-images after it moved the images" || bad "update → follow-images" ""
 touch "$IX/ns-exists"
 job local-instance-proof2-create-a "$(J local-instance-proof2-create-a create proof ",\"spec\":$SPEC")"; runonce
 case "$(res local-instance-proof2-create-a)" in "Refused|"*"already exists"*) ok "creating a name that exists is Refused" ;; *) bad "duplicate create" "$(res local-instance-proof2-create-a)" ;; esac
