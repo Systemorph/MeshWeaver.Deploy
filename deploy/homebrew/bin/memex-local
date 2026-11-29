@@ -7450,6 +7450,14 @@ cmd_update() {
   fi
   info "A rollout invalidates the old port-forward binding — refreshing it (§8/§14)"
   install_launchd
+  # 🚨 The further instances run the SAME node-local :latest tags this update just moved, so their next pod start
+  # (a restart request, an eviction, a scheduled pending pod) would run the new build on a database migrated for the
+  # old one — DbVersionGate refuses it (db_version 65 < expected 66, measured 2026-11-29). Migrate each running one
+  # NOW (a fresh migration Job per release), then restart it onto the new build. Only when the images moved.
+  if [ "$image_source" != "skip" ] && [ -d "$LOCAL_HOME/instance-state" ] && instances_enabled; then
+    step "Migrating the further instances onto the new images (migration first, then restart)"
+    instances_exec follow-images || warn "a further instance did not follow the new images (above) — memex-local instances update <name> retries it"
+  fi
   ensure_instances_agent                          # the executor of the first instance's "new instance" GUI
   autoupdate_default                              # the CLI + chart follow the tap (default on a brew install)
   # An enrolled Mac's host sampler is a COPY under ~/.memex-local taken at enrolment: refresh it with this release's,
