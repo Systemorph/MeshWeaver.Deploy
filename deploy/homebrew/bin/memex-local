@@ -3198,6 +3198,143 @@ fleet_set_control() {
   return "$rc"
 }
 
+# ── TAILNET NAMES INSIDE THE VM (CoreDNS forwards them to the host's MagicDNS resolver) ──────────────────────────────────
+# The Mac resolves a private-network name (control's private name after `fleet set-control`) through tailscaled's
+# MagicDNS resolver, 100.100.100.100. The portal does NOT: it resolves inside the Colima VM, through k3s CoreDNS, whose
+# upstream is the VM's own resolver — which knows nothing of the tailnet. Measured 2026-11-29: after set-control to the
+# private name the portal logged `HttpRequestException: Name or service not known (<control>:443)` from the back-lease
+# heartbeat on every beat while the Mac itself answered /health 200, and the Mac had to be moved back to the public name.
+# So `up`/`update` (and through it `fleet set-control`, which applies with `update --skip-image`) declare one CoreDNS
+# server block per private name in k3s's `coredns-custom` ConfigMap (kube-system, key TAILNET_DNS_KEY; k3s CoreDNS
+# imports every `*.server` key) that forwards that name to the host's MagicDNS resolver. The VM's packets leave through
+# the Mac's network stack, whose routing table sends 100.64.0.0/10 into the tailnet interface — the same path the
+# portal's connection to the resolved address then takes.
+# WHICH names: every host this install reports to (the fleet control inbox, the back-lease ReportTo, the registry URL,
+# a pending set-control origin) that the MagicDNS resolver answers with a 100.64.0.0/10 address — asked of THAT
+# resolver, so a name is forwarded only where the forward target is proven to answer it. A public name is never
+# forwarded. MEMEX_TAILNET_DNS_ZONES adds declared zones (space-separated; `none` turns the forward off).
+readonly TAILNET_RESOLVER="${MEMEX_TAILNET_RESOLVER:-100.100.100.100}"
+readonly TAILNET_DNS_CM="coredns-custom"
+readonly TAILNET_DNS_KEY="memex-tailnet.server"
+
+# Is $1 an IPv4 address in 100.64.0.0/10 (the tailnet's CGNAT range)?
+is_tailnet_ip() {
+  local a b rest
+  case "$1" in *[!0123456789.]*|'') return 1 ;; esac
+  # a dotted quad, four non-empty octets — '100', '100.64' or '100.64.5' are not addresses
+  case "$1" in *.*.*.*.*|.*|*.|*..*) return 1 ;; *.*.*.*) ;; *) return 1 ;; esac
+  a="${1%%.*}"; rest="${1#*.}"; b="${rest%%.*}"
+  [ -n "$b" ] && [ "$a" = 100 ] && [ "$b" -ge 64 ] && [ "$b" -le 127 ]
+}
+
+# A DNS name as a CoreDNS zone admits it: lower-case letters, digits, dashes and dots, at least one dot.
+tailnet_zone_ok() {
+  case "$1" in *.*) ;; *) return 1 ;; esac
+  [ -z "$(printf '%s' "$1" | LC_ALL=C tr -d 'abcdefghijklmnopqrstuvwxyz0123456789.-')" ] || return 1
+  case ".$1." in *..*|*.-*|*-.*) return 1 ;; esac
+}
+
+# The host names of every URL this install reports to, one per line, deduplicated.
+tailnet_dns_candidate_hosts() {
+  local u h
+  for u in "$(fleet_value Hosting__ControlInbox__Url)" "$(backlease_control)" "$(registry_url)" "$(cat "$CONTROL_PENDING_FILE" 2>/dev/null || true)"; do
+    h="$(url_origin "$u")"; h="${h#*://}"; h="${h%%:*}"
+    if [ -n "$h" ]; then printf '%s\n' "$h"; fi
+  done | LC_ALL=C sort -u
+}
+
+# The names CoreDNS forwards to the MagicDNS resolver, one per line (declared zones, then the proven names), sorted.
+tailnet_dns_names() {
+  local z h ip
+  case " ${MEMEX_TAILNET_DNS_ZONES:-} " in *" none "*) return 0 ;; esac
+  {
+    for z in ${MEMEX_TAILNET_DNS_ZONES:-}; do
+      if tailnet_zone_ok "$z"; then printf '%s\n' "$z"; else warn "MEMEX_TAILNET_DNS_ZONES: '$z' is not a DNS zone — ignored" >&2; fi
+    done
+    if command -v dig >/dev/null 2>&1; then
+      tailnet_dns_candidate_hosts | while IFS= read -r h; do
+        ip="$(dig +short +time=2 +tries=1 "@$TAILNET_RESOLVER" "$h" A 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)"
+        [ -n "$ip" ] && is_tailnet_ip "$ip" || continue
+        # the name becomes a zone in a file CoreDNS imports wholesale: one it cannot parse would take the VM's DNS down
+        if tailnet_zone_ok "$h"; then printf '%s\n' "$h"; else warn "tailnet DNS: '$h' is not a lower-case DNS name — not forwarded" >&2; fi
+      done
+    fi
+  } | LC_ALL=C sort -u
+}
+
+# The ConfigMap value for the names on stdin: one server block per name.
+tailnet_dns_render() {
+  local n
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    printf '%s:53 {\n    errors\n    cache 30\n    forward . %s\n}\n' "$n" "$TAILNET_RESOLVER"
+  done
+}
+
+# What the cluster carries now (empty when nothing).
+tailnet_dns_current() {
+  kubectl -n kube-system get configmap "$TAILNET_DNS_CM" -o "jsonpath={.data.memex-tailnet\.server}" 2>/dev/null || true
+}
+
+# Declares (or removes) the forward. Never fails the caller: a portal that cannot resolve a private name is reported, and
+# the deploy that follows still runs (a Mac on public names needs none of this). Needs the cluster up.
+tailnet_dns_apply() {
+  local names want cur tmp list
+  names="$(tailnet_dns_names)"
+  want="$(printf '%s\n' "$names" | tailnet_dns_render)"
+  cur="$(tailnet_dns_current)"
+  list="$(printf '%s' "$names" | tr '\n' ' ' | sed 's/ $//')"
+  if [ "$want" = "$cur" ]; then
+    [ -z "$want" ] || ok "tailnet DNS: the portal VM resolves $list through $TAILNET_RESOLVER (unchanged)"
+    return 0
+  fi
+  if [ -z "$want" ]; then
+    kubectl -n kube-system patch configmap "$TAILNET_DNS_CM" --type=json -p "[{\"op\":\"remove\",\"path\":\"/data/${TAILNET_DNS_KEY}\"}]" >/dev/null 2>&1 \
+      || { warn "tailnet DNS: could not remove the forward from kube-system/$TAILNET_DNS_CM"; return 0; }
+    info "tailnet DNS: no private-network name to forward any more — the forward is removed"
+  else
+    step "tailnet DNS: forwarding $list to the host's MagicDNS resolver $TAILNET_RESOLVER (CoreDNS, kube-system/$TAILNET_DNS_CM)"
+    tmp="$(mktemp)" || { warn "tailnet DNS: no temporary file — not applied"; return 0; }
+    printf '%s\n' "$want" > "$tmp"
+    if ! kubectl -n kube-system create configmap "$TAILNET_DNS_CM" --from-file="$TAILNET_DNS_KEY=$tmp" --dry-run=client -o yaml \
+        | kubectl apply -f - >/dev/null 2>&1; then
+      rm -f "$tmp"; warn "tailnet DNS: could not write kube-system/$TAILNET_DNS_CM — the portal cannot resolve $list"; return 0
+    fi
+    rm -f "$tmp"
+  fi
+  # CoreDNS's reload plugin watches the Corefile, not the files it imports: restart it so the change is served now
+  if kubectl -n kube-system rollout restart deploy/coredns >/dev/null 2>&1 \
+      && kubectl -n kube-system rollout status deploy/coredns --timeout=120s >/dev/null 2>&1; then
+    ok "tailnet DNS: CoreDNS restarted on the new forward"
+  else
+    warn "tailnet DNS: CoreDNS did not restart cleanly — the forward applies once it does (kubectl -n kube-system get pods)"
+  fi
+  return 0
+}
+
+# doctor: which private names the portal VM is told to forward, and whether the portal resolves each one.
+tailnet_dns_report() {
+  local names n cur
+  names="$(tailnet_dns_names)"
+  cur="$(tailnet_dns_current)"
+  if [ -z "$names" ]; then
+    if [ -n "$cur" ]; then doc_red "tailnet DNS: the cluster still forwards names this install no longer reports to" "memex-local update --skip-image"
+    else doc_info "tailnet DNS: no URL this install reports to is a private-network name — no forward needed"; fi
+    return 0
+  fi
+  for n in $names; do
+    case "$cur" in
+      *"$n:53 {"*) ;;
+      *) doc_red "tailnet DNS: $n is a private-network name and the portal VM is NOT told to resolve it" "memex-local update --skip-image (declares the CoreDNS forward)"; continue ;;
+    esac
+    if kubectl -n "$NAMESPACE" exec deploy/memex-portal-deployment -- getent hosts "$n" >/dev/null 2>&1; then
+      doc_ok "tailnet DNS: the portal resolves $n (CoreDNS -> $TAILNET_RESOLVER)"
+    else
+      doc_red "tailnet DNS: the forward for $n is declared but the portal does not resolve it" "kubectl -n kube-system logs deploy/coredns; from the VM: colima ssh -- nslookup $n $TAILNET_RESOLVER"
+    fi
+  done
+}
+
 cmd_fleet() {
   local sub="${1:-status}"; shift || true
   case "$sub" in
@@ -6856,6 +6993,7 @@ cmd_up() {
 
   install_ingress_nginx                           # §5
   setup_tls                                       # §5
+  tailnet_dns_apply                               # private-network names resolve inside the VM
   # §10 BEFORE the deploy: the chat model is pulled first, so the deploy names it with the context window
   # Ollama reports for it (write_llm_auto_layer reads it from the model) and the smoke below can answer.
   setup_ollama                                    # §10
@@ -7398,6 +7536,7 @@ cmd_update() {
   # separately below. (There is no memex-migration *Deployment* — it was converted to a
   # run-once Job in dd49cd1bf; rolling a Deployment here is what used to break `update`.)
   ensure_ingress_no_hsts                          # §5 — an install made before 2026-11-11 sent HSTS for localhost
+  tailnet_dns_apply                               # private-network names resolve inside the VM (set-control applies here)
   helm_deploy                                     # §4 — bumps revision → fresh migration Job
 
   step "Waiting for the migration Job to finish (§4)"
@@ -8408,6 +8547,7 @@ cmd_doctor() {
   else
     warn "colima not running (run 'memex-local up')"
   fi
+  if colima_running; then step "Private-network names in the portal VM"; tailnet_dns_report; fi
   step "Local model (Ollama on this Mac — §10)"
   llm_host_probe || true
   ollama_tuning_report
