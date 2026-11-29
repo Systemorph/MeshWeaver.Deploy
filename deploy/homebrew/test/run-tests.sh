@@ -2037,6 +2037,11 @@ lal bash "$LASH" unload "$LA/home/Library/LaunchAgents/com.memex.local.backlease
 # install_launchd on an SSH-only Mac whose bootstrap is refused: `up` does not end at 'Bootstrap failed: 125'
 lal env LA_BOOT_RC=5 MEMEX_PF_BIND_BUDGET=2 MEMEX_LOCAL_LIB=1 bash -c 'PATH="$3:$2:$PATH"; . "$1"; install_launchd; echo "RC=$?"' _ "$CLI" "$STUBS" "$LA/stubs"
 case "$OUT" in *"not loaded — holding"*"RC=0"*) [ -s "$LA/home/.memex-local/port-forward.pid" ] && ok "up over SSH with launchd refusing: the port-forward is held as a background process and up continues" || bad "pf fallback pid" "$OUT" ;; *) bad "pf fallback" "$OUT" ;; esac
+HELD="$(cat "$LA/home/.memex-local/port-forward.pid" 2>/dev/null)"
+lal env MEMEX_PF_BIND_BUDGET=2 MEMEX_LOCAL_LIB=1 bash -c 'PATH="$3:$2:$PATH"; . "$1"; install_launchd; echo "RC=$?"' _ "$CLI" "$STUBS" "$LA/stubs"
+sleep 1
+case "$OUT" in *"loaded in user/$LAUID"*"RC=0"*) { [ -z "$HELD" ] || ! kill -0 "$HELD" 2>/dev/null; } && [ ! -e "$LA/home/.memex-local/port-forward.pid" ] \
+  && ok "once the launchd job loads, the forward held as a process is stopped and its pid record removed (one forward per port)" || bad "held forward reaped" "pid $HELD still alive: $OUT" ;; *) bad "held forward reaped" "$OUT" ;; esac
 env PATH="$LA/stubs:$STUBS:$PATH" HOME="$LA/home" MEMEX_LOCAL_HOME="$LA/home/.memex-local" FAKE_LAUNCHCTL_LOG="$LA/launchctl.log" MEMEX_LOCAL_LIB=1 \
   bash -c '. "$1"; uninstall_launchd' _ "$CLI" >/dev/null 2>&1
 pkill -f "$LA/home/.memex-local/port-forward.sh" 2>/dev/null; sleep 1

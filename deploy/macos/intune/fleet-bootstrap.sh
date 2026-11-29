@@ -1410,6 +1410,20 @@ jobs_bootout() {
 # each agent. A user/<uid> job runs AS that user (launchd ignores UserName outside the system domain), so loading a
 # user-owned plist as root grants it nothing; a copy that is a symlink or not owned by the user is refused anyway.
 # Reading `launchd`: "ok <n> loaded" / "failed <labels>".
+# memex-local holds the port-forward as a PROCESS when launchd refused its job (port-forward.pid); once the job loads,
+# that process ends — one forward per port. Only a live process of $user running port-forward.sh is signalled, as $user.
+stop_held_forward() {
+  local user="$1" pidf pid
+  pidf="$(user_home "$user")/.memex-local/port-forward.pid"
+  [ -f "$pidf" ] || return 0
+  pid="$(head -1 "$pidf" 2>/dev/null | awk '{print $1}')"
+  case "$pid" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$(ps -o user= -p "$pid" 2>/dev/null | tr -d ' ')" = "$user" ] || return 0
+  ps -o command= -p "$pid" 2>/dev/null | grep -q 'port-forward.sh' || return 0
+  log "launchd: the port-forward memex-local held as a process (pid $pid) ends — com.memex.local holds the port now"
+  run sudo -u "$user" kill "$pid" 2>/dev/null || true
+}
+
 step_background_agents() {
   local user="$1" uid dir f label loaded=0 failed="" n=0 owner
   uid="$(id -u "$user" 2>/dev/null)" || return 0
@@ -1425,7 +1439,9 @@ step_background_agents() {
       loaded=$((loaded + 1)); continue
     fi
     if launchctl print "user/$uid/$label" >/dev/null 2>&1; then loaded=$((loaded + 1)); continue; fi
-    if run launchctl bootstrap "user/$uid" "$f"; then log "launchd: loaded $label into user/$uid (Background — no console session)"; loaded=$((loaded + 1))
+    if run launchctl bootstrap "user/$uid" "$f"; then
+      log "launchd: loaded $label into user/$uid (Background — no console session)"; loaded=$((loaded + 1))
+      [ "$label" = com.memex.local ] && stop_held_forward "$user"
     else log "launchd: FAILED to load $label into user/$uid ($f)"; failed="$failed $label"; fi
   done
   [ "$n" -gt 0 ] || return 0

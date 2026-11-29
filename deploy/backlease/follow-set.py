@@ -825,7 +825,6 @@ def self_test() -> int:
         finally:
             del os.environ["MEMEX_LAUNCHD_BG_DIR"]
         calls.clear()
-        calls.clear()
         rc, line = set_control("build", "https://control.new.example/", fake, home)
         check("set-control: a second run is a no-op (nothing reloaded)", rc == 0 and not calls and "already reads" in line, (rc, line, calls))
         for bad in ("http://control.new.example", "https://control.new.example/api", "https://Control.New.example", "https://u@control.new.example"):

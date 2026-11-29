@@ -521,6 +521,15 @@ grep -q "^launchctl bootout user/$MYUID/com.memex.local" "$BG/calls" && ! grep -
   && ok "the person is at the console and the job runs in gui/<uid>: its Background twin is booted out (one copy)" || bad "bg twin" "$(cat "$BG/calls")"
 bgrun BG_FAIL=1
 case "$OUT" in *"FAILED to load com.memex.local"*"RC=1"*) grep -q '^failed .* com.memex.local$' "$BG/state/launchd" && ok "a refused bootstrap fails the step and names the agent in the reading" || bad "bg fail reading" "$(cat "$BG/state/launchd" 2>&1)" ;; *) bad "bg fail" "$OUT" ;; esac
+# memex-local held the forward as a process when launchd refused the job: once root loads the job, that process ends
+printf '#!/bin/bash\nsleep 60\n' > "$BG/port-forward.sh"; chmod +x "$BG/port-forward.sh"
+"$BG/port-forward.sh" & HELD=$!
+printf '%s\n' "$HELD" > "$BG/home/.memex-local/port-forward.pid"
+printf '#!/bin/bash\n[ "$1" = -u ] && shift 2\nexec "$@"\n' > "$BG/bin/sudo"; chmod +x "$BG/bin/sudo"
+bgrun
+sleep 1
+case "$OUT" in *"pid $HELD) ends"*) ! kill -0 "$HELD" 2>/dev/null && ok "loading com.memex.local ends the forward memex-local held as a process (one forward per port)" || { kill "$HELD" 2>/dev/null; bad "held forward still running" "$OUT"; } ;; *) kill "$HELD" 2>/dev/null; bad "held forward" "$OUT" ;; esac
+rm -f "$BG/bin/sudo" "$BG/home/.memex-local/port-forward.pid"
 ln -s "$BG/home/.memex-local/launchd-bg/com.memex.local.plist" "$BG/home/.memex-local/launchd-bg/com.evil.plist"
 bgrun
 case "$OUT" in *"REFUSED"*"com.evil.plist"*) ! grep -q 'com.evil' "$BG/calls" && ok "a symlinked copy is refused, never loaded" || bad "bg symlink loaded" "$(cat "$BG/calls")" ;; *) bad "bg symlink" "$OUT" ;; esac

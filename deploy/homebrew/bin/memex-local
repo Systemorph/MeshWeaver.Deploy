@@ -5479,6 +5479,11 @@ install_launchd() {
   # Reload idempotently.
   if la_load "$PLIST_DST"; then
     ok "launchd agent '$PLIST_LABEL' loaded in $LA_LAST_DOMAIN (logs: $PF_LOG)"
+    # a forward an earlier refused load held as a process ends now: one forward per port (launchd's job is it)
+    if [ -f "$PF_PID" ] && kill -0 "$(cat "$PF_PID")" 2>/dev/null && ps -o command= -p "$(cat "$PF_PID")" 2>/dev/null | grep -q 'port-forward.sh'; then
+      kill "$(cat "$PF_PID")" 2>/dev/null && info "the port-forward held as a process (pid $(cat "$PF_PID")) is stopped — the launchd job holds the port now"
+    fi
+    rm -f "$PF_PID"
   else
     # 🚨 Never end `up`/`update` here: with no launchd job the forward is held as a background process (as on a .pkg
     # headless host), so the portal is reachable now; the job loads at the fleet bootstrap's next run or a console login.
