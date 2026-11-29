@@ -6961,6 +6961,8 @@ cmd_status() {
   step "Residency (where the local models process prompts)"
   # A subshell: an invalid declaration's die must not end `status` before the Health lines (a diagnostic).
   ( cmd_residency ) || warn "the residency declaration in $RESIDENCY_FILE is invalid — fix it: memex-local residency CH|Eu|… (or --clear)"
+  step "Package floors (what the running portal refused for its platform)"
+  if colima_running; then floor_status_report || true; fi
   step "Health"
   # Diagnostic: report every check, never abort the rest of `status` on a red one.
   verify_usable || true
@@ -7253,6 +7255,81 @@ autoupdate_image_source() {
   fi
 }
 
+# 🚨 A CHART-ONLY RESTART MUST NOT LAND BELOW A PACKAGE FLOOR (2026-11-29, a fleet Mac Studio). `fleet set-control` re-applied
+# the chart with `update --skip-image`, the portal restarted on the 4.0.14535 image it already had, and the registry's Hosting
+# package — the one carrying the back-lease heartbeat — declared platform ≥ 4.0.14538: `package 'Hosting' requires platform
+# ≥ 4.0.14538; this instance runs 4.0.14535`, so the heartbeat never ran and nothing said so. A registry package floats to the
+# newest build and its floor floats with it, so "reuse the cached image" is only safe while the running platform meets every
+# floor the portal itself reports. The portal states both numbers in two sentences (core PackagePlatformFloorGate.HeldSentence
+# and NodeTypeDependencyFloorReader.DescribePlatform); these read them back.
+#
+# The floor verdicts in a portal log on stdin, one "<package> <floor> <running>" line each (pure; ASCII ">=" accepted too).
+portal_floor_verdicts() {
+  LC_ALL=C sed -nE \
+    -e "s/.*package '([^']+)' requires platform (≥|>=) ?([0-9]+\.[0-9]+\.[0-9]+)[^;]*; this instance runs ([0-9]+\.[0-9]+\.[0-9]+).*/\1 \3 \4/p" \
+    -e "s/.*held: ([^ ]+) needs platform (≥|>=) ?([0-9]+\.[0-9]+\.[0-9]+), running ([0-9]+\.[0-9]+\.[0-9]+).*/\1 \3 \4/p"
+}
+# The verdicts on stdin whose floor is ABOVE the platform they name as running, de-duplicated (pure).
+floors_above_running() {
+  local pkg floor running seen=" "
+  while read -r pkg floor running; do
+    [ -n "$running" ] || continue
+    version_ge "$running" "$floor" && continue
+    case "$seen" in *" $pkg@$floor "*) continue ;; esac
+    seen="$seen$pkg@$floor "
+    printf '%s %s %s\n' "$pkg" "$floor" "$running"
+  done
+}
+# The running portal's log (the current pods, the last day) — fails when it cannot be read.
+portal_recent_log() {
+  kubectl logs deploy/memex-portal-deployment -n "$NAMESPACE" --all-containers --since="${1:-24h}" 2>/dev/null
+}
+# Sets FLOOR_STATE (ok | below | unread) and FLOOR_BELOW (the "<package> <floor> <running>" lines) from the running portal.
+FLOOR_STATE=""; FLOOR_BELOW=""
+read_portal_floors() {
+  local log
+  FLOOR_BELOW=""
+  if ! kubectl -n "$NAMESPACE" get deploy/memex-portal-deployment >/dev/null 2>&1; then FLOOR_STATE="unread"; return 0; fi
+  if ! log="$(portal_recent_log "${1:-24h}")"; then FLOOR_STATE="unread"; return 0; fi
+  FLOOR_BELOW="$(printf '%s\n' "$log" | portal_floor_verdicts | floors_above_running)"
+  if [ -n "$FLOOR_BELOW" ]; then FLOOR_STATE="below"; else FLOOR_STATE="ok"; fi
+}
+# The packages refused for their floor (FLOOR_BELOW) as one sentence, for warn/doctor.
+floor_below_sentence() {
+  printf '%s\n' "$FLOOR_BELOW" | awk 'NF == 3 { printf "%s%s needs platform ≥ %s (running %s)", (n++ ? "; " : ""), $1, $2, $3 } END { if (n) print "" }'
+}
+# The image source a `--skip-image` re-apply really takes: in registry mode (the GHCR image, which is what the packages' floors
+# track) a portal that reports a package below its floor gets the newest image in the same pass, saying why; a floor that cannot
+# be read is said loudly and the cached image is kept. Not in registry mode, or on a release channel (ACR, behind a sign-in),
+# only the warning is printed: the remedy there is the person's (`memex-local update`). $1 = the chosen source, $2 = channel.
+# Warnings go to stderr: stdout is the answer.
+skip_image_floor_source() {
+  local source="$1" channel="${2:-}"
+  [ "$source" = "skip" ] || { printf '%s' "$source"; return 0; }
+  read_portal_floors
+  case "$FLOOR_STATE" in
+    below)
+      if registry_mode && [ -z "$channel" ]; then
+        warn "--skip-image would restart below a package floor — $(floor_below_sentence) — pulling the newest $GHCR image in this pass instead" >&2
+        printf 'ghcr'; return 0
+      fi
+      warn "--skip-image restarts on the cached image, which is BELOW a package floor — $(floor_below_sentence). That package stays refused until the image moves: run 'memex-local update'${channel:+ --channel $channel}" >&2 ;;
+    unread)
+      warn "--skip-image: could not read the running portal's package floors (no portal log) — restarting on the cached image, which may be BELOW a package's floor; if a package is then refused ('memex-local doctor' says), run 'memex-local update'" >&2 ;;
+  esac
+  printf '%s' "$source"
+}
+
+# `status`/`doctor`: a package the running portal holds or refuses for its platform floor — a refused Hosting means no heartbeat.
+floor_status_report() {
+  read_portal_floors
+  case "$FLOOR_STATE" in
+    ok) ok "no package is held or refused for its platform floor (portal log, last 24 h)" ;;
+    below) warn "refused for the platform floor: $(floor_below_sentence) — the image is older than the package needs: memex-local update"; return 1 ;;
+    *) warn "could not read the portal log for package floors (is the portal deployed?)"; return 1 ;;
+  esac
+}
+
 cmd_update() {
   local image_source="build" acr_tag="$ACR_DEFAULT_TAG" rebuild_base="" channel="$CHANNEL" verdict residency=""
   backlease_migrate_accept
@@ -7291,6 +7368,8 @@ cmd_update() {
     image_source="$chosen"
     info "autoupdate in registry mode: following the public GHCR image as well as the chart"
   fi
+  # A chart-only re-apply that would restart the portal below a package's platform floor pulls instead (or says why not).
+  if [ "$image_source" = "skip" ] && colima_running; then image_source="$(skip_image_floor_source "$image_source" "$channel")"; fi
   preflight
   colima_running || die "Colima is not running — run 'memex-local up' first"
   ensure_overlay                                 # reuse the existing overlay/secrets (idempotent)
@@ -7340,6 +7419,20 @@ cmd_update() {
   apply_logging
   follow_boot_progress 900
   kubectl rollout status deploy/memex-portal-deployment -n "$NAMESPACE" --timeout=300s
+  # The pre-check above reads what the OLD pod reported; a package whose floor rose since is refused only by the NEW one. A
+  # chart-only restart that still landed below a floor therefore re-runs as a full pull ONCE (the migration Job included: a
+  # newer image may need its schema step), instead of leaving that package — Hosting's heartbeat above all — silently off.
+  if [ "$image_source" = "skip" ]; then
+    read_portal_floors 20m
+    if [ "$FLOOR_STATE" = "below" ]; then
+      if registry_mode && [ -z "$channel" ] && [ -z "${MEMEX_FLOOR_REPULL:-}" ]; then
+        warn "the restarted portal refused a package for its platform floor — $(floor_below_sentence) — re-running as a full pull of the newest $GHCR image"
+        MEMEX_FLOOR_REPULL=1 MEMEX_SKIP_OLLAMA=1 cmd_update --from-ghcr
+        return $?
+      fi
+      warn "the restarted portal refused a package for its platform floor — $(floor_below_sentence). It stays off until the image moves: memex-local update${channel:+ --channel $channel}"
+    fi
+  fi
   llm_chat_smoke_or_die
   embed_smoke_or_die
 
@@ -8299,6 +8392,9 @@ cmd_doctor() {
   if colima_running; then
     ok "colima running"; kubectl get nodes 2>&1 || warn "kubectl get nodes failed"
     kubelet_root_check
+    if kubectl -n "$NAMESPACE" get deploy/memex-portal-deployment >/dev/null 2>&1; then
+      step "Package floors (what the running portal refused for its platform)"; floor_status_report || true
+    fi
   else
     warn "colima not running (run 'memex-local up')"
   fi

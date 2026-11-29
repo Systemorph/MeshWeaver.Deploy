@@ -1862,6 +1862,58 @@ grep -q 'chosen="$(autoupdate_image_source "$image_source" "$channel")"' "$CLI" 
 grep -q 'mode_args+=(-f "$share_dir/values.local.fleet-host.yaml")' "$CLI" && ok "helm_deploy layers the fleet-host template" || bad "helm_deploy layers fleet-host" "missing"
 rm -rf "$FH"
 
+echo "── a chart-only restart never lands silently below a package's platform floor (2026-11-29) ──"
+# The portal's own sentences (core NodeTypeDependencyFloorReader.DescribePlatform / PackagePlatformFloorGate.HeldSentence), parsed.
+pfv() { env MEMEX_LOCAL_LIB=1 bash -c '. "$1"; portal_floor_verdicts | floors_above_running' _ "$CLI"; }
+GOT="$(printf '%s\n' \
+  "warn: package 'Hosting' requires platform ≥ 4.0.14538; this instance runs 4.0.14535" \
+  "warn: package 'Hosting' requires platform ≥ 4.0.14538; this instance runs 4.0.14535" \
+  "info: Crm held: 4.1.7 needs platform ≥ 4.0.14540, running 4.0.14535 — updates when the platform rolls" \
+  "info: package 'Old' requires platform >= 4.0.100; this instance runs 4.0.14535" \
+  "info: an unrelated line" | pfv)"
+[ "$GOT" = "$(printf 'Hosting 4.0.14538 4.0.14535\n4.1.7 4.0.14540 4.0.14535')" ] \
+  && ok "both floor sentences are read back, de-duplicated, and a met floor (≥ ASCII form too) is not a finding" || bad "floor verdicts parsed" "$GOT"
+[ -z "$(printf 'nothing about floors\n' | pfv)" ] && ok "a log with no floor sentence yields no finding" || bad "no floor → nothing" "$(printf 'x\n' | pfv)"
+# The decision, against a kubectl stub: FLOOR_LOG is the portal log, FLOOR_NOLOG makes it unreadable, FLOOR_NODEPLOY removes the portal.
+FS="$(mktemp -d)"; mkdir -p "$FS/stubs" "$FS/home/.memex-local"
+cat > "$FS/stubs/kubectl" <<'STUB'
+#!/usr/bin/env bash
+case " $* " in
+  *" get deploy/memex-portal-deployment "*) [ -z "${FLOOR_NODEPLOY:-}" ] ;;
+  *" logs "*) [ -z "${FLOOR_NOLOG:-}" ] || exit 1; printf '%s\n' "${FLOOR_LOG:-}" ;;
+  *) exit 0 ;;
+esac
+STUB
+chmod +x "$FS/stubs/kubectl"
+sfs() { env HOME="$FS/home" MEMEX_LOCAL_HOME="$FS/home/.memex-local" MEMEX_LOCAL_LIB=1 PATH="$FS/stubs:$STUBS:$PATH" "$@" bash -c '. "$1"; skip_image_floor_source "$2" "$3"' _ "$CLI" "$SFS_SRC" "$SFS_CH"; }
+SFS_SRC=skip SFS_CH=""
+BELOW="package 'Hosting' requires platform ≥ 4.0.14538; this instance runs 4.0.14535"
+printf 'pluginCatalog:\n  registryUrl: "https://memex.example.test"\n' > "$FS/home/.memex-local/registry.yaml"
+OUT="$(sfs FLOOR_LOG="$BELOW" 2>"$FS/err")"
+[ "$OUT" = "ghcr" ] && grep -q 'Hosting needs platform ≥ 4.0.14538 (running 4.0.14535)' "$FS/err" && grep -q 'pulling the newest' "$FS/err" \
+  && ok "registry mode: a --skip-image that would restart below Hosting's floor pulls the newest image instead, naming package and floor" || bad "below floor → ghcr" "$OUT / $(cat "$FS/err")"
+OUT="$(sfs FLOOR_LOG="all fine" 2>"$FS/err")"
+[ "$OUT" = "skip" ] && [ ! -s "$FS/err" ] && ok "every floor met: the chart-only re-apply stays chart-only, quietly" || bad "floors met → skip" "$OUT / $(cat "$FS/err")"
+OUT="$(sfs FLOOR_NOLOG=1 2>"$FS/err")"
+[ "$OUT" = "skip" ] && grep -q 'could not read the running portal' "$FS/err" && ok "an unreadable portal log is SAID (never assumed fine) and the cached image is kept" || bad "unreadable floors loud" "$OUT / $(cat "$FS/err")"
+OUT="$(sfs FLOOR_NODEPLOY=1 2>"$FS/err")"
+[ "$OUT" = "skip" ] && grep -q 'could not read' "$FS/err" && ok "no portal deployed: said, not assumed" || bad "no portal loud" "$OUT / $(cat "$FS/err")"
+SFS_CH="4-latest"; OUT="$(sfs FLOOR_LOG="$BELOW" 2>"$FS/err")"; SFS_CH=""
+[ "$OUT" = "skip" ] && grep -q "BELOW a package floor" "$FS/err" && grep -q "memex-local update' --channel 4-latest\|memex-local update --channel 4-latest\|update'--channel" "$FS/err" \
+  && ok "a release-channel install is not moved to GHCR — it is told, with the command" || bad "channel below floor" "$OUT / $(cat "$FS/err")"
+SFS_SRC=build; OUT="$(sfs FLOOR_LOG="$BELOW" 2>/dev/null)"; SFS_SRC=skip
+[ "$OUT" = "build" ] && ok "an explicit image source is never second-guessed" || bad "explicit source kept" "$OUT"
+rm -f "$FS/home/.memex-local/registry.yaml"
+OUT="$(sfs FLOOR_LOG="$BELOW" 2>"$FS/err")"
+[ "$OUT" = "skip" ] && grep -q "BELOW a package floor" "$FS/err" && ok "not in registry mode: no GHCR pull, but the floor is said with the remedy" || bad "self-registry below floor" "$OUT / $(cat "$FS/err")"
+OUT="$(env HOME="$FS/home" MEMEX_LOCAL_HOME="$FS/home/.memex-local" MEMEX_LOCAL_LIB=1 PATH="$FS/stubs:$STUBS:$PATH" FLOOR_LOG="$BELOW" bash -c '. "$1"; floor_status_report' _ "$CLI" 2>&1)"; RC=$?
+[ "$RC" = 1 ] && case "$OUT" in *"refused for the platform floor: Hosting needs platform ≥ 4.0.14538"*) true ;; *) false ;; esac \
+  && ok "status/doctor name a package refused for its floor (and the remedy)" || bad "floor_status_report" "rc=$RC $OUT"
+rm -rf "$FS"
+grep -q 'image_source="$(skip_image_floor_source "$image_source" "$channel")"' "$CLI" && ok "cmd_update applies the floor pre-check to --skip-image" || bad "cmd_update pre-check" "missing"
+grep -q 'MEMEX_FLOOR_REPULL=1 MEMEX_SKIP_OLLAMA=1 cmd_update --from-ghcr' "$CLI" && ok "…and a restart that still lands below a floor re-runs ONCE as a full pull (migration included)" || bad "post-restart re-pull" "missing"
+grep -q 'floor_status_report || true' "$CLI" && [ "$(grep -c 'floor_status_report || true' "$CLI")" -ge 2 ] && ok "status and doctor both report the floors" || bad "status+doctor report" "$(grep -c 'floor_status_report || true' "$CLI")"
+
 echo "── registry mode pulls the public GHCR anonymously; Ollama runs under launchd ──"
 grep -q 'image_pull_ghcr() {' "$CLI" && ! awk '/^image_pull_ghcr\(\) \{/,/^}$/' "$CLI" | grep -q 'az ' \
   && ok "image_pull_ghcr exists and calls no az" || bad "image_pull_ghcr without az" "$(awk '/^image_pull_ghcr\(\) \{/,/^}$/' "$CLI")"
