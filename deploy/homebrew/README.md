@@ -331,6 +331,34 @@ memex-local fleet join --control https://<control-instance> --id studio-2
 
 `memex-local fleet status` shows the join and both fingerprints.
 
+### Move a joined Mac to a new control URL (`memex-local fleet set-control`)
+
+A join writes the control instance's URL once. When control moves (for example to a private-network name), a joined
+Mac follows it with ONE command, with no re-join and no Approve on control:
+
+```bash
+memex-local fleet set-control https://<new control host>    # [--no-apply]
+```
+
+It rewrites EVERY stored copy of the control origin to the new one, each keeping its own path, and nothing else (both
+keys and every other value stay byte for byte):
+
+| Where | Key | Value |
+|---|---|---|
+| `~/.memex-local/backlease.yaml` | `Hosting__ReportTo` | `<control>` (heartbeat, module report, the idle governor's queue read) |
+| `~/.memex-local/enrol/buildhost/api` | — | `<control>/api/builds` (only while a build host is not attached yet) |
+| `~/Library/LaunchAgents/com.memex.local.buildhost-follow.<profile>.plist` | `--api` | `<control>/api/builds` — via `follow-set.py --set-control`, the agent reloaded; its next pass moves the build host release's `buildHosts.apiUrl` (where the runners claim) to it |
+| `~/.memex-local/fleet.yaml` | `Hosting__ControlInbox__Url` | `<control>/api/hooks/Hosting/PlatformBuilds` — written LAST: it is the origin the device bootstrap compares, so a step above that failed is retried |
+
+Then it re-applies the layers as `fleet steer` does, `update --skip-image` (chart only, the portal restarts). Until
+that apply succeeded `~/.memex-local/set-control.pending` names the origin, so a failed, deferred (`--no-apply`, Colima
+stopped) apply is redone by the next run even though every file already names the new origin. The URL must be https, a
+lower-case host, no path, query or user. It refuses a Mac that has not joined (no `fleet.yaml`), and a second run on a
+Mac that already points there changes and applies nothing and says so. On a fleet Mac nobody runs it by hand: the
+device bootstrap runs it when the managed `ControlUrl` changes (`deploy/macos/intune/README.md`, 1.15.0). The
+owner's opt-in patterns (`AcceptJobsFrom` / `AcceptTokensFrom`) are not touched — the new name must already be
+admitted there.
+
 **Kubelet's root lives on the VM's data disk.** A Colima VM has a ~19 GiB root disk and a large data disk
 at `/var/lib/rancher`. k3s puts kubelet's root (its "nodefs", what the node — and the Hosting heartbeat's
 `vm.diskFreeGi` — reports as its disk) on the root disk unless told otherwise, and control's placement

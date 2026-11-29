@@ -29,6 +29,11 @@ GitHub cannot answer, changes nothing, said on every pass while it lasts. GitHub
 main's head stays the same commit (the trees and the verdict are kept in `head.json`), so two Macs behind one address stay
 far under the unauthenticated limit (60 an hour).
 
+A MOVED CONTROL INSTANCE (`memex-local fleet set-control`). The agent's own `--api` is the authority for where the runners
+claim: `--set-control <origin>` re-points the installed agent (its plist's `--api`, path kept) and reloads it, and a pass
+that finds the release's `buildHosts.apiUrl` naming another URL than `--api` moves it there (the set otherwise unchanged).
+A release carrying no apiUrl is left alone.
+
 Fails CLOSED — nothing is changed when control cannot be read, answers a set that is not complete or not well-formed,
 the release cannot be read, or a helm operation on it is still pending. Every pass prints ONE line saying what it did.
 
@@ -37,6 +42,8 @@ Usage:
   follow-set.py --install [--profile build] [--follow latest] [--interval 300]            copy chart + script to
                  ~/.memex-local/buildhost-follow/<profile>/ and load the launchd agent com.memex.local.buildhost-follow
   follow-set.py --uninstall [--profile build]
+  follow-set.py --set-control https://<control host> [--profile build]   re-point the installed agent at a moved control
+                 instance (its --api path kept; the next pass moves the release's buildHosts.apiUrl to it)
   follow-set.py --self-test
 """
 from __future__ import annotations
@@ -45,6 +52,7 @@ import argparse
 import fcntl
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -354,14 +362,26 @@ def full_upgrade_cmd(release: str, ns: str, ctx: str, chart: str, values_file: s
     return cmd + ["--wait=false"]
 
 
-def upgrade_cmd(release: str, ns: str, ctx: str, chart: str, channel: str, s: dict, machine: Optional[str] = None) -> list:
+def upgrade_cmd(release: str, ns: str, ctx: str, chart: str, channel: str, s: dict, machine: Optional[str] = None,
+                api: Optional[str] = None) -> list:
     cmd = ["helm", "upgrade", release, chart, "--kube-context", ctx, "-n", ns, "--reuse-values"]
     for k in FIELDS:
         cmd += ["--set-string", f"buildHosts.{channel}.{k}={s[k]}"]
     # None leaves the release's value alone; "" CLEARS it (--reuse-values would otherwise keep a stale machine name)
     if machine is not None:
         cmd += ["--set-string", f"buildHosts.machine={machine}"]
+    # None leaves the release's apiUrl alone; a value re-points the runners' claims (a moved control instance)
+    if api is not None:
+        cmd += ["--set-string", f"buildHosts.apiUrl={api}"]
     return cmd + ["--wait=false"]
+
+
+def api_moved(values: dict, api: str) -> bool:
+    """Whether the release's runners claim from another control URL than the one this agent follows. The agent's `--api`
+    is the authority (first-attach sets both from one value; `memex-local fleet set-control` re-points the agent with
+    --set-control), so a release that carries a DIFFERENT apiUrl is moved to it. A release carrying none is left alone."""
+    carried = (values.get("buildHosts") or {}).get("apiUrl")
+    return isinstance(carried, str) and bool(carried) and carried.rstrip("/") != api.rstrip("/")
 
 
 def follow_once(api: str, follow: str, release: str, ns: str, ctx: str, chart: str, channel: str,
@@ -412,7 +432,12 @@ def follow_once(api: str, follow: str, release: str, ns: str, ctx: str, chart: s
         note = f" ({'; '.join(notes)})"
     elif machine == "":
         machine = None   # nothing carried, nothing to clear: leave the value alone
-    if have == want and not source_changed and not machine_changed:
+    # a moved control instance: the runners claim from the api this agent follows (`fleet set-control` re-pointed it)
+    api_changed = api_moved(values, api)
+    if api_changed:
+        notes.append(f"the runners claim from {api} (was {(values.get('buildHosts') or {}).get('apiUrl')})")
+        note = f" ({'; '.join(notes)})"
+    if have == want and not source_changed and not machine_changed and not api_changed:
         return f"follow-set: current — {release} runs {follow}'s set {want['platformVersion']}{note}", 0
     if not os.path.isfile(os.path.join(chart, "Chart.yaml")):
         return f"follow-set: nothing applied — no chart at {chart}", 0
@@ -424,10 +449,13 @@ def follow_once(api: str, follow: str, release: str, ns: str, ctx: str, chart: s
     values_file = os.path.join(agent, VALUES_FILE) if agent else ""
     if agent and os.path.isfile(values_file):
         estate = os.path.join(agent, "estate-values.json")
-        write_json(estate, estate_values(values))
+        ev = estate_values(values)
+        if api_changed:
+            ev["buildHosts"]["apiUrl"] = api
+        write_json(estate, ev)
         rc, out = sh(full_upgrade_cmd(release, ns, ctx, chart, values_file, estate, channel, want, sizing_file(agent, chart), machine))
     else:
-        rc, out = sh(upgrade_cmd(release, ns, ctx, chart, channel, want, machine))
+        rc, out = sh(upgrade_cmd(release, ns, ctx, chart, channel, want, machine, api if api_changed else None))
     if rc != 0:
         tail = out.strip().splitlines()[-1][:300] if out.strip() else ""
         return f"follow-set: FAILED to apply {line} (helm exit {rc}): {tail}{note}", 1
@@ -495,6 +523,55 @@ def install(a, sh: Runner) -> int:
         return 1
     print(f"   follow agent {LABEL}.{a.profile} loaded: every {a.interval}s, channel {a.follow} → release build-host-{a.channel}")
     return 0
+
+
+ORIGIN = re.compile(r"^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?$")
+
+
+def agent_plist(profile: str, home: Optional[str] = None) -> str:
+    return os.path.join(home or os.path.expanduser("~"), "Library", "LaunchAgents", f"{LABEL}.{profile}.plist")
+
+
+def set_control(profile: str, origin: str, sh: Runner, home: Optional[str] = None) -> "tuple[int, str]":
+    """Re-points the installed agent at another control ORIGIN, keeping the path of its `--api` (a moved control
+    instance — `memex-local fleet set-control`). Rewrites ONLY that argument of the agent's plist and reloads it the way
+    --install does (bootout, bootstrap; RunAtLoad runs a pass at once, which moves the release's apiUrl — api_moved).
+    (exit, line): 0 = already there / no agent, 10 = re-pointed, 1 = refused or failed — nothing changed, EXCEPT when only
+    the reload failed: the plist then already names the new URL (the line says so) and the agent may be unloaded until
+    launchd loads it again (the next login, or a re-run of --install)."""
+    origin = origin.rstrip("/")
+    if not ORIGIN.match(origin):
+        return 1, f"follow-set: refused — {origin!r} is not an https origin with a lower-case host and no path"
+    dst = agent_plist(profile, home)
+    if not os.path.isfile(dst):
+        return 0, f"follow-set: no follow agent for profile {profile} ({dst}) — nothing to re-point"
+    try:
+        with open(dst, "rb") as fh:
+            doc = plistlib.load(fh)
+    except (OSError, plistlib.InvalidFileException, ValueError) as e:
+        return 1, f"follow-set: FAILED — {dst} cannot be read ({e}); nothing changed"
+    args = doc.get("ProgramArguments")
+    if not isinstance(args, list) or "--api" not in args or args.index("--api") + 1 >= len(args):
+        return 1, f"follow-set: FAILED — {dst} carries no --api argument; nothing changed (re-install the agent)"
+    i = args.index("--api") + 1
+    old = str(args[i])
+    m = re.match(r"^(https?://[^/?#]+)(.*)$", old)
+    if not m:
+        return 1, f"follow-set: FAILED — the agent's --api {old!r} is not a URL; nothing changed"
+    new = origin + m.group(2)
+    if new == old:
+        return 0, f"follow-set: the follow agent already reads {old}"
+    args[i] = new
+    tmp = dst + ".new"
+    with open(tmp, "wb") as fh:
+        plistlib.dump(doc, fh)
+    os.replace(tmp, dst)
+    domain = f"gui/{os.getuid()}"
+    sh(["launchctl", "bootout", domain, dst])
+    rc, out = sh(["launchctl", "bootstrap", domain, dst])
+    if rc != 0:
+        return 1, f"follow-set: re-pointed {dst} to {new} (was {old}) but launchctl could not load it: {out.strip()[:300]}"
+    return 10, f"follow-set: the follow agent now reads {new} (was {old}) — its next pass moves the runners' apiUrl"
 
 
 def uninstall(a, sh: Runner) -> int:
@@ -615,6 +692,88 @@ def self_test() -> int:
         except Exception as e:  # noqa: BLE001 — any parse failure is the finding
             parsed = repr(e)
         check("the escaped plist is well-formed XML", parsed is True, parsed)
+
+    # ── a moved control instance (memex-local fleet set-control) ──
+    with tempfile.TemporaryDirectory() as t:
+        chart = os.path.join(t, "helm")
+        os.makedirs(chart)
+        open(os.path.join(chart, "Chart.yaml"), "w").close()
+
+        class ApiHelm(Helm):
+            def __init__(self, values: dict, api: str):
+                super().__init__(values)
+                self.api = api
+
+            def __call__(self, cmd: list) -> "tuple[int, str]":
+                if cmd[:3] == ["helm", "get", "values"]:
+                    self.calls.append(cmd)
+                    return 0, json.dumps({"buildHosts": {"mac": self.values, "apiUrl": self.api}})
+                return super().__call__(cmd)
+
+        NEW = "https://control.new.example/api/builds"
+        cur = {k: good[k] for k in FIELDS}
+        h = ApiHelm(cur, "https://ops.example/api/builds")
+        line, rc = follow_once(NEW, "latest", "build-host-mac", "build-mac", "colima-build", chart, "mac", control(good), h)
+        up = h.upgrades()
+        check("api: a release claiming from ANOTHER control than the agent follows is re-pointed (set unchanged)",
+              rc == 0 and len(up) == 1 and f"buildHosts.apiUrl={NEW}" in up[0] and "the runners claim from" in line, (line, up))
+        h = ApiHelm(cur, NEW + "/")
+        line, rc = follow_once(NEW, "latest", "build-host-mac", "build-mac", "colima-build", chart, "mac", control(good), h)
+        check("api: the same control (a trailing slash aside) is current — nothing applied", rc == 0 and not h.upgrades() and "current" in line, line)
+        h = ApiHelm(old, NEW)
+        follow_once(NEW, "latest", "build-host-mac", "build-mac", "colima-build", chart, "mac", control(good), h)
+        check("api: a release already on the followed control gets no apiUrl override", h.upgrades() and not any("buildHosts.apiUrl" in x for x in h.upgrades()[0]), h.upgrades())
+
+        home = os.path.join(t, "home")
+        os.makedirs(os.path.join(home, "Library", "LaunchAgents"))
+        a = argparse.Namespace(profile="build", follow="latest", api="https://ops.example/api/builds", interval=300, channel="mac")
+        dst = agent_plist("build", home)
+        with open(dst, "w") as fh:
+            fh.write(plist("/x/follow-set.py", "/x/helm", a))
+        calls: list = []
+        fake = lambda cmd: (calls.append(cmd), (0, ""))[1]
+        rc, line = set_control("build", "https://control.new.example", fake, home)
+        with open(dst, "rb") as fh:
+            got = plistlib.load(fh)["ProgramArguments"]
+        check("set-control: the agent's --api is re-pointed, its path kept, every other argument untouched",
+              rc == 10 and got[got.index("--api") + 1] == NEW and got[got.index("--chart") + 1] == "/x/helm"
+              and got[got.index("--follow") + 1] == "latest", (rc, line, got))
+        check("set-control: the agent is reloaded (bootout, bootstrap)",
+              [c[:2] for c in calls] == [["launchctl", "bootout"], ["launchctl", "bootstrap"]], calls)
+        calls.clear()
+        rc, line = set_control("build", "https://control.new.example/", fake, home)
+        check("set-control: a second run is a no-op (nothing reloaded)", rc == 0 and not calls and "already reads" in line, (rc, line, calls))
+        for bad in ("http://control.new.example", "https://control.new.example/api", "https://Control.New.example", "https://u@control.new.example"):
+            rc, line = set_control("build", bad, fake, home)
+            check(f"set-control: {bad!r} is refused", rc == 1 and "refused" in line, (rc, line))
+        # the AGENT route (a full upgrade with the staged Mac values): the estate keeps every key, apiUrl moved or not
+        ag = os.path.join(t, "agent")
+        os.makedirs(ag)
+        open(os.path.join(ag, VALUES_FILE), "w").close()
+
+        class EstateHelm(ApiHelm):
+            def __call__(self, cmd: list) -> "tuple[int, str]":
+                if cmd[:3] == ["helm", "get", "values"]:
+                    self.calls.append(cmd)
+                    return 0, json.dumps({"buildHosts": {"mac": self.values, "apiUrl": self.api, "runnerRepository": "cr.example/r"}})
+                return super().__call__(cmd)
+
+        h = EstateHelm(old, "https://ops.example/api/builds")
+        follow_once(NEW, "latest", "build-host-mac", "build-mac", "colima-build", chart, "mac", control(good), h, agent=ag)
+        est = read_json(os.path.join(ag, "estate-values.json"))
+        check("api (agent route): a FULL upgrade carries the moved apiUrl and keeps the other estate keys",
+              h.upgrades() and "--reuse-values" not in h.upgrades()[0]
+              and est == {"buildHosts": {"apiUrl": NEW, "runnerRepository": "cr.example/r"}}, (est, h.upgrades()))
+        h = EstateHelm(old, NEW)
+        follow_once(NEW, "latest", "build-host-mac", "build-mac", "colima-build", chart, "mac", control(good), h, agent=ag)
+        est = read_json(os.path.join(ag, "estate-values.json"))
+        check("api (agent route): an UNCHANGED apiUrl survives a full upgrade (never dropped)",
+              est == {"buildHosts": {"apiUrl": NEW, "runnerRepository": "cr.example/r"}}, est)
+        check("api: estate_values always carries a buildHosts mapping (the override never meets a KeyError)",
+              estate_values({}) == {"buildHosts": {}}, estate_values({}))
+
+        rc, line = set_control("lab", "https://control.new.example", fake, home)
+        check("set-control: no agent installed → nothing to re-point (exit 0)", rc == 0 and "no follow agent" in line, (rc, line))
 
     # ── the chart and the Mac values follow the source repository's green main ──
     import io
@@ -842,7 +1001,7 @@ def self_test() -> int:
     print("follow-set self-test: all cases passed (behind → upgraded with exactly the four set values and --reuse-values, "
           "pinned context; current → nothing; unreachable/503/incomplete/unnamed/malformed → nothing (fail closed); "
           "another channel's answer refused; pending release never overlapped; failed upgrade red; dry-run; no chart; the complete-set route; "
-          "the agent plist names its channel and escapes every value; the chart and Mac values follow a GREEN main only, staged "
+          "the agent plist names its channel and escapes every value; a moved control re-points the agent and the release's apiUrl; the chart and Mac values follow a GREEN main only, staged "
           "whole and applied by a FULL upgrade keeping exactly the estate values)")
     return 0
 
@@ -854,6 +1013,8 @@ def main() -> int:
     mode.add_argument("--install", action="store_true")
     mode.add_argument("--uninstall", action="store_true")
     mode.add_argument("--self-test", action="store_true")
+    mode.add_argument("--set-control", metavar="ORIGIN", help="re-point the installed agent at another control origin "
+                      "(https://<host>, its --api path kept); exit 0 unchanged, 10 re-pointed, 1 refused/failed")
     ap.add_argument("--profile", default="build")
     ap.add_argument("--channel", default="mac", help="the host's own channel (release build-host-<channel>)")
     ap.add_argument("--follow", default="latest", help="the channel whose sealed set this host follows")
@@ -870,6 +1031,10 @@ def main() -> int:
         return install(a, run)
     if a.uninstall:
         return uninstall(a, run)
+    if a.set_control:
+        rc, line = set_control(a.profile, a.set_control, run)
+        print(line, flush=True)
+        return rc
     agent = agent_dir(a.profile)
     chart = a.chart or os.path.join(agent, "helm")
     os.makedirs(agent_dir(a.profile), exist_ok=True)

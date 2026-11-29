@@ -35,11 +35,16 @@
 #      the follow / idle / priority agents removed, `colima stop -p build`, then `memex-local update` when the recorded
 #      answer changed). YES while the Mac is out ⇒ said with the opt-in commands, never re-attached by the run.
 #      Only the build VM is ever stopped — never Ollama, a model server or any other process.
+#   5d. Control follows the profile (1.15.0): on EVERY run once the Mac is joined and finished, the managed ControlUrl's
+#      ORIGIN is compared with the one the Mac reports to (fleet.yaml's Hosting__ControlInbox__Url). They differ — the
+#      fleet was moved by changing ControlUrl in the Intune spec — or an earlier move's apply is still pending
+#      (~/.memex-local/set-control.pending) ⇒ `memex-local fleet set-control <origin>` as the person: every stored copy
+#      re-pointed, the chart re-applied. No re-join, no Approve. Reading `control`: ok | moved | failed.
 #   5b. Once the join is filed (1.9.0): the approval page is opened for the person at the console and a notification
 #      posted, and a root LaunchDaemon (com.meshweaver.fleet.join-poller) polls control every 30 s for at most 24 h — the
 #      Approve is collected within half a minute and the run continues at once. It removes itself when done.
 #   Readings the person can read without root: /Library/MeshWeaver/fleet-state/ — one file per step (operator-ssh,
-#      version, bootstrap-token, energy, gpu-wired-limit, join-poller, participation, homebrew, devtools, tools, tailscale, tailscaled, network, up, setup, join, doctor,
+#      version, bootstrap-token, energy, gpu-wired-limit, join-poller, participation, homebrew, devtools, tools, tailscale, tailscaled, network, up, setup, join, control, doctor,
 #      heartbeat, buildhost) and `stage`: the step the onboarding is stuck on, since when and why (1.7.0). A join that
 #      failed or was skipped for a missing prerequisite also reaches the person as a notification, naming it.
 #
@@ -70,7 +75,7 @@
 # every command that would change the machine instead of running it.
 set -uo pipefail
 
-readonly FLEET_BOOTSTRAP_VERSION="1.14.0"
+readonly FLEET_BOOTSTRAP_VERSION="1.15.0"
 readonly BREW_PREFIX="${FLEET_BREW_PREFIX:-/opt/homebrew}"
 readonly TAILSCALED_LABEL="com.meshweaver.fleet.tailscaled"
 readonly TAILSCALED_PLIST="${FLEET_LAUNCHDAEMONS_DIR:-/Library/LaunchDaemons}/${TAILSCALED_LABEL}.plist"
@@ -827,6 +832,12 @@ step_tools() {
       as_user "$user" "$BREW_PREFIX/bin/brew" upgrade "$MEMEX_FORMULA" >/dev/null 2>&1 || log "tools: 'brew upgrade $MEMEX_FORMULA' did not upgrade it (no newer release in the tap yet?) — retried next run"
       return 0
     fi
+    # …and one that predates `fleet set-control` cannot follow a moved ControlUrl (step_control_follow, 1.15.0)
+    if ! grep -q '^fleet_set_control()' "$(memex_libexec)/memex-local" 2>/dev/null; then
+      log "tools: memex-local predates 'fleet set-control' (a moved ControlUrl is not followed) — upgrading it from the tap"
+      as_user "$user" "$BREW_PREFIX/bin/brew" upgrade "$MEMEX_FORMULA" >/dev/null 2>&1 || log "tools: 'brew upgrade $MEMEX_FORMULA' did not upgrade it (no newer release in the tap yet?) — retried next run"
+      return 0
+    fi
     log "tools: all present"; return 0
   fi
   log "tools: installing ${missing[*]}"
@@ -1246,11 +1257,43 @@ step_memex() {
       as_user "$user" /usr/bin/touch "$home/.memex-local/fleet.finalized" || return 1
     fi
     log "memex: joined as $machine, finished"; write_reading join ok "joined as $machine, finished"
+    local jobs_rc=0; step_control_follow "$user" "$mlocal" "$control" || jobs_rc=1
     step_buildhost_attach "$user" "$mlocal"
-    local jobs_rc=0; step_jobs_reconcile "$user" "$mlocal" || jobs_rc=1
+    step_jobs_reconcile "$user" "$mlocal" || jobs_rc=1
     record_doctor "$user" "$mlocal"; return "$jobs_rc"
   fi
   run_join "$user" "$machine" "$control" "$mlocal" full
+}
+
+# CONTROL FOLLOWS THE PROFILE (1.15.0). A join writes control's URL ONCE (fleet.yaml, backlease.yaml, the build host's
+# follow agent), and the profile's ControlUrl was read only to START a join — so when the control instance moved to a
+# private-network name, no joined Mac followed it. Now the managed ControlUrl's origin is compared on every run of a joined,
+# finished Mac with the origin it reports to; on a difference (or a move whose apply is still pending) the person's
+# `memex-local fleet set-control <origin>` re-points every stored copy and re-applies the chart. Read-only otherwise.
+# The origin (scheme://host[:port]) of a URL; nothing for something that is not one.
+url_origin() { printf '%s' "$1" | sed -nE 's|^(https?://[^/?#]+).*|\1|p'; }
+
+step_control_follow() {
+  local user="$1" mlocal="$2" control="$3" home want have out rc=0
+  home="$(user_home "$user")"
+  want="$(url_origin "$control")"
+  [ -n "$want" ] || { log "control: the profile's ControlUrl ('$control') is not a URL — not followed"; write_reading control failed "ControlUrl is not a URL"; return 1; }
+  have="$(url_origin "$(awk '$1 == "Hosting__ControlInbox__Url:" { gsub(/"/, "", $2); print $2; exit }' "$home/.memex-local/fleet.yaml" 2>/dev/null)")"
+  if [ "$want" = "$have" ] && [ ! -f "$home/.memex-local/set-control.pending" ]; then
+    write_reading control ok "reports to $have (the profile's ControlUrl)"; return 0
+  fi
+  if [ "$want" = "$have" ]; then
+    log "control: this Mac reports to $have, but the move's apply is still pending — memex-local fleet set-control $want"
+  else
+    log "control: the profile's ControlUrl is $want, this Mac reports to ${have:-<no control inbox in fleet.yaml>} — memex-local fleet set-control $want"
+  fi
+  if [ "${FLEET_BOOTSTRAP_DRY_RUN:-}" = "1" ]; then as_user "$user" "$mlocal" fleet set-control "$want"; return 0; fi
+  out="$(as_user "$user" "$mlocal" fleet set-control "$want" 2>&1)" || rc=$?
+  if [ "$rc" = 0 ]; then
+    log "control: moved to $want — $(last_said "$out")"; write_reading control moved "${have:-none} -> $want"; return 0
+  fi
+  log "control: 'memex-local fleet set-control $want' FAILED (exit $rc) — $(last_said "$out") — retried next run"
+  write_reading control failed "set-control $want (exit $rc): $(last_said "$out")"; return 1
 }
 
 # THE BUILD HOST'S FIRST ATTACH, from the items the join kept (1.12.0). A fleet Mac joins BEFORE the setup, with
