@@ -4632,7 +4632,7 @@ td_seed() {
 }
 # the range
 R=""; for ip in 100.64.0.1 100.127.255.254 100.100.100.100; do td bash -c '. "$1"; is_tailnet_ip "$2"' _ "$CLI" "$ip" || R="$R $ip"; done
-for ip in 100.63.255.255 100.128.0.1 10.0.0.1 1.2.3.4 100. abc ''; do td bash -c '. "$1"; is_tailnet_ip "$2"' _ "$CLI" "$ip" && R="$R !$ip"; done
+for ip in 100.63.255.255 100.128.0.1 10.0.0.1 1.2.3.4 100. 100 100.64 100.64.5 100.64.1.2.3 .100.64.1 100.64..1 abc ''; do td bash -c '. "$1"; is_tailnet_ip "$2"' _ "$CLI" "$ip" && R="$R !$ip"; done
 [ -z "$R" ] && ok "is_tailnet_ip: 100.64.0.0/10 only (both edges), nothing else" || bad "is_tailnet_ip" "$R"
 # which names: only the one MagicDNS answers with a tailnet address, asked of MagicDNS itself
 td_seed
@@ -4645,6 +4645,10 @@ OUT="$(td bash -c '. "$1"; tailnet_dns_names' _ "$CLI" 2>&1)"
 [ -z "$OUT" ] && ok "a public name (MagicDNS answers a public address) is never forwarded" || bad "public name" "$OUT"
 OUT="$(td env MEMEX_TAILNET_DNS_ZONES='tailnet.example.test Bad_Zone' bash -c '. "$1"; tailnet_dns_names' _ "$CLI" 2>/dev/null)"
 [ "$OUT" = tailnet.example.test ] && ok "a declared zone is forwarded; an invalid one is ignored" || bad "declared zones" "$OUT"
+td_seed; printf 'https://bad_host.net.example.test\n' > "$TDH/set-control.pending"; printf 'bad_host.net.example.test 100.70.9.9\n' >> "$TD/dns"
+OUT="$(td bash -c '. "$1"; tailnet_dns_names' _ "$CLI" 2>/dev/null)"
+[ "$OUT" = control.net.example.test ] && ok "a private host that is not a valid DNS name is never written into CoreDNS's config" || bad "invalid discovered host" "$OUT"
+rm -f "$TDH/set-control.pending"
 td_seed
 OUT="$(td env MEMEX_TAILNET_DNS_ZONES=none bash -c '. "$1"; tailnet_dns_names' _ "$CLI" 2>&1)"
 [ -z "$OUT" ] && ok "MEMEX_TAILNET_DNS_ZONES=none turns the forward off" || bad "none" "$OUT"

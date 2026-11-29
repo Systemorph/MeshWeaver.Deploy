@@ -3221,6 +3221,8 @@ readonly TAILNET_DNS_KEY="memex-tailnet.server"
 is_tailnet_ip() {
   local a b rest
   case "$1" in *[!0123456789.]*|'') return 1 ;; esac
+  # a dotted quad, four non-empty octets — '100', '100.64' or '100.64.5' are not addresses
+  case "$1" in *.*.*.*.*|.*|*.|*..*) return 1 ;; *.*.*.*) ;; *) return 1 ;; esac
   a="${1%%.*}"; rest="${1#*.}"; b="${rest%%.*}"
   [ -n "$b" ] && [ "$a" = 100 ] && [ "$b" -ge 64 ] && [ "$b" -le 127 ]
 }
@@ -3252,7 +3254,9 @@ tailnet_dns_names() {
     if command -v dig >/dev/null 2>&1; then
       tailnet_dns_candidate_hosts | while IFS= read -r h; do
         ip="$(dig +short +time=2 +tries=1 "@$TAILNET_RESOLVER" "$h" A 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)"
-        if [ -n "$ip" ] && is_tailnet_ip "$ip"; then printf '%s\n' "$h"; fi
+        [ -n "$ip" ] && is_tailnet_ip "$ip" || continue
+        # the name becomes a zone in a file CoreDNS imports wholesale: one it cannot parse would take the VM's DNS down
+        if tailnet_zone_ok "$h"; then printf '%s\n' "$h"; else warn "tailnet DNS: '$h' is not a lower-case DNS name — not forwarded" >&2; fi
       done
     fi
   } | LC_ALL=C sort -u
