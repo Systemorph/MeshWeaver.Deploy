@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The package host's behaviour, one test per status code, against a FAKE registry (an
+       HttpMessageHandler) and a temp-directory publication, through the real composition
+       (PackageHostApp.Create) on a TestServer. Runs inside the image build (deploy/packages/Dockerfile). -->
+  <ItemGroup>
+    <ProjectReference Include="../../src/MeshWeaver.PackageHost/MeshWeaver.PackageHost.csproj" />
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" />
+  </ItemGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!--
+    The package host: a standalone REST service that checks a consumer's licence with the registry
+    and serves sealed publication bytes off a READ-ONLY mount of the published root. Design:
+    deploy/packages/README.md.
+
+    The one platform dependency is the sealed-publication reader (MeshWeaver.PluginCatalog). It is
+    compiled from the platform checkout the image build is handed; the running portal's platform
+    version and compile state play no part.
+  -->
+  <PropertyGroup>
+    <AssemblyName>MeshWeaver.PackageHost</AssemblyName>
+    <RootNamespace>MeshWeaver.PackageHost</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(MeshWeaverRoot)/src/MeshWeaver.PluginCatalog/MeshWeaver.PluginCatalog.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="MeshWeaver.PackageHost.Test" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,49 @@
+{{- if and .Values.enabled .Values.networkPolicy.enabled }}
+{{- include "packages.validate" . }}
+# Egress ONLY to the registry portal's pods (the entitlement decision) and to DNS. Ingress only from
+# the named namespaces (the ingress controller's), on the service port only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "packages.fullname" . }}
+  labels:
+    {{- include "packages.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "packages.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.registry.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.registry.podSelector | nindent 14 }}
+      ports:
+        - port: {{ .Values.registry.port }}
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.dns.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.dns.podSelector | nindent 14 }}
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+  ingress:
+    {{- if .Values.networkPolicy.ingressNamespaces }}
+    - from:
+        {{- range .Values.networkPolicy.ingressNamespaces }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . | quote }}
+        {{- end }}
+      ports:
+        - port: http
+          protocol: TCP
+    {{- end }}
+{{- end }}

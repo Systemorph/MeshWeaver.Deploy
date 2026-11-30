@@ -1,0 +1,102 @@
+{{- if .Values.enabled }}
+{{- include "packages.validate" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "packages.fullname" . }}
+  labels:
+    {{- include "packages.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "packages.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "packages.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      # The service calls the registry and nothing else — never the API server — so it carries no token.
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: packages
+          # Pinned by tag AND digest: the tag names the build, the digest binds the bytes.
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}@{{ .Values.image.digest }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          env:
+            - name: PackageHost__PublishedRoot
+              value: {{ .Values.publishedRoot.mountPath | quote }}
+            - name: PackageHost__RegistryUrl
+              value: {{ .Values.registry.url | quote }}
+            - name: PackageHost__RegistryTimeoutSeconds
+              value: {{ .Values.registry.timeoutSeconds | int | quote }}
+            - name: PackageHost__CacheSeconds
+              value: {{ .Values.cacheSeconds | int | quote }}
+            - name: PackageHost__RetryAfterSeconds
+              value: {{ .Values.retryAfterSeconds | int | quote }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          # /healthz: 200 when the published root is mounted and readable, 503 otherwise.
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            {{- with .Values.startupProbe }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            {{- with .Values.readinessProbe }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            {{- with .Values.livenessProbe }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: published
+              mountPath: {{ .Values.publishedRoot.mountPath | quote }}
+              {{- with .Values.publishedRoot.subPath }}
+              subPath: {{ . | quote }}
+              {{- end }}
+              readOnly: true
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: published
+          persistentVolumeClaim:
+            claimName: {{ .Values.publishedRoot.claimName | quote }}
+            readOnly: true
+        - { name: tmp, emptyDir: {} }
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
