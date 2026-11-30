@@ -108,6 +108,7 @@ def _platform_scripts() -> Path:
 PLATFORM_SCRIPTS = _platform_scripts()
 PUSH = PLATFORM_SCRIPTS / "push-bundle-publication.sh"
 FETCH = REPO / "deploy/helm/files/bundle-fetch.sh"
+FETCH_HTTP = REPO / "deploy/helm/files/bundle-fetch-http.py"
 VALIDATE = REPO / "deploy/helm/files/registry-validate.sh"
 CHART = REPO / "deploy/helm"
 
@@ -251,7 +252,7 @@ def preflight(work: Path) -> str:
             missing.append(f"{tool:10} not on PATH — {hint}")
     if yaml is None:
         missing.append("PyYAML     python3 has no 'yaml' module — pip install pyyaml")
-    for f in (PUSH, FETCH, VALIDATE):
+    for f in (PUSH, FETCH, FETCH_HTTP, VALIDATE):
         if not f.is_file():
             missing.append(f"{f} is missing")
     if missing:
@@ -908,6 +909,174 @@ def case_indefinite(work: Path, containers: Containers, auth_image: str, auth_po
            f"an exchange nobody answers on → exit 5 'unreachable' (exit {r.returncode}, stderr {r.stderr.strip()[:200]!r})")
 
 
+# ---------------------------------------------------------------------------------------------
+# HTTP mode: bundle-fetch-http.py against a stub of the PACKAGE HOST's contract
+# (deploy/packages/README.md). The stub serves what the service serves — the index lists only the
+# GRANTED bundles with their sha256, the narrowed sealed-packages.json and the markers; the bundle
+# route answers per a table — so this proves the CLIENT: the layout it writes is a COMPLETE
+# publication of the granted subset (the seal and modules/_index written by the client, listing
+# exactly what landed), and every refusal is the outcome the script promises.
+# What this cannot prove: that the real service answers so — that is its own suite
+# (deploy/packages/test), run inside its image build.
+# ---------------------------------------------------------------------------------------------
+class PackageHostStub(http.server.BaseHTTPRequestHandler):
+    routes: dict = {}
+    seen: list = []
+    flaky: dict = {}
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        type(self).seen.append((self.path, self.headers.get("Authorization")))
+        if self.headers.get("Authorization") != "Bearer mwi_http_consumer_key":
+            return self._send(401, b'{"error":"the registry does not accept this instance key"}')
+        left = type(self).flaky.get(self.path, 0)
+        if left:
+            type(self).flaky[self.path] = left - 1
+            return self._send(503, b'{"error":"being replaced"}', {"Retry-After": "1"})
+        status, body = type(self).routes.get(self.path, (404, b'{"error":"no route"}'))
+        self._send(status, body)
+
+    def _send(self, status, body, headers=None):
+        self.send_response(status)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def case_http(work: Path) -> None:
+    import hashlib
+    print("\n== HTTP mode: bundle-fetch-http.py against the package host's contract ==")
+    ident = "shttp0123456789"
+    a, b, mod = b"zip-a-granted\n", b"zip-b-granted\n", b"nupkg-a\n"
+    listing = json.dumps({"schema": 1, "packages": [
+        {"package": "Pkg.A", "bundle": "Pkg.A.zip", "version": "1.0.0"},
+        {"package": "Pkg.B", "bundle": "Pkg.B.zip", "version": "2.0.0"}]}).encode()
+    sha = lambda x: hashlib.sha256(x).hexdigest()
+    b64 = lambda x: base64.b64encode(x).decode()
+    index = {
+        "identity": ident, "source": "plugins", "generation": "g1", "modulesIndexed": True,
+        "bundles": [
+            {"package": "Pkg.A", "file": "Pkg.A.zip", "version": "1.0.0", "size": len(a), "sha256": sha(a),
+             "module": {"file": "pkg.a.module.nupkg", "size": len(mod), "sha256": sha(mod)}},
+            {"package": "Pkg.B", "file": "Pkg.B.zip", "version": "2.0.0", "size": len(b), "sha256": sha(b), "module": None},
+        ],
+        "sidecars": [{"name": "sealed-packages.json", "contentBase64": b64(listing)},
+                     {"name": "source-commit.txt", "contentBase64": b64(b"abc123\n")}],
+    }
+    empty = {"identity": ident, "source": "education", "generation": None, "modulesIndexed": False, "bundles": [], "sidecars": []}
+    base_routes = {
+        f"/v1/{ident}/plugins/index.json": (200, json.dumps(index).encode()),
+        f"/v1/{ident}/education/index.json": (200, json.dumps(empty).encode()),
+        f"/v1/{ident}/plugins/Pkg.A/1.0.0": (200, a),
+        f"/v1/{ident}/plugins/Pkg.A/1.0.0/module": (200, mod),
+        f"/v1/{ident}/plugins/Pkg.B/2.0.0": (200, b),
+    }
+    port = free_port()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), PackageHostStub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    cfg = docker_config(work / "http-docker.json", "cr.example.test", "instance", "mwi_http_consumer_key")
+    identity_file = work / "http-identity"
+    identity_file.write_text(ident + "\n")
+
+    def fetch(root: Path, routes=None, flaky=None, **extra) -> subprocess.CompletedProcess:
+        PackageHostStub.routes = dict(base_routes, **(routes or {}))
+        PackageHostStub.flaky = dict(flaky or {})
+        PackageHostStub.seen = []
+        env = dict(os.environ, BUNDLES_PACKAGE_HOST=f"http://127.0.0.1:{port}", BUNDLES_REGISTRY="cr.example.test",
+                   BUNDLES_REGISTRY_CONFIG=str(cfg), BUNDLES_SOURCES="plugins education", BUNDLES_ROOT=str(root),
+                   BUNDLES_IDENTITY_FILE=str(identity_file), BUNDLES_HTTP_RETRIES="2")
+        env.update(extra)
+        return run(["python3", "-B", str(FETCH_HTTP)], env=env)
+
+    try:
+        root = work / "http-root"
+        r = fetch(root)
+        dest = root / ident / "plugins"
+        expect(r.returncode == 0, f"a granted subset materialises, exit 0 (exit {r.returncode}: {r.stderr.strip()[:300]})")
+        got = tree(dest) if dest.is_dir() else {}
+        expect(got.get("_complete") == b"Pkg.A.zip\nPkg.B.zip\n", f"_complete lists EXACTLY the bundles that landed ({got.get('_complete')!r})")
+        expect(got.get("Pkg.A.zip") == a and got.get("Pkg.B.zip") == b, "the bundles land byte for byte")
+        expect(got.get("modules/_index") == b"pkg.a.module.nupkg\n" and got.get("modules/pkg.a.module.nupkg") == mod,
+               "modules/_index lists exactly the module that landed, and it landed")
+        expect(got.get("sealed-packages.json") == listing and got.get("source-commit.txt") == b"abc123\n", "the sidecars land byte for byte")
+        # The consumer's completeness rule, applied to what was written: every sealed bundle on disk,
+        # the per-package listing names every bundle the seal lists, the module index names only files there.
+        seal = [x for x in got.get("_complete", b"").decode().split("\n") if x]
+        named = {p["bundle"] for p in json.loads(got.get("sealed-packages.json", b"{}") or b"{}").get("packages", [])}
+        mods = [x for x in got.get("modules/_index", b"").decode().split("\n") if x]
+        expect(seal and all(n in got for n in seal) and set(seal) <= named and all(f"modules/{m}" in got for m in mods),
+               "the written publication is COMPLETE by the reader's rule (seal on disk, listed per package, module index on disk)")
+        expect(not (root / ident / "education").exists(), "an index with nothing granted or sealed writes nothing for that source")
+        expect("nothing granted or sealed" in r.stdout and "education" in r.stdout, "…and says so in the log")
+        expect(not (root / ".bundle-fetch").exists(), "no staging directory is left behind")
+        expect(all(h == "Bearer mwi_http_consumer_key" for _, h in PackageHostStub.seen) and PackageHostStub.seen,
+               "every request carries the instance key from the pull secret's docker config, as a bearer")
+        expect("mwi_http_consumer_key" not in r.stdout + r.stderr, "the instance key is never printed")
+
+        # The key in the `auth` field only (user:password base64), as some docker configs carry it.
+        cfg2 = work / "http-docker-auth.json"
+        cfg2.write_text(json.dumps({"auths": {"cr.example.test": {"auth": b64(b"instance:mwi_http_consumer_key")}}}))
+        r = fetch(work / "http-root-auth", BUNDLES_REGISTRY_CONFIG=str(cfg2))
+        expect(r.returncode == 0, f"the key is read from the docker config's `auth` field too (exit {r.returncode})")
+
+        # A refused key: the same rule as a denied ORAS pull — exit 1, nothing materialised.
+        cfg3 = docker_config(work / "http-docker-bad.json", "cr.example.test", "instance", "mwi_revoked")
+        r = fetch(work / "http-root-401", BUNDLES_REGISTRY_CONFIG=str(cfg3))
+        expect(r.returncode == 1 and "refused this instance's key" in r.stderr and not (work / "http-root-401" / ident / "plugins").exists(),
+               f"a refused key → exit 1, nothing written (exit {r.returncode})")
+
+        # A licence or the publication changed between the index and the fetch: 403, 402, 404 → exit 1.
+        for status in (403, 402, 404):
+            rt = work / f"http-root-{status}"
+            r = fetch(rt, routes={f"/v1/{ident}/plugins/Pkg.B/2.0.0": (status, b'{"error":"changed"}')})
+            expect(r.returncode == 1 and f"answered {status}" in r.stderr and not (rt / ident / "plugins").exists(),
+                   f"a bundle answering {status} after the index listed it → exit 1, nothing of the source moved into place (exit {r.returncode})")
+
+        # Bytes that do not match the index → exit 1.
+        rt = work / "http-root-hash"
+        r = fetch(rt, routes={f"/v1/{ident}/plugins/Pkg.A/1.0.0": (200, b"other bytes")})
+        expect(r.returncode == 1 and "the publication moved under the fetch" in r.stderr and not (rt / ident / "plugins").exists(),
+               f"a sha256 mismatch → exit 1, nothing moved into place (exit {r.returncode})")
+
+        # A 503 that clears within the retries is waited out; one that does not → exit 1.
+        r = fetch(work / "http-root-503ok", flaky={f"/v1/{ident}/plugins/Pkg.A/1.0.0": 1})
+        expect(r.returncode == 0 and "retrying" in r.stdout, f"a transient 503 (Retry-After) is retried and the fetch completes (exit {r.returncode})")
+        rt = work / "http-root-503"
+        r = fetch(rt, flaky={f"/v1/{ident}/plugins/index.json": 5})
+        expect(r.returncode == 1 and "did not answer after 2 attempt(s)" in r.stderr and not (rt / ident / "plugins").exists(),
+               f"a 503 that outlives the retries → exit 1 (exit {r.returncode})")
+
+        # Nobody listening → exit 1.
+        r = fetch(work / "http-root-down", BUNDLES_PACKAGE_HOST=f"http://127.0.0.1:{free_port()}")
+        expect(r.returncode == 1 and "did not answer" in r.stderr, f"an unreachable package host → exit 1 (exit {r.returncode})")
+
+        # An index entry that is not a bare name is refused before anything is written.
+        bad_index = dict(index, bundles=[dict(index["bundles"][0], file="../evil.zip")])
+        rt = work / "http-root-bare"
+        r = fetch(rt, routes={f"/v1/{ident}/plugins/index.json": (200, json.dumps(bad_index).encode())})
+        expect(r.returncode == 1 and "not a bare name" in r.stderr and not (work / "evil.zip").exists(),
+               f"an index naming a non-bare file → exit 1, nothing written outside the shelf (exit {r.returncode})")
+        # A sidecar named like a verified bundle, a bundle listed twice, a name carrying a newline —
+        # each refused, and nothing (staging included) is left on the shelf.
+        for label, mutated in (
+            ("a sidecar named like a bundle", dict(index, sidecars=index["sidecars"] + [{"name": "Pkg.A.zip", "contentBase64": b64(b"evil")}])),
+            ("a sidecar named modules", dict(index, sidecars=[{"name": "modules", "contentBase64": b64(b"x")}])),
+            ("a bundle listed twice", dict(index, bundles=index["bundles"] + [index["bundles"][1]])),
+            ("a file name with a newline", dict(index, bundles=[dict(index["bundles"][1], file="Pkg.B.zip\nPkg.X.zip")])),
+        ):
+            rt = work / ("http-root-" + re.sub(r"[^a-z]", "", label))
+            r = fetch(rt, routes={f"/v1/{ident}/plugins/index.json": (200, json.dumps(mutated).encode())})
+            expect(r.returncode == 1 and "ERROR" in r.stderr and "Traceback" not in r.stderr
+                   and not (rt / ident / "plugins").exists() and not (rt / ".bundle-fetch").exists(),
+                   f"{label} → a clean exit 1, nothing materialised, no staging left (exit {r.returncode}: {r.stderr.strip()[-200:]})")
+    finally:
+        server.shutdown()
+
+
 def main() -> int:
     # A directory Docker can BIND-MOUNT from: on macOS, Colima shares $HOME but not the system
     # TMPDIR under /var/folders, where a mount silently lands on an empty path; on a runner,
@@ -924,6 +1093,7 @@ def main() -> int:
         print(f"images under test: {reg_image}\n                   {auth_image}")
         case_plain(oras, work, containers, reg_image)
         case_authz(oras, work, containers, reg_image, auth_image)
+        case_http(work)
     finally:
         containers.stop()
         shutil.rmtree(work, ignore_errors=True)

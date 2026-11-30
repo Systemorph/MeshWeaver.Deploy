@@ -224,10 +224,21 @@ spec:
             capabilities: { drop: ["ALL"] }
 {{- end }}
         - name: "bundle-fetch"
+{{- if $bundles.packageHost }}
+          # HTTP mode: the package host's /v1 API with the instance key (bundle-fetch-http.py).
+          image: {{ $bundles.httpImage | quote }}
+          imagePullPolicy: "IfNotPresent"
+          command: ["python3", "-B", "/etc/memex/bundle-fetch-http.py"]
+{{- else }}
           image: {{ $bundles.image | quote }}
           imagePullPolicy: "IfNotPresent"
           command: ["/bin/sh", "/etc/memex/bundle-fetch.sh"]
+{{- end }}
           env:
+{{- if $bundles.packageHost }}
+            - name: "BUNDLES_PACKAGE_HOST"
+              value: {{ $bundles.packageHost | quote }}
+{{- end }}
             - name: "BUNDLES_REGISTRY"
               value: {{ $bundles.registry | quote }}
             - name: "BUNDLES_SOURCES"
@@ -247,8 +258,13 @@ spec:
             - name: "memex-bundles"
               mountPath: {{ $bundles.root | quote }}
             - name: "bundle-fetch-script"
+{{- if $bundles.packageHost }}
+              mountPath: "/etc/memex/bundle-fetch-http.py"
+              subPath: "bundle-fetch-http.py"
+{{- else }}
               mountPath: "/etc/memex/bundle-fetch.sh"
               subPath: "bundle-fetch.sh"
+{{- end }}
               readOnly: true
             - name: "registry-pull-config"
               mountPath: "/run/secrets/registry"

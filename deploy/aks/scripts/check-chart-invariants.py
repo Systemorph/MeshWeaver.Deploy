@@ -7,6 +7,7 @@ never just the first, so one run tells you the whole story.
 
 Exit 0 = self-consistent. Exit 1 = at least one contradiction, or too little was checked.
 """
+import re
 import sys
 
 import yaml
@@ -663,6 +664,33 @@ if _fetch is not None:
             "bundle-fetch has an empty BUNDLES_SOURCES",
             "an init container that fetches nothing and exits 0 is the skip-trapdoor shape.",
         )
+    # 13c. HTTP mode (bundles.packageHost, deploy/packages): the http client runs, in its own pinned
+    # image, against an https host, with the script mounted from the ConfigMap — and ORAS mode runs
+    # the sh script with no BUNDLES_PACKAGE_HOST. One mode per render, never a mix.
+    _host = _env.get("BUNDLES_PACKAGE_HOST")
+    _cmd = _fetch.get("command") or []
+    _data = ((next(iter(by_kind("ConfigMap", "memex-bundle-fetch")), None) or {}).get("data") or {})
+    if _host:
+        if not re.match(r"^https://[A-Za-z0-9.-]+(:[0-9]+)?$", _host):
+            finding(f"bundle-fetch's BUNDLES_PACKAGE_HOST={_host!r} is not an https base URL",
+                    "the instance key is sent to it as a bearer.")
+        if _cmd != ["python3", "-B", "/etc/memex/bundle-fetch-http.py"]:
+            finding(f"bundle-fetch in HTTP mode runs {_cmd!r}",
+                    "the package host is asked by bundle-fetch-http.py; the ORAS script cannot speak its API.")
+        if not re.search(r"@sha256:[0-9a-f]{64}$", str(_fetch.get("image") or "")):
+            finding(f"bundle-fetch in HTTP mode runs {_fetch.get('image')!r}, not an image pinned by digest",
+                    "a moving tag runs whatever a node cached.")
+        if _fetch_mounts.get("/etc/memex/bundle-fetch-http.py") != "bundle-fetch-script" \
+                or not (_data.get("bundle-fetch-http.py") or "").strip():
+            finding("bundle-fetch in HTTP mode does not mount bundle-fetch-http.py from the memex-bundle-fetch ConfigMap",
+                    f"mounts {sorted(_fetch_mounts.items())}, ConfigMap keys {sorted(_data)}.")
+        if not _env.get("BUNDLES_REGISTRY"):
+            finding("bundle-fetch in HTTP mode has no BUNDLES_REGISTRY",
+                    "the instance key is the pull secret's password for that registry host.")
+    else:
+        if _cmd != ["/bin/sh", "/etc/memex/bundle-fetch.sh"] or "bundle-fetch-http.py" in _data:
+            finding(f"bundle-fetch in ORAS mode runs {_cmd!r} (ConfigMap keys {sorted(_data)})",
+                    "with no bundles.packageHost the ORAS script runs, unchanged, and the http client is not rendered.")
     _script = next(iter(by_kind("ConfigMap", "memex-bundle-fetch")), None)
     if _script is None or not ((_script.get("data") or {}).get("bundle-fetch.sh") or "").strip():
         finding(

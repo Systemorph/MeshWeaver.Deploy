@@ -54,6 +54,16 @@ no second secret.
 {{- if ne (trimSuffix "/" $root) (trimSuffix "/" $portalRoot) -}}
 {{- fail (printf "bundles.root is %q but config.memex_portal.PreWarm__PrebuiltBundleRoot is %q — the init container would fill one directory while the pre-warm reads the other. Set PreWarm__PrebuiltBundleRoot (bundles.root defaults to it), or set both to the same path" $root $portalRoot) -}}
 {{- end -}}
+{{- /* HTTP mode (deploy/packages): the package host instead of ORAS. https, scheme and host only —
+       the script composes `/v1/…` under it, and the instance key must never travel in clear. */ -}}
+{{- $packageHost := ($b.packageHost | default "" | toString | trim) -}}
+{{- if and $packageHost (not (regexMatch "^https://[A-Za-z0-9.-]+(:[0-9]+)?$" $packageHost)) -}}
+{{- fail (printf "bundles.packageHost must be the package host's https base URL, scheme and host only (e.g. https://packages.example.com), got %q — the instance key is sent to it" $packageHost) -}}
+{{- end -}}
+{{- $httpImage := ($b.httpImage | default "" | toString) -}}
+{{- if and $packageHost (not (regexMatch "@sha256:[0-9a-f]{64}$" $httpImage)) -}}
+{{- fail (printf "bundles.httpImage must be pinned by digest when bundles.packageHost is set (got %q)" $httpImage) -}}
+{{- end -}}
 {{- $pullSecret := required "portal.imagePullSecret is required when bundles.registry is set — the kubernetes.io/dockerconfigjson Secret whose credential pulls the platform image is the one the init container pulls bundles with" (.Values.portal).imagePullSecret -}}
 {{- $out := dict
       "enabled" true
@@ -65,6 +75,8 @@ no second secret.
       "imageIdentityPath" $imageIdentityPath
       "portalImage" ((.Values.portal).image | default "")
       "image" $image
+      "packageHost" $packageHost
+      "httpImage" $httpImage
       "root" $root
       "pullSecret" $pullSecret
       "resources" ($b.resources | default (dict "requests" (dict "cpu" "50m" "memory" "64Mi") "limits" (dict "memory" "256Mi")))

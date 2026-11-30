@@ -18,5 +18,11 @@ metadata:
 data:
   bundle-fetch.sh: |
 {{ .Files.Get "files/bundle-fetch.sh" | indent 4 }}
+{{- if $b.packageHost }}
+  # HTTP mode (bundles.packageHost): deploy/helm/files/bundle-fetch-http.py, verbatim (executed by
+  # test-bundle-registry.py against a stub of the package host's contract).
+  bundle-fetch-http.py: |
+{{ .Files.Get "files/bundle-fetch-http.py" | indent 4 }}
+{{- end }}
 {{- end }}
 {{- end }}

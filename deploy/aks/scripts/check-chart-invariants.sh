@@ -37,6 +37,8 @@
 #  11. the platform pull secret is on BOTH pods or neither the migration and the portal pull one image
 #  12. a chart-created PVC is sized, classed, kept, mounted    or the claim exists and nothing uses it
 #  13. the bundle-fetch shelf is the pre-warm root, pod cred   or the portal reads a shelf nobody filled
+#      (13c: HTTP mode runs the http script in its pinned       or the package host is asked by the ORAS
+#      image against an https host, ORAS mode the sh script)    script, or the key travels in clear)
 #  14. a replica floor > 1 implies a PDB                     or one node drain evicts every replica at once
 #  15. a replica floor > 1 implies anti-affinity / spread    or every replica shares one node
 #  16. wait-for-postgres probes EVERY host the pod's connection strings name  or Init:1/1 proves
@@ -140,6 +142,9 @@ COMBOS=(
   # that renders the `bundle-fetch` init container, its shelf, its script and the projected pull
   # secret. Invariant 13 asserts the shelf is the pre-warm's root and the credential is the pod's.
   "mirror consumer + bundles from the fleet registry (fixture)|deploy/helm/values.yaml:deploy/aks/scripts/testdata/values.mirror-consumer.yaml:deploy/aks/scripts/testdata/values.bundle-fetch.yaml"
+  # The same consumer fetching from the PACKAGE HOST instead (bundles.packageHost): the only combination
+  # that renders the HTTP-mode client. Invariant 13c asserts its image, script, env and credential.
+  "mirror consumer + bundles from the package host (fixture)|deploy/helm/values.yaml:deploy/aks/scripts/testdata/values.mirror-consumer.yaml:deploy/aks/scripts/testdata/values.bundle-fetch.yaml:deploy/aks/scripts/testdata/values.bundle-fetch-http.yaml"
   # The memex.systemorph.com shape (MeshWeaver#3772): TWO PLAIN REPLICAS with KEDA OFF. Its lane
   # renders the vault values plus its own overlay — never values.aks.yaml — so this is the only
   # combination here with a replica floor above one and no ScaledObject. Until 2026-09-09 it
@@ -591,6 +596,8 @@ REFUSALS=(
   # default naming one installation routed other installations' keys there.
   "a registry with no validationUrl (instance keys routed to another installation)|deploy/helm/values.yaml:deploy/aks/values.aks.yaml:deploy/helm/values.registry.example.yaml:deploy/aks/scripts/testdata/values.registry-no-validation-url.yaml|registry.validationUrl is required"
   # bundles.root alone: the fetch fills a directory the pre-warm does not read.
+  # bundles.packageHost over plain http: the instance key would travel in clear.
+  "a package host over plain http|deploy/helm/values.yaml:deploy/aks/scripts/testdata/values.mirror-consumer.yaml:deploy/aks/scripts/testdata/values.bundle-fetch.yaml:deploy/aks/scripts/testdata/values.bundle-fetch-http-plain.yaml|bundles.packageHost must be the package host's https base URL"
   "a bundle root the portal does not read|deploy/helm/values.yaml:deploy/aks/scripts/testdata/values.mirror-consumer.yaml:deploy/aks/scripts/testdata/values.bundle-fetch.yaml:deploy/aks/scripts/testdata/values.bundle-root-mismatch.yaml|the init container would fill one directory while the pre-warm reads the other"
   # Two pass-through keys that differ only by case: .NET folds them into one value.
   "two pass-through keys differing only by case|deploy/helm/values.yaml:deploy/aks/scripts/testdata/values.passthrough-case-collision.yaml|differs only by case from the key"
