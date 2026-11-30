@@ -1,0 +1,37 @@
+{{- if .Values.enabled }}
+{{- include "incoming-gate.validate" . }}
+# The public name. Only the two delivery prefixes are routed; every other path on this host is the
+# controller's 404, and the gate itself answers 404 to anything but POST /github/<target> | /graph/<target>.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "incoming-gate.fullname" . }}
+  labels:
+    {{- include "incoming-gate.labels" . | nindent 4 }}
+  annotations:
+    cert-manager.io/cluster-issuer: {{ .Values.ingress.clusterIssuer | quote }}
+    nginx.ingress.kubernetes.io/whitelist-source-range: {{ join "," .Values.ingress.sourceRanges | quote }}
+    # GitHub's own payload cap.
+    nginx.ingress.kubernetes.io/proxy-body-size: 25m
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    {{- with .Values.ingress.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  tls:
+    - hosts: [{{ .Values.host | quote }}]
+      secretName: {{ default (printf "%s-tls" (include "incoming-gate.fullname" .)) .Values.ingress.tlsSecret }}
+  rules:
+    - host: {{ .Values.host | quote }}
+      http:
+        paths:
+          {{- range $p := list "/github/" "/graph/" }}
+          - path: {{ $p }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "incoming-gate.fullname" $ }}
+                port: { name: http }
+          {{- end }}
+{{- end }}

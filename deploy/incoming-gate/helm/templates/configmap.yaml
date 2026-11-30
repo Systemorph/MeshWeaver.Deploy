@@ -1,0 +1,13 @@
+{{- if .Values.enabled }}
+{{- include "incoming-gate.validate" . }}
+# The gate's config: targets, policy, hold, retention — and the PATHS of the mounted secret files, never a value.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "incoming-gate.fullname" . }}
+  labels:
+    {{- include "incoming-gate.labels" . | nindent 4 }}
+data:
+  config.json: |
+    {{- include "incoming-gate.config" . | nindent 4 }}
+{{- end }}

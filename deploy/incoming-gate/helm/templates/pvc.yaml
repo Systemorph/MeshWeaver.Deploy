@@ -1,0 +1,23 @@
+{{- if .Values.enabled }}
+{{- include "incoming-gate.validate" . }}
+# The queue (SQLite) and the operator's hold file. One replica writes it (ReadWriteOnce, strategy Recreate).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "incoming-gate.fullname" . }}-data
+  labels:
+    {{- include "incoming-gate.labels" . | nindent 4 }}
+  {{- if .Values.persistence.keepOnUninstall }}
+  annotations:
+    # Undelivered deliveries live here: an uninstall must not delete them.
+    helm.sh/resource-policy: keep
+  {{- end }}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with .Values.persistence.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size }}
+{{- end }}
