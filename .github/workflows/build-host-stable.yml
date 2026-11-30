@@ -253,9 +253,12 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          # The control instance has no public route (owner, 2026-11-30): this public repository's jobs reach it
+          # through the incoming gate's proxy target (deploy/incoming-gate/README.md, Proxy targets). Pinned to
+          # that host AND base path, never any https host.
           case "$URL" in
-            https://*/api/hooks/Hosting/PlatformBuilds) ;;
-            *) echo "::error::vars.CONTROL_WEBHOOK_URL is not an https URL of a Hosting/PlatformBuilds inbox — refusing to sign anything to it"; exit 1 ;;
+            https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds) ;;
+            *) echo "::error::vars.CONTROL_WEBHOOK_URL is not the control inbox behind the incoming gate (https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds) — refusing to sign anything to it"; exit 1 ;;
           esac
           [ -n "${V_SET:-}" ] || { echo "::error::the ceiling named no set — refusing to hand build-stable nothing"; exit 1; }
           bash platform/.github/scripts/acr-login.sh

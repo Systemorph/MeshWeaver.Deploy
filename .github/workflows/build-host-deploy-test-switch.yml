@@ -334,8 +334,11 @@ jobs:
           if [ ${#missing[@]} -gt 0 ]; then
             echo "::error::deploy-test-switch is declared but its inputs are missing:"; printf '  • %s\n' "${missing[@]}"; exit 1
           fi
-          case "$CONTROL_WEBHOOK_URL" in https://*/api/hooks/Hosting/PlatformBuilds) ;; *) echo "::error::vars.CONTROL_WEBHOOK_URL is not an https Hosting/PlatformBuilds inbox"; exit 1 ;; esac
-          case "$MW_BUILD_API" in https://*/api/builds) ;; *) echo "::error::vars.MW_BUILD_API is not an https …/api/builds base"; exit 1 ;; esac
+          # The control instance has no public route (owner, 2026-11-30): this public repository's jobs reach it
+          # through the incoming gate's proxy target (deploy/incoming-gate/README.md, Proxy targets). Pinned to
+          # that host AND base path, never any https host.
+          case "$CONTROL_WEBHOOK_URL" in https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds) ;; *) echo "::error::vars.CONTROL_WEBHOOK_URL is not the control Hosting/PlatformBuilds inbox behind the incoming gate (https://hooks.meshweaver.cloud/control/…)"; exit 1 ;; esac
+          case "$MW_BUILD_API" in https://hooks.meshweaver.cloud/control/api/builds) ;; *) echo "::error::vars.MW_BUILD_API is not the control build API behind the incoming gate (https://hooks.meshweaver.cloud/control/api/builds)"; exit 1 ;; esac
       # 🚨 RE-SELECT UNDER THE APPLY GROUP (automatic runs only). `select` ran outside this job's
       # concurrency group, so two build-host completions can choose the same set before either
       # records its attempt; the second then waits here while the first deploys, fails and tears
