@@ -1,4 +1,4 @@
-# incoming-gate — the one public intake for webhook deliveries
+# incoming-gate — the one public intake for webhook deliveries and machine calls
 
 **Every delivery the internet sends the estate (GitHub webhooks, Microsoft Graph change notifications) enters
 through this gate, on its own public name, and nothing else.** The gate verifies each delivery, writes it to a
@@ -72,6 +72,100 @@ flowchart LR
    or a hold on for more than `alerts.holdMinutes` (60), is a `WARNING ALERT …` log line naming the kind and
    the delivery ids, and an entry in `/status` → `alerts`.
 
+## Proxy targets — synchronous machine calls to control
+
+> **Owner decision, 2026-11-30:** *"no more public access at all"* — no public route reaches the control
+> instance through any systemorph name. The public repositories (core and this one) cannot use the in-cluster
+> runners (the runner group refuses public repositories), so their CD jobs on GitHub-hosted runners reach control
+> **through this gate** (chosen over per-job network keys and over moving the jobs to a private repository).
+
+A target with `source: proxy` is served at `/<name>/<path>` and proxied **synchronously** to
+`<upstream><path>` over the network — through tailscaled's CONNECT proxy, TLS and SNI to the receiver, its
+certificate verified against the public roots plus `receiverCa` unless the target sets `insecureSkipVerify`, exactly
+as the webhook forwarder does. Nothing is queued: the caller gets the receiver's answer or the gate's own.
+
+```mermaid
+flowchart LR
+    R["CD job on a hosted runner"] -- "PUT /control/api/builds/seeds/…<br/>X-Seed-Signature / Bearer OIDC" --> I2
+    I2["its OWN Ingress<br/>this target's ranges · its body limit · timeout + 5 s"] --> G
+    G["gate: normalise → allowlist → hold? → slot?"] -- "CONNECT 127.0.0.1:1055" --> T["tailscaled"] -- WireGuard --> C["control.net…:443"]
+```
+
+1. **The path is normalised BEFORE it is matched** (`gate.normalise_path`), so no route can be escaped into
+   another. Refused with `404`: anything outside RFC 3986 path characters (backslash, NUL, space, raw non-ASCII),
+   a malformed escape, an escape of `/` `\` `.` `%` (so `%2f`, `%2e%2e` and a double-encoded `%252e` all fail) or
+   of a control character, an escape that is not strict UTF-8 (overlong `%c0%ae`), an empty segment (`//`), a
+   `.` or `..` segment (also `..;x`), and a first segment that is not the target's name byte for byte. A request
+   target over 2048 bytes is `414`; a malformed query `400`. The path forwarded is the RAW path that was matched,
+   with its query unchanged.
+2. **The allowlist.** `routes` is a list of `{method, path}`: an exact path, or a prefix when it ends in `/`
+   (`PUT /api/builds/seeds/` admits `PUT /api/builds/seeds/blobs/<digest>`, not `PUT /api/builds/seeds`). A method
+   that does not match is `404`, as is every unlisted path. A route of `/` alone is refused (it would admit all).
+3. **The gate verifies no signature here.** The receiver authenticates every route — HMAC (`X-Signature-*`,
+   `X-Seed-Signature`) or `Authorization: Bearer <OIDC>` — and those headers pass through unchanged. The gate
+   only narrows: the route, the size, the time, the concurrency and the hold.
+4. **Headers, towards the receiver:** everything the caller sent, except the hop-by-hop headers (and any the
+   `Connection` header names), `Host` (set to the upstream's host), `Content-Length` (re-sent as read), `Expect`,
+   `Cookie`, and every forwarding header the CLIENT claimed — `X-Forwarded-*`, `Forwarded`, `X-Real-IP`. The gate
+   then adds `X-Forwarded-For: <client>`, `X-Forwarded-Proto: https` and `X-Forwarded-Host: <host>`. The client
+   is the SOCKET peer; behind the ingress controller that is the controller, so `ingress.controllerCidrs` names
+   the controller's pod range, and from a peer in it the gate takes the controller's own `X-Real-IP` instead.
+   A header from any other peer is never believed.
+5. **Headers, towards the caller:** the receiver's status and headers, minus hop-by-hop headers (and those its
+   `Connection` names), `Server`, `Date`, `Content-Length` (set by the gate) and anything named `Set-Cookie`.
+6. **Limits** (per target): `maxBodyBytes` (default 32 MiB; over it `413`; a chunked request body `411` — the
+   ingress buffers bodies and sends a length), `maxResponseBytes` (default 32 MiB; a larger DECLARED answer is
+   `502` and nothing is relayed; an answer without a length is relayed up to the cap and then the connection is
+   cut, recorded `truncated`), `timeoutSeconds` (default 120; no answer in time `504`), `maxConcurrent` (default 32
+   in flight; one more is answered `503` + `Retry-After: 5` at once, never queued). A receiver that cannot be
+   reached (the network, the tunnel, TLS) is `502`. The request body and the answer are STREAMED in 64 KiB
+   chunks, so memory does not grow with the body.
+7. **Hold:** while the hold is on (values or the file) every proxied route answers `503` + `Retry-After: 30` —
+   they are synchronous, so nothing is queued for later.
+8. **Every proxied request is a record** in the same table (`source: proxy`): method + matched route (or
+   `(no route)`), verdict (`proxied` / `refused`), state (`proxied`, `refused`, `held`, `saturated`,
+   `unreachable`, `timeout`, `truncated`), the status answered and the duration (`durationMs`). Never a body, a
+   header or a query. `/status` → `proxy.<target>` counts them by state and by status class, with `inFlight` and
+   `maxConcurrent`; `recent[]` lists them beside the deliveries.
+
+**Sizing.** Measured ~85 000 `PUT /api/builds/seeds` a week from hosted runners — about 0.14 a second on average,
+in bursts per CD run. The server is threaded (a thread per connection), each target holds at most
+`maxConcurrent` requests in flight (32 by default), and bodies stream, so a burst costs threads and sockets, not
+memory; one more than the bound is an immediate `503` the caller retries. The record is one SQLite row per
+request (~85 000 a week, deleted at `queue.recordRetentionDays`).
+
+**Its own Ingress, its own ranges.** nginx applies `whitelist-source-range` per Ingress object, so each proxy
+target renders its OWN Ingress (`<fullname>-<target>`, path `/<target>/`) with its own `sourceRanges`, its own
+`proxy-body-size` (= `maxBodyBytes`) and read/send timeouts (`timeoutSeconds` + 5), while the webhook prefixes
+keep GitHub's and Graph's hook ranges on the main Ingress. The proxy Ingress names the same TLS secret but no
+cert-manager issuer — the main Ingress's certificate fills it, and two Ingresses claiming one secret would fight
+over its Certificate. Hosted runners come from all of Azure, so a target may instead set `allowAnySource: true`
+with a required `reason` (rendered as the annotation `meshweaver.io/any-source-reason`): the receiver
+authenticates every route by HMAC or OIDC, so the address check is **defence in depth**, never the
+authentication. Without `allowAnySource`, a `/0` range is refused exactly as for webhooks.
+
+### Who will call it (the follow-up, not this change)
+
+Read-only inventory of the callers on the default branches; **none of them is changed here**:
+
+| Caller | Routes |
+|---|---|
+| core `main-cd.yml`: `portal-image-mirror`, `migration-image`, `control-promote`, `plugin-test-image`, `core-tests-image-mirror`, `promote`, `arm` | `POST /api/registry-maintenance/admission` (`registry-publish-admission.sh`) |
+| core `main-cd.yml`: `control-first`, `first-instance-first` | admission, `GET /api/version`, `POST /api/hooks/Hosting/PlatformBuilds` |
+| core `main-cd.yml`: `image-closure-record` | `POST /api/hooks/Admin/ImageClosures` |
+| core `main-cd.yml` `arm`, `control-always-latest.yml` | `GET /api/version`, `GET /health` |
+| core `node-repo-ci-failure.yml` (the report) | `POST /api/hooks/Hosting/PlatformBuilds` |
+| core `dotnet-test` admission | `GET /api/builds/queue`, the hooks |
+| core `build-follow`, `host-shard-results`, `host-build-outputs` | `GET /api/builds/…` with OIDC (audience = the API origin) |
+| this repository `nuget-seed.yml` `seed` | `GET /api/builds/channels/{ch}/set`, `GET /api/builds/seeds/…`, `PUT /api/builds/seeds/blobs/*`, `PUT` the manifest |
+| this repository `build-host.yml` `image` | admission |
+| this repository `handover`, `build-host-stable.yml` | `POST /api/hooks/Hosting/…` |
+
+The callers' scripts currently REQUIRE https and a specific host: `check-control-webhook-url.py`,
+`ci-failure-ledger.py --expected-host` and `control-instance.json` in core. A follow-up in core points them at
+the gate's public URL (`https://<gate host>/<proxy target>/…`) — and the OIDC audience the receiver checks must
+then still be the one the job requests. Until that lands nothing calls the proxy.
+
 The gate never logs a secret, a signature, a body or a query string (the access log is off: a
 `validationToken` travels in the query). The network join is not a precondition for accepting: the gate starts
 first and queues while tailscaled joins (or while the network is down); forwarding retries until it carries.
@@ -86,7 +180,8 @@ first and queues while tailscaled joins (or while the network is down); forwardi
 | `SecretProviderClass` | every secret is a Key Vault object (by NAME in the values) mounted as a FILE; no `secretObjects`, so no value is synced into a Kubernetes Secret |
 | `Service` | the delivery port 8080 only; the status port 8081 is in no Service |
 | `Ingress` | the public name, the two prefixes, the source ranges, 25 MiB, cert-manager |
-| `NetworkPolicy` | in: port 8080 from the public ingress controller's namespace only (no rule admits 8081); out: DNS, and HTTPS/HTTP/UDP to PUBLIC addresses only (the control server, DERP relays, STUN, WireGuard peers) — deliveries leave only inside WireGuard |
+| `Ingress` per proxy target (only when one is declared) | `/<target>/`, that target's ranges (or none, with `allowAnySource` + `reason`), its body limit and timeouts, the main certificate's secret |
+| `NetworkPolicy` | in: port 8080 from the public ingress controller's namespace only (no rule admits 8081); out: DNS, and HTTPS/HTTP/UDP to PUBLIC IPv4 addresses only (the control server, DERP relays, STUN, WireGuard peers) — deliveries and proxied requests leave only inside WireGuard. **IPv4 only, deliberately:** the reference cluster is single-stack IPv4 (`networkProfile.ipFamilies = ["IPv4"]`); a DUAL-STACK cluster also needs an IPv6 `ipBlock` (`::/0` except `fc00::/7`, `fe80::/10`, same ports) or the control server, DERP and STUN are unreachable over IPv6 |
 
 The pod runs as uid 65532 on a read-only root with no capabilities and no service-account token. The image is
 Python's standard library plus the stock Tailscale client (`tailscale/tailscale:v1.104.4`, the one
@@ -107,8 +202,10 @@ values (host, vault, identities, ranges, targets) live in the estate's private d
 | `keyVault.vaultName`, `.tenantId`, `.identityClientId` | the vault and the CSI add-on's identity |
 | `network.loginServer`, `network.hostname` | the control server and this gate's machine name (tag it `tag:incoming-gate`; the network policy's one rule is `tag:incoming-gate → tag:control-entry:443`) |
 | `network.authKey.keyVaultObject` **or** `.existingSecret` | the pre-auth key: a vault object, or the control server's declared key Secret (`deploy/headscale` → `preauthKeys`, which its sidecar keeps valid; declare it reusable + ephemeral) |
-| `targets[]` | `name` (path segment), `source` (`github` / `graph`), `url` (https on the network), `secrets[]` (github: vault object names; any may sign), `events[]`, `repositories[]`, `clientState` (graph: vault object name), `insecureSkipVerify` |
-| `receiverCa.configMap`, `.key` | optional: a ConfigMap holding the PEM of a PRIVATE CA a receiver's certificate chains to; trusted in addition to the public roots, so the target keeps verifying instead of setting `insecureSkipVerify` |
+| `targets[]` | `name` (path segment), `source` (`github` / `graph` / `proxy`), `url` (https on the network), `secrets[]` (github: vault object names; any may sign), `events[]`, `repositories[]`, `clientState` (graph: vault object name), `insecureSkipVerify` |
+| `targets[]` with `source: proxy` | `upstream` (`https://<host>[:port]`, no path), `routes[]` (`{method, path}`), `sourceRanges[]` **or** `allowAnySource: true` + `reason`, `maxBodyBytes` (32 MiB), `maxResponseBytes` (32 MiB), `timeoutSeconds` (120), `maxConcurrent` (32), `insecureSkipVerify` — see *Proxy targets* |
+| `ingress.controllerCidrs` | the public controller's pod CIDR(s): the peers whose `X-Real-IP` names the client of a proxied request (empty: the socket peer) |
+| `receiverCa.configMap`, `.key` | optional: a ConfigMap holding the PEM of a PRIVATE CA a receiver's certificate chains to; trusted in addition to the public roots, so the target keeps verifying instead of setting `insecureSkipVerify`. The CA is read when the pod starts and the chart never reads the ConfigMap's content, so the pod annotation `meshweaver.io/receiver-ca-ref` names WHICH ConfigMap and key it trusts — it is not a content checksum. **Rotating the CA needs a NEW ConfigMap name** (editing the old one in place reaches no running pod) |
 | `hold` | `true` keeps every delivery queued |
 | `queue.*`, `alerts.*` | retention (7 / 30 days), backoff (5 s → 15 min), forward timeout, alert thresholds (15 / 60 min) |
 | `persistence.*`, `networkPolicy.ingressNamespaces`, `nodeSelector`, `tolerations`, `affinity`, `resources` | as named |
@@ -118,7 +215,12 @@ events; a Graph target has no clientState; a target URL is not https, or points 
 name is not a DNS label or repeats; the image is not pinned by digest; there are no source ranges, or a range
 is not a CIDR (octets 0–255, prefix ≤ 32; IPv6 lower-case, ≤ 8 groups, one `::`, prefix ≤ 128) or is the whole internet (any `/0`); an annotation overrides the allowlist or the body limit; the host is
 not a lower-case DNS name; there is no TLS source, no vault, no https login server, not exactly one key source,
-or no ingress namespace for the policy. Each refusal is tested (`test/chart/test-chart.sh`).
+or no ingress namespace for the policy. For a proxy target, also when: it has no routes; a route's method is not
+GET/HEAD/POST/PUT/PATCH/DELETE, its path has no leading `/`, is `/` alone or is not normalised (`..`, `.`, `//`,
+`%`, `\`, a space); the upstream is not `https://<host>[:port]` without a path, or is the gate itself; it is named
+`github` or `graph`; it has no `sourceRanges` and no `allowAnySource`, a range is `/0` without `allowAnySource`,
+or `allowAnySource` has no `reason`; a limit is not a positive whole number; or an annotation overrides its body
+limit or timeouts. Each refusal is tested (`test/chart/test-chart.sh`).
 
 ## Operator runbook
 
@@ -165,11 +267,12 @@ and a credential that may create Feedback, which is a design decision for contro
 
 | Where | What |
 |---|---|
+| `test/test_gate.py` (image test stage), proxy | `normalise_path` against every escape (`../`, `%2e%2e`, `%2f`, `%5c`, `%252e`, `//`, backslash, NUL, overlong UTF-8, `..;`, absolute-URI and `*` forms); the allowlist (exact, prefix, prefix vs. parent and sibling, method mismatch → 404, never reaching the receiver) and the same attacks as raw requests; headers both ways (signature / OIDC / content type kept; client-claimed X-Forwarded-*, Forwarded, X-Real-IP, Cookie, hop-by-hop and Connection-named dropped; X-Forwarded-For the socket peer, a trusted controller's X-Real-IP, an untrusted peer's ignored; Server, Set-Cookie, Keep-Alive dropped on the way back); a 1 MiB body streamed byte for byte; HEAD; 413 / 411 / 414; response cap declared (502) and undeclared (cut); 502 unreachable, 504 timeout; hold 503 + Retry-After; saturation 503 + Retry-After and the slot released; the record (route, status, duration; no body, header or query) and `/status`; config refusals; a queue from the webhook-only gate gaining its column |
 | `test/test_gate.py` (image test stage) | signatures (good, bad, missing, several secrets, the SHA-1 header alone refused), the Graph handshake and clientState, admission (events, repositories, form-encoded), hold (file, values, accepted while held, the 1-hour alert across a restart), the 15-minute alert, durability across a restart (the bytes), retry/backoff classification, the 7-day `lost` transition and the body/record windows, forwarding through a CONNECT proxy preserving the body and the listed headers byte for byte, config refusals |
 | `test/smoke.py` (image test stage) | the shipped gate started as the entrypoint starts it, real HTTP on both ports: 202 / 401 / 404 / 413-free intake, the handshake, `/status`, `hold on`, the log carries no secret or body, the queue survives a restart, a target with no secret refuses to start |
 | CI negative control | the smoke and the unit tests re-run with signature verification disabled must go RED on the signature assertion |
-| `test/e2e.sh` (CI) | a real Headscale, a member serving HTTPS on the network only (its certificate from a CA the gate trusts — TLS is verified), the gate joining with a key from a file: a signed delivery 202, an unsigned one 401, the member receives the original body and headers byte for byte after a 503 retry, `/status` records it, the log leaks nothing |
-| `test/chart/test-chart.sh` (CI) | nothing by default; the seven objects; digest pin, two prefixes, allowlist, body limit, status port unexposed, vault aliases = config files; every refusal, each by its own message |
+| `test/e2e.sh` (CI) | a real Headscale, a member serving HTTPS on the network only (its certificate from a CA the gate trusts — TLS is verified), the gate joining with a key from a file: a signed delivery 202, an unsigned one 401, the member receives the original body and headers byte for byte after a 503 retry, `/status` records it; then a proxied GET and a proxied 3 MiB PUT through the network (the receiver's answer back, Set-Cookie and Server dropped, X-Forwarded-For the socket peer although the client claimed another, the OIDC and seed-signature headers through), an off-list path that never reaches the member, `/status` counting them; the log leaks nothing |
+| `test/chart/test-chart.sh` (CI) | nothing by default; the seven objects; digest pin, two prefixes, allowlist, body limit, status port unexposed, vault aliases = config files, the receiver-CA reference annotation; with proxy targets (`proxy-values.yaml`) one more Ingress each with its own ranges / body limit / timeouts and no second issuer, the webhook Ingress unchanged, and the rendered config LOADED by the shipped `gate.load_config`; every refusal, each by its own message |
 
 ```bash
 PYTHONPATH=deploy/incoming-gate/app python3 -m unittest discover -s deploy/incoming-gate/test -p 'test_*.py'
