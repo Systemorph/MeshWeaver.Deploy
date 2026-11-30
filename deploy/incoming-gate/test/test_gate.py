@@ -819,6 +819,26 @@ class Proxying(Fixture):
         self.assertEqual(self.call("PUT", "/control/api/../x", big)[0], 404)
         self.assertEqual(Upstream.seen, [])
 
+    def test_a_content_length_that_is_not_ascii_digits_still_gets_the_refusal(self):
+        # U+00B2 passes str.isdigit() and int() refuses it; a full-width digit int() would accept. Neither may
+        # raise before the refusal: the caller reads the 404, never a reset.
+        for value in ("\u00b2".encode(), "\uff11".encode()):
+            s = socket.create_connection(("127.0.0.1", self.front.server_port), timeout=10)
+            try:
+                s.sendall(b"POST /control/api/admin HTTP/1.1\r\nHost: hooks.example.com\r\nContent-Length: " + value +
+                          b"\r\nConnection: close\r\n\r\n")
+                data = b""
+                while True:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+            finally:
+                s.close()
+            self.assertTrue(data.startswith(b"HTTP/1."), data[:80])
+            self.assertEqual(int(data.split(b" ", 2)[1]), 404)
+        self.assertEqual(Upstream.seen, [])
+
     def test_every_normalisation_attack_is_404_at_the_gate(self):
         for target in (b"/control/api/version/../../admin", b"/control/api/builds/channels/../../../admin",
                        b"/control/api/builds/channels/%2e%2e/%2e%2e/admin", b"/control/api/builds/channels/..%2fadmin",

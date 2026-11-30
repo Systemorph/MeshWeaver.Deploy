@@ -865,8 +865,11 @@ class Gate:
         # The body's length first, so EVERY refusal can read (and drop) a body it may hold before answering: a
         # caller still sending its body when the gate closes would see a reset instead of the refusal.
         lengths = h.headers.get_all("Content-Length") or []
-        one = len(set(lengths)) == 1 and str(lengths[0]).strip().isdigit()
-        drainable = int(lengths[0]) if one and int(lengths[0]) <= target.max_body_bytes else 0
+        # ASCII digits only: str.isdigit() is true for U+00B2 (which int() refuses) and for non-ASCII decimals
+        # (which int() accepts), and this runs before every refusal, so a bad header must never raise here.
+        first = str(lengths[0]).strip() if lengths else ""
+        one = len(set(lengths)) == 1 and first.isascii() and first.isdigit()
+        drainable = int(first) if one and int(first) <= target.max_body_bytes else 0
 
         raw = h.path
         if len(raw) > MAX_REQUEST_TARGET:
