@@ -913,9 +913,12 @@ jobs:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
         run: |
           set -euo pipefail
+          # The control instance has no public route (owner, 2026-11-30): this public repository's jobs reach it
+          # through the incoming gate's proxy target (deploy/incoming-gate/README.md, Proxy targets). Pinned to
+          # that host AND base path, never any https host.
           case "$URL" in
-            https://*/api/hooks/Hosting/PlatformBuilds) ;;
-            *) echo "::error::vars.CONTROL_WEBHOOK_URL is not an https URL of a Hosting/PlatformBuilds inbox — refusing to sign anything to it"; exit 1 ;;
+            https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds) ;;
+            *) echo "::error::vars.CONTROL_WEBHOOK_URL is not the control inbox behind the incoming gate (https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds) — refusing to sign anything to it"; exit 1 ;;
           esac
           python3 deploy/.github/scripts/acr-data-plane.py login --registry "$ACR" --tenant "$AZURE_TENANT_ID"
           # Resolved from the ARMED set's version tag, never a moving name — the same rule the

@@ -145,9 +145,9 @@ with a required `reason` (rendered as the annotation `meshweaver.io/any-source-r
 authenticates every route by HMAC or OIDC, so the address check is **defence in depth**, never the
 authentication. Without `allowAnySource`, a `/0` range is refused exactly as for webhooks.
 
-### Who will call it (the follow-up, not this change)
+### Who calls it
 
-Read-only inventory of the callers on the default branches; **none of them is changed here**:
+The callers on the default branches, all reaching control as `https://hooks.meshweaver.cloud/control/<path>`:
 
 | Caller | Routes |
 |---|---|
@@ -162,10 +162,22 @@ Read-only inventory of the callers on the default branches; **none of them is ch
 | this repository `build-host.yml` `image` | admission |
 | this repository `handover`, `build-host-stable.yml` | `POST /api/hooks/Hosting/…` |
 
-The callers' scripts currently REQUIRE https and a specific host: `check-control-webhook-url.py`,
-`ci-failure-ledger.py --expected-host` and `control-instance.json` in core. A follow-up in core points them at
-the gate's public URL (`https://<gate host>/<proxy target>/…`) — and the OIDC audience the receiver checks must
-then still be the one the job requests. Until that lands nothing calls the proxy.
+Every caller takes its base from ONE place: core's `.github/control-instance.json` `url`
+(`https://hooks.meshweaver.cloud/control`) or the variables `CONTROL_WEBHOOK_URL` / `BUILD_WEBHOOK_URL`
+(`https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds`). The validators still require
+https and pin the host AND the base path: core's `check-control-webhook-url.py` (exact equality with the
+declaration), `ci-failure-ledger.py --expected-host` / `cap-debt-triage.py --control-webhook-host`
+(`hooks.meshweaver.cloud/control`), and this repository's `case` guards in `build-host.yml`,
+`build-host-stable.yml`, `nuget-seed.yml` and `build-host-deploy-test-switch.yml`. **The OIDC audience a job
+requests is unchanged** — `https://control.systemorph.com`, control's identifier, not its address (core
+`build-follow.py` `PROXY_AUDIENCES`): the receiver checks the audience it declares, and the gate passes the
+`Authorization` header through untouched.
+
+Not on the route list, so the gate answers them 404 (named, no workaround): `build-host-deploy-test-switch.yml`
+`POST /api/builds/probes` (the lane is declared OFF in `.github/deploy-test-switch.json`); core's
+`node-repo-cap-debt.yml`, which calls control's MCP (`<mesh-url>/mcp`) — its callers are private repositories;
+and the human links a summary prints (`/Hosting/Builds/<repo>/<sha>`), which people open on
+`control.net.meshweaver.cloud`.
 
 The gate never logs a secret, a signature, a body or a query string (the access log is off: a
 `validationToken` travels in the query). The network join is not a precondition for accepting: the gate starts

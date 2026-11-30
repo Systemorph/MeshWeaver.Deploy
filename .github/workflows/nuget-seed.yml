@@ -73,9 +73,12 @@ jobs:
           CHANNEL: ${{ matrix.line.channel }}
         run: |
           set -euo pipefail
+          # The control instance has no public route (owner, 2026-11-30): this public repository's jobs reach it
+          # through the incoming gate's proxy target (deploy/incoming-gate/README.md, Proxy targets). Pinned to
+          # that host AND base path, never any https host.
           case "$HOOK" in
-            https://*/api/hooks/Hosting/PlatformBuilds) api="${HOOK%/api/hooks/Hosting/PlatformBuilds}/api/builds" ;;
-            *) echo "::error::vars.CONTROL_WEBHOOK_URL is not the control instance's Hosting/PlatformBuilds inbox — the build API cannot be derived"; exit 1 ;;
+            https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds) api="${HOOK%/api/hooks/Hosting/PlatformBuilds}/api/builds" ;;
+            *) echo "::error::vars.CONTROL_WEBHOOK_URL is not the control instance's Hosting/PlatformBuilds inbox behind the incoming gate (https://hooks.meshweaver.cloud/control/api/hooks/Hosting/PlatformBuilds) — the build API cannot be derived"; exit 1 ;;
           esac
           echo "api=$api" >> "$GITHUB_OUTPUT"
           python3 deploy/.github/scripts/nuget-seed.py plan --api "$api" --channel "$CHANNEL" | tee -a "$GITHUB_OUTPUT"
