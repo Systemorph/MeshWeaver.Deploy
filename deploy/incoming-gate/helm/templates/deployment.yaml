@@ -1,0 +1,133 @@
+{{- if .Values.enabled }}
+{{- include "incoming-gate.validate" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "incoming-gate.fullname" . }}
+  labels:
+    {{- include "incoming-gate.labels" . | nindent 4 }}
+spec:
+  # ONE replica: the queue is one SQLite file on a ReadWriteOnce volume. Recreate: the old pod releases the
+  # volume before the new one opens it (a delivery during the swap is retried by its sender).
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "incoming-gate.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "incoming-gate.selectorLabels" . | nindent 8 }}
+      annotations:
+        # A different config (targets, policy, hold) or secret source is a different pod.
+        checksum/config: {{ include "incoming-gate.config" . | sha256sum }}
+        {{- with .Values.receiverCa.configMap }}
+        # the CA's content is read at start; roll the pod (a new ConfigMap name) to change it
+        checksum/receiver-ca: {{ printf "%s|%s" . $.Values.receiverCa.key | sha256sum }}
+        {{- end }}
+        checksum/secret-source: {{ include (print $.Template.BasePath "/secretproviderclass.yaml") . | printf "%s|%s" .Values.network.authKey.existingSecret | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      # The gate calls nothing in the cluster.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: gate
+          image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - { name: GATE_CONFIG, value: /etc/incoming-gate/config.json }
+            - { name: TS_LOGIN_SERVER, value: {{ .Values.network.loginServer | quote }} }
+            - { name: TS_AUTHKEY_FILE, value: {{ include "incoming-gate.authKeyFile" . | quote }} }
+            - { name: TS_STATE_DIR, value: /tmp/tailscale }
+            - { name: TS_HOSTNAME, value: {{ default (include "incoming-gate.fullname" .) .Values.network.hostname | quote }} }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          ports:
+            - { name: http, containerPort: 8080, protocol: TCP }
+            - { name: status, containerPort: 8081, protocol: TCP }
+          # Ready when the queue answers — NOT when the network is joined: deliveries are accepted and queued
+          # while the network is down, and forwarded when it is back.
+          startupProbe:
+            httpGet: { path: /healthz, port: status }
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /healthz, port: status }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: status }
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            - { name: config, mountPath: /etc/incoming-gate, readOnly: true }
+            - { name: data, mountPath: {{ include "incoming-gate.dataDir" . }} }
+            - { name: secrets, mountPath: {{ include "incoming-gate.secretDir" . }}, readOnly: true }
+            {{- if .Values.receiverCa.configMap }}
+            - { name: receiver-ca, mountPath: /etc/incoming-gate-ca, readOnly: true }
+            {{- end }}
+            {{- if .Values.network.authKey.existingSecret }}
+            - { name: authkey, mountPath: {{ include "incoming-gate.keySecretDir" . }}, readOnly: true }
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
+        - name: config
+          configMap:
+            name: {{ include "incoming-gate.fullname" . }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "incoming-gate.fullname" . }}-data
+        - name: secrets
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: {{ include "incoming-gate.fullname" . }}
+        {{- if .Values.receiverCa.configMap }}
+        - name: receiver-ca
+          configMap:
+            name: {{ .Values.receiverCa.configMap }}
+            items:
+              - { key: {{ .Values.receiverCa.key | quote }}, path: ca.crt }
+        {{- end }}
+        {{- with .Values.network.authKey.existingSecret }}
+        - name: authkey
+          secret:
+            secretName: {{ . }}
+            items:
+              - { key: authkey, path: authkey }
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

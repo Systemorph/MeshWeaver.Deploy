@@ -1,0 +1,12 @@
+# The chart test's values: neutral samples only.
+enabled: true
+image: { repository: registry.example.com/incoming-gate, digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000", tag: "1.104.4-0000000" }
+host: hooks.example.com
+ingress: { clusterIssuer: letsencrypt, sourceRanges: ["192.0.2.0/24", "2001:db8::/32"] }
+keyVault: { vaultName: kv-example, tenantId: "<tenant-id>", identityClientId: "<client-id>" }
+network: { loginServer: https://hs.example.com, authKey: { keyVaultObject: incoming-gate-authkey } }
+targets:
+  - { name: platform-builds, source: github, url: "https://control.net.example.com/api/hooks/Hosting/PlatformBuilds", secrets: [org-webhook-secret, app-webhook-secret], events: [push, pull_request] }
+  - { name: app, source: github, url: "https://control.net.example.com/webhooks/github", secrets: [app-webhook-secret], events: [push, issues], repositories: [acme/widgets] }
+  - { name: mail, source: graph, url: "https://portal.net.example.com/api/email", clientState: graph-mail-client-state }
+networkPolicy: { ingressNamespaces: [app-routing-system] }

@@ -1,0 +1,16 @@
+{{- if .Values.enabled }}
+{{- include "incoming-gate.validate" . }}
+# The delivery port ONLY. The status port (8081) is not in the Service: it is read inside the pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "incoming-gate.fullname" . }}
+  labels:
+    {{- include "incoming-gate.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "incoming-gate.selectorLabels" . | nindent 4 }}
+  ports:
+    - { name: http, port: 8080, targetPort: http, protocol: TCP }
+{{- end }}

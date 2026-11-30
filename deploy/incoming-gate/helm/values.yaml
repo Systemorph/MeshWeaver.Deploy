@@ -1,0 +1,106 @@
+# incoming-gate — the ONE public intake for webhook deliveries. Reference values: NEUTRAL placeholders only
+# (this repository is public). An installation's names live in its estate's overlay. Renders NOTHING unless
+# enabled.
+enabled: false
+nameOverride: ""
+
+image:
+  repository: ""        # required: <registry>/incoming-gate
+  # required: the image DIGEST (sha256:<64 hex>) the publishing lane read back for the <line>-<short sha> tag.
+  # The pod runs repository@digest; a tag alone is refused.
+  digest: ""
+  tag: ""               # optional, for the reader: the <line>-<short sha> tag that digest was published under
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# The public name (TLS at the ingress). Required, a lower-case DNS name, e.g. hooks.example.com.
+host: ""
+
+ingress:
+  # The PUBLIC controller (the AKS application-routing add-on). It sees real client addresses, so the
+  # source-range allowlist below holds.
+  className: webapprouting.kubernetes.azure.com
+  clusterIssuer: ""     # required: cert-manager ClusterIssuer for the public name's certificate
+  tlsSecret: ""         # defaults to <fullname>-tls
+  # REQUIRED: the CIDRs deliveries may come from (GitHub's `meta` API `hooks`, Microsoft Graph's published
+  # ranges). Anything else is answered 403 by the controller.
+  sourceRanges: []
+  annotations: {}       # extra annotations (merged; the chart's own body limit / allowlist cannot be overridden)
+
+# Key Vault: every secret the gate reads is a vault object mounted as a FILE through the CSI driver. Object
+# NAMES only here; no value ever passes through values, a ConfigMap, the environment or a Kubernetes Secret.
+keyVault:
+  vaultName: ""         # required
+  tenantId: ""          # required
+  identityClientId: ""  # required: the CSI add-on's user-assigned identity (clientId)
+
+# The network.
+network:
+  loginServer: ""       # required: https://<the control server>
+  hostname: ""          # this gate's machine name; defaults to <fullname>
+  # The pre-auth key, EXACTLY ONE of:
+  authKey:
+    keyVaultObject: ""  # a vault object holding the key (mounted through the CSI driver), or
+    existingSecret: ""  # the control server's DECLARED key Secret (key `authkey`) in this namespace
+                        # (deploy/headscale → preauthKeys; the keys sidecar keeps it valid). Mounted as a file.
+
+# The targets: one per path. `source: github` is served at /github/<name>, `source: graph` at /graph/<name>.
+# Every target delivers to an https URL on the network; the gate re-signs nothing, so the receiver keeps its
+# own signature check.
+targets: []
+#  - name: platform-builds                                # lower-case DNS label
+#    source: github
+#    url: https://control.net.example.com/api/hooks/Hosting/PlatformBuilds
+#    secrets: [org-webhook-secret, app-webhook-secret]    # vault object NAMES; ANY of them may sign a delivery
+#    events: [push, pull_request, check_suite]            # admitted X-GitHub-Event kinds (`ping` always is)
+#    repositories: []                                     # admitted repository.full_name; empty = any
+#    insecureSkipVerify: false                            # true: do not verify the receiver's certificate
+#  - name: mail
+#    source: graph
+#    url: https://portal.net.example.com/api/email
+#    clientState: graph-mail-client-state                 # vault object NAME
+
+# A receiver whose certificate chains to a PRIVATE CA: a ConfigMap in this namespace holding that CA's
+# certificate (PEM; not a secret). The gate then trusts it IN ADDITION to the public roots, so a target can keep
+# verifying instead of setting insecureSkipVerify.
+receiverCa:
+  configMap: ""
+  key: ca.crt
+
+# The hold switch: true keeps every delivery queued (accepted, recorded, not forwarded). The operator's other
+# switch is the file `HOLD` on the volume (`incoming-gate hold on|off`, README → Operator runbook).
+hold: false
+
+queue:
+  retentionDays: 7          # kept (and retried) this long; undelivered then → `lost`, recorded, never dropped
+  recordRetentionDays: 30   # the record (without its body) is kept this long
+  backoffBaseSeconds: 5
+  backoffMaxSeconds: 900
+  forwardTimeoutSeconds: 30
+
+alerts:
+  undeliveredMinutes: 15    # a delivery undelivered longer → WARNING log + /status alert
+  holdMinutes: 60           # a hold longer → WARNING log + /status alert
+
+persistence:
+  size: 2Gi
+  storageClass: ""
+  keepOnUninstall: true     # the queue: an uninstall must not delete undelivered deliveries
+
+networkPolicy:
+  enabled: true
+  # REQUIRED while enabled: the namespace(s) of the PUBLIC ingress controller — the only pods that may reach
+  # the delivery port. Nothing reaches the status port through the network (read it with `kubectl exec`).
+  ingressNamespaces: []     # e.g. [app-routing-system]
+
+resources:
+  requests:
+    cpu: 20m
+    memory: 96Mi
+  limits:
+    memory: 384Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
