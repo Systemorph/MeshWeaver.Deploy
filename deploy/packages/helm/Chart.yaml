@@ -1,0 +1,12 @@
+apiVersion: v2
+name: packages
+description: >-
+  The package host: a standalone REST service that checks a consumer instance's licence with the
+  registry (POST /api/instances/entitlement, the consumer's own mwi_ key forwarded) and serves the
+  sealed publication bytes it is licensed for off a READ-ONLY mount of the published root. Routes:
+  GET /healthz, GET /v1/{identity}/{source}/index.json, GET /v1/{identity}/{source}/{package}/{version}[/module].
+  Renders NOTHING unless `enabled: true`. See deploy/packages/README.md.
+type: application
+version: 0.1.0
+# The route contract the image serves (/v1) — also the image's line tag.
+appVersion: "v1"

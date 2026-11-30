@@ -1,0 +1,8 @@
+<Project>
+  <!-- ONE source of package versions: the platform's (central package management). Never a
+       hand-maintained PackageVersion list here. -->
+  <PropertyGroup>
+    <MeshWeaverRoot Condition="'$(MeshWeaverRoot)' == ''">$(MSBuildThisFileDirectory)../../../MeshWeaver</MeshWeaverRoot>
+  </PropertyGroup>
+  <Import Project="$(MeshWeaverRoot)/test/Directory.Packages.props" />
+</Project>

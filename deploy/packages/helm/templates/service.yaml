@@ -1,0 +1,18 @@
+{{- if .Values.enabled }}
+{{- include "packages.validate" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "packages.fullname" . }}
+  labels:
+    {{- include "packages.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    {{- include "packages.selectorLabels" . | nindent 4 }}
+{{- end }}

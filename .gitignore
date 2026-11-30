@@ -9,6 +9,8 @@
 # swallow a directory of that name anywhere, and git never reports what it never descends into).
 test/**/bin/
 test/**/obj/
+deploy/packages/**/bin/
+deploy/packages/**/obj/
 TestResults/
 
 # Python

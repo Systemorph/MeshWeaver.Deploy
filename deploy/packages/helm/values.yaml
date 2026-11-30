@@ -1,0 +1,93 @@
+# Values for packages (deploy/packages). Every value an installation needs is DECLARED in the
+# estate's values file; the defaults here are placeholders that render nothing.
+
+# 🚨 DISABLED BY DEFAULT: the chart renders nothing until an estate's values file sets this.
+enabled: false
+
+# The name the chart's resources are called by. Empty keeps the chart's own name.
+nameOverride: ""
+
+replicaCount: 2
+
+image:
+  # Built and pushed by CI (.github/workflows/packages-image.yml):
+  #   meshweaver.azurecr.io/packages:v1-<short sha>   immutable — what an estate overlay names
+  #   meshweaver.azurecr.io/packages:v1               moving — a laptop `docker pull` only, REFUSED here
+  repository: ""        # required: <registry>/packages
+  tag: ""               # required: the immutable v1-<short sha> tag (the chart refuses any other shape)
+  digest: ""            # required: sha256:<64 hex> of that tag (the publish run's step summary prints it)
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# The published root — the share the registry portal mounts as its published bundle root
+# (<root>/<identity>/<source>/…). Mounted READ-ONLY: the claim is the registry's, this service only reads.
+publishedRoot:
+  claimName: ""         # required: the existing PVC holding the published root (in THIS namespace)
+  subPath: ""           # the published root's directory inside the claim, e.g. prebuilt-bundles
+  mountPath: /published
+
+# The registry whose entitlement decision licenses every serve — the in-cluster portal Service.
+registry:
+  url: ""               # required, e.g. http://memex-portal-service.<namespace>.svc.cluster.local:8080
+  # The NetworkPolicy's ONE egress besides DNS: the registry portal's pods, by namespace and labels.
+  namespace: ""         # required when networkPolicy.enabled
+  podSelector: {}       # required when networkPolicy.enabled, e.g. {app.kubernetes.io/component: memex-portal}
+  port: 8080
+  timeoutSeconds: 10
+
+# How long a `granted` decision is cached (only granted; never the key). At most 60 — refused above.
+cacheSeconds: 60
+# The Retry-After every 503 carries.
+retryAfterSeconds: 30
+
+networkPolicy:
+  enabled: true
+  # Ingress on the service port only from these namespaces (the ingress controller's), matched by the
+  # kubernetes.io/metadata.name label. Empty ⇒ nothing is admitted (the kubelet's probes are not subject).
+  ingressNamespaces: []
+  # DNS: the one egress besides the registry.
+  dns:
+    namespace: kube-system
+    podSelector:
+      k8s-app: kube-dns
+
+service:
+  type: ClusterIP
+  port: 8080
+
+# The public Ingress — OFF by default. ONLY /v1 (Prefix) and /healthz (Exact) are ever routed: any other
+# path in `paths` is refused at render time, so the service never fronts anything but its contract.
+ingress:
+  enabled: false
+  host: ""              # required when enabled, e.g. packages.example.com
+  className: ""         # required when enabled
+  clusterIssuer: ""     # required when enabled: the cert-manager ClusterIssuer (cert-manager.io/cluster-issuer)
+  tlsSecretName: ""     # required when enabled: this host's OWN TLS Secret, written by cert-manager
+  annotations: {}
+  paths:
+    - { path: /v1, pathType: Prefix }
+    - { path: /healthz, pathType: Exact }
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+startupProbe:
+  failureThreshold: 12
+  periodSeconds: 5
+readinessProbe:
+  periodSeconds: 10
+  timeoutSeconds: 5
+livenessProbe:
+  periodSeconds: 30
+  timeoutSeconds: 5
+  failureThreshold: 5
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
