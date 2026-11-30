@@ -26,6 +26,23 @@ spec:
     - ports:
         - { port: 53, protocol: UDP }
         - { port: 53, protocol: TCP }
+    {{- with .Values.networkPolicy.coordinationServer }}
+    # The control server when its PUBLIC name lands on this cluster's own ingress controller: inside the cluster
+    # that address is translated to the controller's pod address (10.x), which the rule below excludes, so
+    # `tailscale up` would hang. Admit exactly those pods on 443. NetworkPolicy cannot confine this by host: the
+    # controller proxies to whichever of ITS hosts the request names, so the gate reaches what that controller
+    # serves — the PUBLIC controller's names, which the gate could reach from the internet anyway. Never point this
+    # at an internal controller.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "networkPolicy.coordinationServer.namespace" .namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- required "networkPolicy.coordinationServer.podLabels" .podLabels | toYaml | nindent 14 }}
+      ports:
+        - { port: {{ .port | default 443 }}, protocol: TCP }
+    {{- end }}
     # The network: HTTPS to the control server and the DERP relays, STUN, and WireGuard to peers (any UDP
     # port: a peer's port is its own choice). Deliveries leave ONLY inside WireGuard — nothing inside the
     # cluster is reachable from here.

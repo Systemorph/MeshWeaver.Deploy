@@ -43,6 +43,16 @@ assert [p["port"] for p in svc["spec"]["ports"]] == [8080], svc["spec"]["ports"]
 rule = np["spec"]["ingress"]
 assert len(rule) == 1 and rule[0]["ports"] == [{"port": "http", "protocol": "TCP"}], rule
 assert rule[0]["from"] == [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "app-routing-system"}}}], rule
+# egress: the coordination server's ingress-controller pods on 443 only (its public name resolves to their 10.x
+# address inside the cluster), and the general rule still excludes every private range
+eg = np["spec"]["egress"]
+coord = [r for r in eg if any("podSelector" in t for t in r.get("to", []))]
+assert len(coord) == 1, eg
+assert coord[0]["to"] == [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "app-routing-system"}},
+                           "podSelector": {"matchLabels": {"app": "nginx"}}}], coord
+assert coord[0]["ports"] == [{"port": 443, "protocol": "TCP"}], coord
+wide = [r for r in eg if any("ipBlock" in t for t in r.get("to", []))]
+assert len(wide) == 1 and "10.0.0.0/8" in wide[0]["to"][0]["ipBlock"]["except"], wide
 # the vault objects, by name, aliased to the files the config names
 objs = yaml.safe_load(spc["spec"]["parameters"]["objects"])["array"]
 objs = [yaml.safe_load(o) for o in objs]
