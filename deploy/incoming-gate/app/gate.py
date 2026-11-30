@@ -264,9 +264,10 @@ def _proxy_target(name: str, t: dict) -> Target:
         routes.append(Route(method, path))
 
     def positive(key, default, cast):
-        v = cast(t.get(key, default))
-        _need(v > 0, f"target {name!r}: {key} must be positive")
-        return v
+        v = t.get(key, default)
+        whole = (isinstance(v, int) and not isinstance(v, bool)) or (isinstance(v, float) and v.is_integer())
+        _need(whole and v > 0, f"target {name!r}: {key} {v!r} must be a positive whole number")
+        return cast(v)
 
     return Target(
         name=name,

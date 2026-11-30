@@ -180,7 +180,7 @@ P=(-f "$v" -f "$pv")
 refuse "a proxy target has no routes" "has no routes"                     "${P[@]}" --set 'targets[3].routes=null'
 refuse "a route has no leading /" "must start with '/'"                   "${P[@]}" --set 'targets[3].routes[0].path=api/version'
 refuse "a route admits every path" "admits every path"                   "${P[@]}" --set 'targets[3].routes[0].path=/'
-for p in /api/../admin /api/./x /api//x '/api/%2e' '/a\\b' '/a b'; do
+for p in /api/../admin /api/./x '/api/..;x' '/api/.;y' /api//x '/api/%2e' '/a\\b' '/a b'; do
   refuse "the route path '$p' is not normalised" "is not a normalised path" "${P[@]}" --set "targets[3].routes[0].path=$p"
 done
 refuse "a route method is unknown" "is not GET, HEAD"                     "${P[@]}" --set 'targets[3].routes[0].method=get'
@@ -197,6 +197,8 @@ refuse "allowAnySource without a reason" "allowAnySource needs a reason"  "${P[@
 refuse "maxBodyBytes is zero" "must be a positive whole number"           "${P[@]}" --set 'targets[4].maxBodyBytes=0'
 refuse "timeoutSeconds is a fraction" "must be a positive whole number"   "${P[@]}" --set 'targets[4].timeoutSeconds=1.5'
 refuse "a controller CIDR is not a CIDR" "ingress.controllerCidrs entry"  "${P[@]}" --set 'ingress.controllerCidrs[0]=10.0.0.1'
+refuse "an annotation names a second issuer" "the chart owns it"          "${P[@]}" --set 'ingress.annotations.cert-manager\.io/cluster-issuer=other'
+refuse "a proxy Ingress name is over 63" "longer than 63 characters"      "${P[@]}" --set "targets[4].name=$(printf 'r%.0s' {1..50})"
 refuse "an annotation overrides the proxy timeout" "the chart owns it"    "${P[@]}" --set 'ingress.annotations.nginx\.ingress\.kubernetes\.io/proxy-read-timeout=9999'
 refuse "the policy admits any namespace" "networkPolicy.ingressNamespaces is required"         -f "$v" --set 'networkPolicy.ingressNamespaces=null'
 echo "chart: nothing by default; enabled → $kinds; every refusal holds"

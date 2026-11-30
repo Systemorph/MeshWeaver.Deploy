@@ -157,7 +157,7 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- include "incoming-gate.validateCidr" (list "ingress.controllerCidrs" (toString $r)) }}
 {{- end }}
 {{- range $k, $_ := .Values.ingress.annotations }}
-{{- if has $k (list "nginx.ingress.kubernetes.io/whitelist-source-range" "nginx.ingress.kubernetes.io/proxy-body-size" "nginx.ingress.kubernetes.io/proxy-read-timeout" "nginx.ingress.kubernetes.io/proxy-send-timeout" "nginx.ingress.kubernetes.io/server-snippet" "nginx.ingress.kubernetes.io/configuration-snippet") }}
+{{- if has $k (list "nginx.ingress.kubernetes.io/whitelist-source-range" "nginx.ingress.kubernetes.io/proxy-body-size" "nginx.ingress.kubernetes.io/proxy-read-timeout" "nginx.ingress.kubernetes.io/proxy-send-timeout" "nginx.ingress.kubernetes.io/server-snippet" "nginx.ingress.kubernetes.io/configuration-snippet" "cert-manager.io/cluster-issuer" "cert-manager.io/issuer") }}
 {{- fail (printf "ingress.annotations must not set %s — the chart owns it" $k) }}
 {{- end }}
 {{- end }}
@@ -236,6 +236,10 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- $root := index . 0 }}
 {{- $t := index . 1 }}
 {{- $n := toString $t.name }}
+{{- $ing := printf "%s-%s" (include "incoming-gate.fullname" $root) $n }}
+{{- if gt (len $ing) 63 }}
+{{- fail (printf "target %q: its Ingress name %q is longer than 63 characters — shorten the release or the target name" $n $ing) }}
+{{- end }}
 {{- if has $n (list "github" "graph") }}
 {{- fail (printf "target %q: a proxy target cannot be named like the webhook prefix /%s/" $n $n) }}
 {{- end }}
@@ -263,8 +267,8 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- if eq $p "/" }}
 {{- fail (printf "target %q: route %s / admits every path — name the paths" $n $m) }}
 {{- end }}
-{{- if or (not (regexMatch "^(/[-A-Za-z0-9._~!$&'()*+,;=:@]+)+/?$" $p)) (regexMatch "(^|/)\\.\\.?(/|$)" $p) }}
-{{- fail (printf "target %q: route path %q is not a normalised path (no '..', '.', '//', '%%', '\\', spaces)" $n $p) }}
+{{- if or (not (regexMatch "^(/[-A-Za-z0-9._~!$&'()*+,;=:@]+)+/?$" $p)) (regexMatch "(^|/)\\.\\.?(;[^/]*)?(/|$)" $p) }}
+{{- fail (printf "target %q: route path %q is not a normalised path (no '..', '.', '..;x', '//', '%%', '\\', spaces)" $n $p) }}
 {{- end }}
 {{- end }}
 {{- if $t.allowAnySource }}

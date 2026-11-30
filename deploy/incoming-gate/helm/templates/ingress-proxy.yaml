@@ -11,7 +11,7 @@
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ printf "%s-%s" (include "incoming-gate.fullname" $) $t.name | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-%s" (include "incoming-gate.fullname" $) $t.name }}   # ≤ 63 (validateProxy refuses longer)
   labels:
     {{- include "incoming-gate.labels" $ | nindent 4 }}
     meshweaver.io/incoming-gate-target: {{ $t.name }}

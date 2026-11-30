@@ -217,10 +217,12 @@ is not a CIDR (octets 0–255, prefix ≤ 32; IPv6 lower-case, ≤ 8 groups, one
 not a lower-case DNS name; there is no TLS source, no vault, no https login server, not exactly one key source,
 or no ingress namespace for the policy. For a proxy target, also when: it has no routes; a route's method is not
 GET/HEAD/POST/PUT/PATCH/DELETE, its path has no leading `/`, is `/` alone or is not normalised (`..`, `.`, `//`,
-`%`, `\`, a space); the upstream is not `https://<host>[:port]` without a path, or is the gate itself; it is named
+`%`, `\`, a space, also `..;x` / `.;x` exactly as the gate refuses them); the upstream is not `https://<host>[:port]` without a path, or is the gate itself; it is named
 `github` or `graph`; it has no `sourceRanges` and no `allowAnySource`, a range is `/0` without `allowAnySource`,
-or `allowAnySource` has no `reason`; a limit is not a positive whole number; or an annotation overrides its body
-limit or timeouts. Each refusal is tested (`test/chart/test-chart.sh`).
+or `allowAnySource` has no `reason`; a limit is not a positive whole number (the gate refuses the same at start); its
+Ingress name `<fullname>-<target>` is over 63 characters; or an annotation overrides its body limit or timeouts,
+or names a cert-manager issuer (`ingress.annotations` reaches every Ingress, and a second issuer on the shared
+TLS secret would fight over its Certificate — the issuer is `ingress.clusterIssuer`, on the main Ingress only). Each refusal is tested (`test/chart/test-chart.sh`).
 
 ## Operator runbook
 

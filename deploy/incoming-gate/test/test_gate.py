@@ -643,7 +643,12 @@ class ProxyConfig(Fixture):
         refused("must be https://", targets=[proxy_target(upstream="https://control.net.example.com/api")])
         refused("must be https://", targets=[proxy_target(upstream="https://user@control.net.example.com")])
         refused("webhook prefix", targets=[proxy_target(name="github")])
-        refused("positive", targets=[proxy_target(maxBodyBytes=0)])
+        refused("positive whole number", targets=[proxy_target(maxBodyBytes=0)])
+        refused("positive whole number", targets=[proxy_target(maxBodyBytes=1.5)])
+        refused("positive whole number", targets=[proxy_target(timeoutSeconds=0.5)])
+        refused("positive whole number", targets=[proxy_target(maxConcurrent="4")])
+        refused("positive whole number", targets=[proxy_target(maxConcurrent=True)])
+        refused("not a normalised path", targets=[proxy_target(routes=[{"method": "GET", "path": "/api/..;x"}])])
         refused("publicHost", targets=[proxy_target()], publicHost="")
         refused("not a CIDR", targets=[proxy_target()], trustedProxies=["10.0.0.1/8"])
 
@@ -682,6 +687,7 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Set-Cookie", "session=must-not-travel")
+        self.send_header("Set-Cookie", "second=must-not-travel")
         self.send_header("set-cookie2", "legacy=must-not-travel")
         self.send_header("Keep-Alive", "timeout=5")
         self.send_header("Connection", "X-Hop")
@@ -760,8 +766,16 @@ class Proxying(Fixture):
         finally:
             s.close()
 
-    def proxy_rows(self):
-        return [r for r in self.rows() if r["source"] == "proxy"]
+    def proxy_rows(self, n: int | None = None):
+        """The proxied-request records. The gate writes a record right AFTER the answer's last byte (its duration
+        includes the answer), so a caller that has its answer can be ahead of it: wait for the `n` expected."""
+        rows = []
+        for _ in range(200):
+            rows = [r for r in self.rows() if r["source"] == "proxy"]
+            if n is None or len(rows) >= n:
+                break
+            time.sleep(0.025)
+        return rows
 
     # the allowlist
 
@@ -791,7 +805,10 @@ class Proxying(Fixture):
                      ("GET", "/nope/api/version")):
             self.assertEqual(self.call(m, p, b"" if m != "GET" else None)[0], 404, (m, p))
         self.assertEqual(Upstream.seen, [])
-        self.assertTrue(all(r["verdict"] == "refused" for r in self.proxy_rows()))
+        # `/control` (no '/') and `/nope/…` name no proxy target: the webhook side answers them, unrecorded
+        rows = self.proxy_rows(6)
+        self.assertEqual(len(rows), 6)
+        self.assertTrue(all(r["verdict"] == "refused" for r in rows))
 
     def test_every_normalisation_attack_is_404_at_the_gate(self):
         for target in (b"/control/api/version/../../admin", b"/control/api/builds/channels/../../../admin",
@@ -842,6 +859,11 @@ class Proxying(Fixture):
         self.assertEqual(xff, ["203.0.113.7", "127.0.0.1", "127.0.0.1"])
 
     def test_response_headers_drop_server_cookies_and_hop_by_hop(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.front.server_port, timeout=10)
+        c.request("GET", "/control/api/version")
+        names = [k.lower() for k, _ in c.getresponse().getheaders()]
+        c.close()
+        self.assertFalse([n for n in names if n.startswith("set-cookie")], names)   # every value, not only the first
         code, h, _ = self.call("GET", "/control/api/version")
         self.assertEqual(code, 200)
         self.assertEqual(h["x-request-id"], "kept")
@@ -874,7 +896,7 @@ class Proxying(Fixture):
         code, _, body = self.call("GET", "/control/api/stream")
         self.assertEqual(code, 200)                           # undeclared: relayed up to the cap, then cut
         self.assertLessEqual(len(body), Upstream.big)
-        states = [r["state"] for r in self.proxy_rows()]
+        states = [r["state"] for r in self.proxy_rows(2)]
         self.assertEqual(states, ["truncated", "truncated"])
 
     def test_unreachable_receiver_is_502(self):
@@ -883,19 +905,19 @@ class Proxying(Fixture):
         self.gate = gate.Gate(dataclasses.replace(cfg, targets=dict(cfg.targets, control=dead)), self.queue)
         self.front.RequestHandlerClass = gate.make_public_handler(self.gate)
         self.assertEqual(self.call("GET", "/control/api/version")[0], 502)
-        self.assertEqual(self.proxy_rows()[0]["state"], "unreachable")
+        self.assertEqual(self.proxy_rows(1)[0]["state"], "unreachable")
 
     def test_receiver_timeout_is_504(self):
-        self.start(timeoutSeconds=0.5)
+        self.start(timeoutSeconds=1)
         self.assertEqual(self.call("GET", "/control/api/slow")[0], 504)
-        self.assertEqual(self.proxy_rows()[0]["state"], "timeout")
+        self.assertEqual(self.proxy_rows(1)[0]["state"], "timeout")
 
     def test_hold_answers_503_with_retry_after_and_queues_nothing(self):
         open(self.hold_file, "w").close()
         code, h, _ = self.call("PUT", "/control/api/builds/seeds/x", b"abc")
         self.assertEqual((code, h.get("retry-after")), (503, "30"))
         self.assertEqual(Upstream.seen, [])
-        self.assertEqual(self.proxy_rows()[0]["state"], "held")
+        self.assertEqual(self.proxy_rows(1)[0]["state"], "held")
         self.assertEqual(self.queue.counts().get("queued"), None)
 
     def test_saturation_answers_503_with_retry_after(self):
@@ -926,7 +948,7 @@ class Proxying(Fixture):
     def test_every_request_is_a_record_without_body_headers_or_query(self):
         self.call("PUT", "/control/api/builds/seeds/blobs/b1?token=secret-query", b"secret-body", {"Authorization": "Bearer secret-token"})
         self.call("GET", "/control/admin")
-        rows = self.proxy_rows()
+        rows = self.proxy_rows(2)
         put, refused = rows[1], rows[0]
         self.assertEqual((put["event"], put["verdict"], put["state"], put["lastStatus"]), ("PUT /api/builds/seeds/", "proxied", "proxied", 201))
         self.assertIsInstance(put["durationMs"], float)
