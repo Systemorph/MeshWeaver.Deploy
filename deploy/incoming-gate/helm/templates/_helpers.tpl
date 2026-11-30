@@ -222,6 +222,11 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- if and .Values.receiverCa.configMap (not (regexMatch "^[-._a-zA-Z0-9]+$" (toString .Values.receiverCa.key))) }}
 {{- fail (printf "receiverCa.key %q is not a ConfigMap key" (toString .Values.receiverCa.key)) }}
 {{- end }}
+{{- with .Values.networkPolicy.coordinationServer }}
+{{- if not (and (kindIs "map" .podLabels) (gt (len .podLabels) 0)) }}
+{{- fail "networkPolicy.coordinationServer.podLabels must name at least one label of the ingress controller's pods — an empty selector (matchLabels: {}) would admit egress to EVERY pod in that namespace" }}
+{{- end }}
+{{- end }}
 {{- if and .Values.networkPolicy.enabled (not .Values.networkPolicy.ingressNamespaces) }}
 {{- fail "networkPolicy.ingressNamespaces is required — name the public ingress controller's namespace(s)" }}
 {{- end }}
@@ -248,6 +253,10 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
 {{- if not (regexMatch "^https://[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]{1,5})?/?$" (toString $t.upstream)) }}
 {{- fail (printf "target %q: upstream %q must be https://<lower-case host>[:port] on the network, with no path" $n (toString $t.upstream)) }}
+{{- end }}
+{{- $port := regexFind ":[0-9]+/?$" (toString $t.upstream) | trimPrefix ":" | trimSuffix "/" }}
+{{- if and $port (or (gt (atoi $port) 65535) (lt (atoi $port) 1)) }}
+{{- fail (printf "target %q: upstream %q has no valid port (1-65535)" $n (toString $t.upstream)) }}
 {{- end }}
 {{- if contains (printf "//%s" $root.Values.host) (toString $t.upstream) }}
 {{- fail (printf "target %q proxies to the gate's own public name" $n) }}

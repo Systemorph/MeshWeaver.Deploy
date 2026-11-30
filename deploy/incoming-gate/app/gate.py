@@ -248,6 +248,11 @@ def _proxy_target(name: str, t: dict) -> Target:
     _need(name not in SOURCES, f"target {name!r}: a proxy target cannot be named like the webhook prefix /{name}/")
     upstream = str(t.get("upstream", ""))
     u = urllib.parse.urlsplit(upstream)
+    try:
+        port_ok = u.port is None or 0 < u.port   # urlsplit raises past 65535
+    except ValueError:
+        port_ok = False
+    _need(port_ok, f"target {name!r}: upstream {upstream!r} has no valid port (1-65535)")
     _need(u.scheme == "https" and bool(u.hostname) and u.path in ("", "/") and not u.query and not u.fragment
           and u.username is None, f"target {name!r}: upstream {upstream!r} must be https://<host>[:port] (no path)")
     routes = []
@@ -857,22 +862,30 @@ class Gate:
             answer(h, code, msg, extra)
             record("refused", state, code, reason)
 
+        # The body's length first, so EVERY refusal can read (and drop) a body it may hold before answering: a
+        # caller still sending its body when the gate closes would see a reset instead of the refusal.
+        lengths = h.headers.get_all("Content-Length") or []
+        # ASCII digits only: str.isdigit() is true for U+00B2 (which int() refuses) and for non-ASCII decimals
+        # (which int() accepts), and this runs before every refusal, so a bad header must never raise here.
+        first = str(lengths[0]).strip() if lengths else ""
+        one = len(set(lengths)) == 1 and first.isascii() and first.isdigit()
+        drainable = int(first) if one and int(first) <= target.max_body_bytes else 0
+
         raw = h.path
         if len(raw) > MAX_REQUEST_TARGET:
-            return refuse(414, "request target too long")
+            return refuse(414, "request target too long", drain=drainable)
         raw_path, has_query, raw_query = raw.partition("?")
         decoded = normalise_path(raw_path)
         if decoded is None:
-            return refuse(404, "path not normalised")
+            return refuse(404, "path not normalised", drain=drainable)
         if has_query and not RAW_QUERY.match(raw_query):
-            return refuse(400, "query not well formed")
+            return refuse(400, "query not well formed", drain=drainable)
         rest_raw, rest = raw_path[len(target.name) + 1:], decoded[len(target.name) + 1:]
         route = next((r for r in target.routes if r.matches(method, rest)), None)
         if route is None:
-            return refuse(404, "no route")
+            return refuse(404, "no route", drain=drainable)
         label = str(route)
 
-        lengths = h.headers.get_all("Content-Length") or []
         te = (h.headers.get("Transfer-Encoding") or "").strip().lower()
         if te not in ("", "identity"):
             return refuse(411, "chunked request body (send Content-Length)")

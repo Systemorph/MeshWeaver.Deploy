@@ -96,7 +96,8 @@ flowchart LR
    a malformed escape, an escape of `/` `\` `.` `%` (so `%2f`, `%2e%2e` and a double-encoded `%252e` all fail) or
    of a control character, an escape that is not strict UTF-8 (overlong `%c0%ae`), an empty segment (`//`), a
    `.` or `..` segment (also `..;x`), and a first segment that is not the target's name byte for byte. A request
-   target over 2048 bytes is `414`; a malformed query `400`. The path forwarded is the RAW path that was matched,
+   target over 2048 bytes is `414`; a malformed query `400`. Every refusal first reads and drops a body within
+   `maxBodyBytes`, so a caller still sending one gets the refusal rather than a reset connection. The path forwarded is the RAW path that was matched,
    with its query unchanged.
 2. **The allowlist.** `routes` is a list of `{method, path}`: an exact path, or a prefix when it ends in `/`
    (`PUT /api/builds/seeds/` admits `PUT /api/builds/seeds/blobs/<digest>`, not `PUT /api/builds/seeds`). A method
@@ -215,9 +216,10 @@ events; a Graph target has no clientState; a target URL is not https, or points 
 name is not a DNS label or repeats; the image is not pinned by digest; there are no source ranges, or a range
 is not a CIDR (octets 0–255, prefix ≤ 32; IPv6 lower-case, ≤ 8 groups, one `::`, prefix ≤ 128) or is the whole internet (any `/0`); an annotation overrides the allowlist or the body limit; the host is
 not a lower-case DNS name; there is no TLS source, no vault, no https login server, not exactly one key source,
-or no ingress namespace for the policy. For a proxy target, also when: it has no routes; a route's method is not
+or no ingress namespace for the policy, or `networkPolicy.coordinationServer` is set with no `podLabels` or an
+empty map (`matchLabels: {}` would admit egress to every pod of that namespace). For a proxy target, also when: it has no routes; a route's method is not
 GET/HEAD/POST/PUT/PATCH/DELETE, its path has no leading `/`, is `/` alone or is not normalised (`..`, `.`, `//`,
-`%`, `\`, a space, also `..;x` / `.;x` exactly as the gate refuses them); the upstream is not `https://<host>[:port]` without a path, or is the gate itself; it is named
+`%`, `\`, a space, also `..;x` / `.;x` exactly as the gate refuses them); the upstream is not `https://<host>[:port]` without a path, its port is not 1–65535, or it is the gate itself; it is named
 `github` or `graph`; it has no `sourceRanges` and no `allowAnySource`, a range is `/0` without `allowAnySource`,
 or `allowAnySource` has no `reason`; a limit is not a positive whole number (the gate refuses the same at start); its
 Ingress name `<fullname>-<target>` is over 63 characters; or an annotation overrides its body limit or timeouts,
