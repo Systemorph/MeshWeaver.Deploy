@@ -60,7 +60,41 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- $targets = append $targets $o -}}
 {{- end -}}
 {{- $cfg := dict "dbPath" (printf "%s/queue.db" $data) "holdFile" (printf "%s/HOLD" $data) "hold" .Values.hold "proxy" "127.0.0.1:1055" "publicPort" 8080 "adminPort" 8081 "queue" .Values.queue "alerts" .Values.alerts "targets" $targets -}}
+{{- if .Values.receiverCa.configMap -}}
+{{- $_ := set $cfg "caFile" "/etc/incoming-gate-ca/ca.crt" -}}
+{{- end -}}
 {{- toPrettyJson $cfg -}}
+{{- end -}}
+
+{{/*
+  One source range: an IPv4 CIDR (octets 0-255, prefix 0-32) or an IPv6 CIDR (lower-case hex groups of 1-4,
+  at most eight, at most one "::", prefix 0-128). A prefix of 0 is the whole internet and is refused too.
+*/}}
+{{- define "incoming-gate.validateCidr" -}}
+{{- $r := . }}
+{{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" }}
+{{- $v4 := printf "^%s\\.%s\\.%s\\.%s/([0-9]|[12][0-9]|3[0-2])$" $octet $octet $octet $octet }}
+{{- $ok := regexMatch $v4 $r }}
+{{- if and (not $ok) (regexMatch "^[0-9a-f:]+/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$" $r) }}
+{{- $addr := index (splitList "/" $r) 0 }}
+{{- $double := sub (len (splitList "::" $addr)) 1 }}
+{{- if and (le $double 1) (not (contains ":::" $addr)) }}
+{{- $groups := list }}
+{{- range $g := splitList ":" $addr }}{{- if $g }}{{- $groups = append $groups $g }}{{- end }}{{- end }}
+{{- $allHex := true }}
+{{- range $g := $groups }}{{- if not (regexMatch "^[0-9a-f]{1,4}$" $g) }}{{- $allHex = false }}{{- end }}{{- end }}
+{{- $edgesOk := and (or (not (hasPrefix ":" $addr)) (hasPrefix "::" $addr)) (or (not (hasSuffix ":" $addr)) (hasSuffix "::" $addr)) }}
+{{- if and $allHex $edgesOk (or (and (eq $double 0) (eq (len $groups) 8)) (and (eq $double 1) (lt (len $groups) 8))) }}
+{{- $ok = true }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if not $ok }}
+{{- fail (printf "ingress.sourceRanges entry %q is not a CIDR (IPv4 a.b.c.d/0-32, IPv6 lower-case /0-128)" $r) }}
+{{- end }}
+{{- if hasSuffix "/0" $r }}
+{{- fail (printf "ingress.sourceRanges entry %q admits the whole internet" $r) }}
+{{- end }}
 {{- end -}}
 
 {{/*
@@ -94,12 +128,7 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- fail "ingress.sourceRanges is required — the CIDRs deliveries come from (GitHub's hooks ranges, Microsoft Graph's); the gate is never open to the whole internet" }}
 {{- end }}
 {{- range $r := .Values.ingress.sourceRanges }}
-{{- if not (regexMatch "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$|^[0-9a-fA-F:]+:[0-9a-fA-F:]*/[0-9]{1,3}$" (toString $r)) }}
-{{- fail (printf "ingress.sourceRanges entry %q is not a CIDR" (toString $r)) }}
-{{- end }}
-{{- if or (eq (toString $r) "0.0.0.0/0") (eq (toString $r) "::/0") }}
-{{- fail (printf "ingress.sourceRanges entry %q admits the whole internet" (toString $r)) }}
-{{- end }}
+{{- include "incoming-gate.validateCidr" (toString $r) }}
 {{- end }}
 {{- range $k, $_ := .Values.ingress.annotations }}
 {{- if has $k (list "nginx.ingress.kubernetes.io/whitelist-source-range" "nginx.ingress.kubernetes.io/proxy-body-size" "nginx.ingress.kubernetes.io/server-snippet" "nginx.ingress.kubernetes.io/configuration-snippet") }}
@@ -155,6 +184,12 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- else }}
 {{- fail (printf "target %q: source %q is not github or graph" $n (toString $t.source)) }}
 {{- end }}
+{{- end }}
+{{- if and .Values.receiverCa.configMap (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" (toString .Values.receiverCa.configMap))) }}
+{{- fail (printf "receiverCa.configMap %q is not a ConfigMap name" (toString .Values.receiverCa.configMap)) }}
+{{- end }}
+{{- if and .Values.receiverCa.configMap (not (regexMatch "^[-._a-zA-Z0-9]+$" (toString .Values.receiverCa.key))) }}
+{{- fail (printf "receiverCa.key %q is not a ConfigMap key" (toString .Values.receiverCa.key)) }}
 {{- end }}
 {{- if and .Values.networkPolicy.enabled (not .Values.networkPolicy.ingressNamespaces) }}
 {{- fail "networkPolicy.ingressNamespaces is required — name the public ingress controller's namespace(s)" }}

@@ -69,6 +69,19 @@ out=$(helm template ig "$c" -f "$v" --set network.authKey.keyVaultObject= --set 
 grep -q 'secretName: hs-preauth-incoming-gate' <<<"$out" || err "the declared key Secret is not mounted"
 grep -q 'value: "/var/run/secrets/incoming-gate-key/authkey"' <<<"$out" || err "TS_AUTHKEY_FILE does not name the declared key's file"
 grep -q 'objectAlias: authkey' <<<"$out" && err "the key is ALSO read from the vault"
+# A ConfigMap-only TLS source renders no cert-manager annotation.
+out=$(helm template ig "$c" -f "$v" --set ingress.clusterIssuer= --set ingress.tlsSecret=hooks-tls)
+grep -q 'cert-manager.io/cluster-issuer' <<<"$out" && err "an empty cert-manager issuer annotation is rendered beside a supplied TLS secret"
+grep -q 'secretName: hooks-tls' <<<"$out" || err "the supplied TLS secret is not used"
+# A receiver CA: mounted from its ConfigMap and named in the config; absent by default.
+out=$(helm template ig "$c" -f "$v" --set receiverCa.configMap=receiver-ca)
+grep -q '"caFile": "/etc/incoming-gate-ca/ca.crt"' <<<"$out" || err "receiverCa does not reach the config"
+grep -q 'name: receiver-ca' <<<"$out" || err "receiverCa is not mounted"
+helm template ig "$c" -f "$v" | grep -q caFile && err "a caFile is configured without receiverCa"
+# Valid ranges of every shape render.
+for r in 140.82.112.0/20 192.30.252.0/22 0.0.0.0/32 255.255.255.255/32 2a0a:a440::/29 2606:50c0::/32 ::1/128 fe80::1:2/64 2001:db8:0:0:0:0:0:1/128; do
+  helm template ig "$c" -f "$v" --set "ingress.sourceRanges[0]=$r" >/dev/null 2>&1 || err "the valid range $r is refused"
+done
 # The hold from the values reaches the config.
 helm template ig "$c" -f "$v" --set hold=true | grep -q '"hold": true' || err "hold: true does not reach the config"
 
@@ -96,8 +109,14 @@ done
 refuse "the repository carries a digest" "must not carry a digest"         -f "$v" --set "image.repository=registry.example.com/incoming-gate@sha256:$(printf '0%.0s' {1..64})"
 refuse "image.tag is a moving tag" "is not an immutable"               -f "$v" --set image.tag=latest
 refuse "there are no source ranges" "ingress.sourceRanges is required"              -f "$v" --set 'ingress.sourceRanges=null'
-refuse "a source range is not a CIDR" "is not a CIDR"            -f "$v" --set 'ingress.sourceRanges[0]=github'
-refuse "a source range is the whole internet" "admits the whole internet"    -f "$v" --set 'ingress.sourceRanges[0]=0.0.0.0/0'
+for r in github 192.0.2.999/24 192.0.2.0/33 192.0.2.0/99 192.0.2/24 192.0.2.0 01.2.3.4/8 ::::/0 ::::/64 1:2::3::4/64 2001:DB8::/32 :1:2/64 1:2:3:4:5:6:7:8:9/128 12345::/32 2001:db8::/129; do
+  refuse "the source range '$r' is not a CIDR" "is not a CIDR" -f "$v" --set "ingress.sourceRanges[0]=$r"
+done
+for r in 0.0.0.0/0 10.0.0.0/0 ::/0 2001:db8::/0; do
+  refuse "the source range '$r' is the whole internet" "admits the whole internet" -f "$v" --set "ingress.sourceRanges[0]=$r"
+done
+refuse "receiverCa names no ConfigMap"          "is not a ConfigMap name" -f "$v" --set 'receiverCa.configMap=Bad_Name'
+refuse "receiverCa's key is not a key"          "is not a ConfigMap key"  -f "$v" --set receiverCa.configMap=receiver-ca --set 'receiverCa.key=a/b'
 refuse "an annotation overrides the allowlist" "the chart owns it"   -f "$v" --set 'ingress.annotations.nginx\.ingress\.kubernetes\.io/whitelist-source-range=0.0.0.0/0'
 for h in "" "Hooks.Example.com" "hooks" "hooks.example.com." "-hooks.example.com" "hooks_1.example.com"; do
   refuse "host is '$h', not a lower-case DNS name" "must be a lower-case DNS name" -f "$v" --set "host=$h"

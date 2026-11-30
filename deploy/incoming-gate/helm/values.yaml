@@ -60,6 +60,13 @@ targets: []
 #    url: https://portal.net.example.com/api/email
 #    clientState: graph-mail-client-state                 # vault object NAME
 
+# A receiver whose certificate chains to a PRIVATE CA: a ConfigMap in this namespace holding that CA's
+# certificate (PEM; not a secret). The gate then trusts it IN ADDITION to the public roots, so a target can keep
+# verifying instead of setting insecureSkipVerify.
+receiverCa:
+  configMap: ""
+  key: ca.crt
+
 # The hold switch: true keeps every delivery queued (accepted, recorded, not forwarded). The operator's other
 # switch is the file `HOLD` on the volume (`incoming-gate hold on|off`, README → Operator runbook).
 hold: false

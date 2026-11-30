@@ -22,6 +22,10 @@ spec:
       annotations:
         # A different config (targets, policy, hold) or secret source is a different pod.
         checksum/config: {{ include "incoming-gate.config" . | sha256sum }}
+        {{- with .Values.receiverCa.configMap }}
+        # the CA's content is read at start; roll the pod (a new ConfigMap name) to change it
+        checksum/receiver-ca: {{ printf "%s|%s" . $.Values.receiverCa.key | sha256sum }}
+        {{- end }}
         checksum/secret-source: {{ include (print $.Template.BasePath "/secretproviderclass.yaml") . | printf "%s|%s" .Values.network.authKey.existingSecret | sha256sum }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -79,6 +83,9 @@ spec:
             - { name: config, mountPath: /etc/incoming-gate, readOnly: true }
             - { name: data, mountPath: {{ include "incoming-gate.dataDir" . }} }
             - { name: secrets, mountPath: {{ include "incoming-gate.secretDir" . }}, readOnly: true }
+            {{- if .Values.receiverCa.configMap }}
+            - { name: receiver-ca, mountPath: /etc/incoming-gate-ca, readOnly: true }
+            {{- end }}
             {{- if .Values.network.authKey.existingSecret }}
             - { name: authkey, mountPath: {{ include "incoming-gate.keySecretDir" . }}, readOnly: true }
             {{- end }}
@@ -97,6 +104,13 @@ spec:
             readOnly: true
             volumeAttributes:
               secretProviderClass: {{ include "incoming-gate.fullname" . }}
+        {{- if .Values.receiverCa.configMap }}
+        - name: receiver-ca
+          configMap:
+            name: {{ .Values.receiverCa.configMap }}
+            items:
+              - { key: {{ .Values.receiverCa.key | quote }}, path: ca.crt }
+        {{- end }}
         {{- with .Values.network.authKey.existingSecret }}
         - name: authkey
           secret:

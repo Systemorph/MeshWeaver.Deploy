@@ -9,7 +9,9 @@ metadata:
   labels:
     {{- include "incoming-gate.labels" . | nindent 4 }}
   annotations:
-    cert-manager.io/cluster-issuer: {{ .Values.ingress.clusterIssuer | quote }}
+    {{- with .Values.ingress.clusterIssuer }}
+    cert-manager.io/cluster-issuer: {{ . | quote }}
+    {{- end }}
     nginx.ingress.kubernetes.io/whitelist-source-range: {{ join "," .Values.ingress.sourceRanges | quote }}
     # GitHub's own payload cap.
     nginx.ingress.kubernetes.io/proxy-body-size: 25m

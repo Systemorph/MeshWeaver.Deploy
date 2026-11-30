@@ -108,6 +108,7 @@ values (host, vault, identities, ranges, targets) live in the estate's private d
 | `network.loginServer`, `network.hostname` | the control server and this gate's machine name (tag it `tag:incoming-gate`; the network policy's one rule is `tag:incoming-gate → tag:control-entry:443`) |
 | `network.authKey.keyVaultObject` **or** `.existingSecret` | the pre-auth key: a vault object, or the control server's declared key Secret (`deploy/headscale` → `preauthKeys`, which its sidecar keeps valid; declare it reusable + ephemeral) |
 | `targets[]` | `name` (path segment), `source` (`github` / `graph`), `url` (https on the network), `secrets[]` (github: vault object names; any may sign), `events[]`, `repositories[]`, `clientState` (graph: vault object name), `insecureSkipVerify` |
+| `receiverCa.configMap`, `.key` | optional: a ConfigMap holding the PEM of a PRIVATE CA a receiver's certificate chains to; trusted in addition to the public roots, so the target keeps verifying instead of setting `insecureSkipVerify` |
 | `hold` | `true` keeps every delivery queued |
 | `queue.*`, `alerts.*` | retention (7 / 30 days), backoff (5 s → 15 min), forward timeout, alert thresholds (15 / 60 min) |
 | `persistence.*`, `networkPolicy.ingressNamespaces`, `nodeSelector`, `tolerations`, `affinity`, `resources` | as named |
@@ -115,7 +116,7 @@ values (host, vault, identities, ranges, targets) live in the estate's private d
 The chart refuses to render (naming why) when: there are no targets; a GitHub target has no secret or no
 events; a Graph target has no clientState; a target URL is not https, or points at the gate itself; a target
 name is not a DNS label or repeats; the image is not pinned by digest; there are no source ranges, or a range
-is not a CIDR or is the whole internet; an annotation overrides the allowlist or the body limit; the host is
+is not a CIDR (octets 0–255, prefix ≤ 32; IPv6 lower-case, ≤ 8 groups, one `::`, prefix ≤ 128) or is the whole internet (any `/0`); an annotation overrides the allowlist or the body limit; the host is
 not a lower-case DNS name; there is no TLS source, no vault, no https login server, not exactly one key source,
 or no ingress namespace for the policy. Each refusal is tested (`test/chart/test-chart.sh`).
 
