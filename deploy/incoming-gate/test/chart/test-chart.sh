@@ -196,6 +196,8 @@ done
 refuse "a route method is unknown" "is not GET, HEAD"                     "${P[@]}" --set 'targets[3].routes[0].method=get'
 refuse "the upstream is not https" "must be https://"                     "${P[@]}" --set 'targets[3].upstream=http://control.net.example.com'
 refuse "the upstream has a path" "with no path"                           "${P[@]}" --set 'targets[3].upstream=https://control.net.example.com/api'
+refuse "the upstream port is over 65535" "no valid port"               "${P[@]}" --set 'targets[3].upstream=https://control.net.example.com:70000'
+refuse "the upstream port is zero" "no valid port"                        "${P[@]}" --set 'targets[3].upstream=https://control.net.example.com:0'
 refuse "the upstream is the gate itself" "own public name"                "${P[@]}" --set 'targets[3].upstream=https://hooks.example.com'
 refuse "a proxy target is named like a webhook prefix" "webhook prefix"   "${P[@]}" --set 'targets[3].name=github'
 refuse "a proxy target has no ranges" "has no sourceRanges"               "${P[@]}" --set 'targets[3].sourceRanges=null'
@@ -210,5 +212,12 @@ refuse "a controller CIDR is not a CIDR" "ingress.controllerCidrs entry"  "${P[@
 refuse "an annotation names a second issuer" "the chart owns it"          "${P[@]}" --set 'ingress.annotations.cert-manager\.io/cluster-issuer=other'
 refuse "a proxy Ingress name is over 63" "longer than 63 characters"      "${P[@]}" --set "targets[4].name=$(printf 'r%.0s' {1..50})"
 refuse "an annotation overrides the proxy timeout" "the chart owns it"    "${P[@]}" --set 'ingress.annotations.nginx\.ingress\.kubernetes\.io/proxy-read-timeout=9999'
+# The coordination-server egress rule never selects every pod of the namespace.
+empty_labels="$(mktemp)"; trap 'rm -f "$empty_labels"' EXIT
+# (a whole copy of the values: an overlay's `{}` would MERGE with the base file's labels, not replace them)
+sed 's/podLabels: { app: nginx }/podLabels: {}/' "$v" > "$empty_labels"
+grep -q 'podLabels: {}' "$empty_labels" || err "could not write the empty-podLabels values"
+refuse "the coordination server's podLabels is empty" "must name at least one label" -f "$empty_labels"
+refuse "the coordination server names no podLabels" "must name at least one label"  -f "$v" --set 'networkPolicy.coordinationServer.podLabels=null'
 refuse "the policy admits any namespace" "networkPolicy.ingressNamespaces is required"         -f "$v" --set 'networkPolicy.ingressNamespaces=null'
 echo "chart: nothing by default; enabled → $kinds; every refusal holds"

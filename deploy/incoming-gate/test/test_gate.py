@@ -643,6 +643,8 @@ class ProxyConfig(Fixture):
         refused("must be https://", targets=[proxy_target(upstream="https://control.net.example.com/api")])
         refused("must be https://", targets=[proxy_target(upstream="https://user@control.net.example.com")])
         refused("webhook prefix", targets=[proxy_target(name="github")])
+        refused("valid port", targets=[proxy_target(upstream="https://control.net.example.com:70000")])
+        refused("valid port", targets=[proxy_target(upstream="https://control.net.example.com:0")])
         refused("positive whole number", targets=[proxy_target(maxBodyBytes=0)])
         refused("positive whole number", targets=[proxy_target(maxBodyBytes=1.5)])
         refused("positive whole number", targets=[proxy_target(timeoutSeconds=0.5)])
@@ -809,6 +811,13 @@ class Proxying(Fixture):
         rows = self.proxy_rows(6)
         self.assertEqual(len(rows), 6)
         self.assertTrue(all(r["verdict"] == "refused" for r in rows))
+
+    def test_a_refused_request_with_a_body_still_gets_its_answer(self):
+        # off the allowlist with a 4 MiB body: the gate reads and drops the body, so the caller reads the 404
+        big = b"z" * (4 * 1024 * 1024)
+        self.assertEqual(self.call("POST", "/control/api/admin", big)[0], 404)
+        self.assertEqual(self.call("PUT", "/control/api/../x", big)[0], 404)
+        self.assertEqual(Upstream.seen, [])
 
     def test_every_normalisation_attack_is_404_at_the_gate(self):
         for target in (b"/control/api/version/../../admin", b"/control/api/builds/channels/../../../admin",
