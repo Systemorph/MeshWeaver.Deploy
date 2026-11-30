@@ -43,7 +43,7 @@ RUN set -eu; \
     summary=$(printf '%s\n' "$out" | grep -E 'Total: [0-9]+, Errors: 0, Failed: 0' | tail -1); \
     [ -n "$summary" ] || { echo "no green Total/Errors/Failed summary — an exit code is not a verdict"; exit 1; }; \
     total=$(printf '%s' "$summary" | sed -E 's/.*Total: ([0-9]+).*/\1/'); \
-    [ "$total" -ge 28 ] || { echo "only $total test(s) ran, the floor is 28 — a test went missing"; exit 1; }; \
+    [ "$total" -ge 31 ] || { echo "only $total test(s) ran, the floor is 31 — a test went missing"; exit 1; }; \
     touch /tests-passed
 
 FROM build AS publish

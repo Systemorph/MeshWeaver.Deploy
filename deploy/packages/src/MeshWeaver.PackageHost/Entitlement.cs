@@ -66,7 +66,9 @@ public abstract record EntitlementAnswer
 /// </summary>
 public sealed class GrantCache(IOptions<PackageHostOptions> options, TimeProvider clock)
 {
-    private const int Capacity = 50_000;
+    /// <summary>The most entries held at once. At the bound, expired entries are swept and, if it is
+    /// still full, the new decision is simply not cached — one caller can never flush another's grants.</summary>
+    internal int Capacity { get; set; } = 50_000;
     private readonly ConcurrentDictionary<(string KeyHash, string Source, string Package), (EntitlementDecision Decision, DateTimeOffset Expires)> entries = new();
 
     /// <summary>The hex SHA-256 of a presented key — the only form of it the cache holds.</summary>
@@ -97,9 +99,15 @@ public sealed class GrantCache(IOptions<PackageHostOptions> options, TimeProvide
         var lifetime = options.Value.CacheLifetime;
         if (!decision.IsGranted || lifetime <= TimeSpan.Zero)
             return;
+        var now = clock.GetUtcNow();
         if (entries.Count >= Capacity)
-            entries.Clear();
-        entries[Slot(keyHash, package)] = (decision, clock.GetUtcNow() + lifetime);
+        {
+            foreach (var expired in entries.Where(e => e.Value.Expires <= now).Select(e => e.Key).ToList())
+                entries.TryRemove(expired, out _);
+            if (entries.Count >= Capacity)
+                return;
+        }
+        entries[Slot(keyHash, package)] = (decision, now + lifetime);
     }
 
     private static (string, string, string) Slot(string keyHash, PackageRef package) =>

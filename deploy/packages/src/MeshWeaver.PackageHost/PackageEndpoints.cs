@@ -243,7 +243,9 @@ public static class PackageEndpoints
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
-            return BeingReplaced(http, options, Path.GetDirectoryName(publication)!,
+            // The SOURCE directory decides 503 vs 404 — in the flat layout the publication directory
+            // is the source directory itself, and its parent (the identity directory) outlives retention.
+            return BeingReplaced(http, options, shelf.SourceDirectory(identity, source) ?? publication,
                 $"'{downloadName}' was listed by the seal read a moment ago and was gone at the open — the publication of '{source}' under identity '{identity}' is being replaced");
         }
 

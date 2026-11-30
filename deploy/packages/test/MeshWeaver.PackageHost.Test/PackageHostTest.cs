@@ -175,6 +175,31 @@ public sealed class PackageHostTest
     }
 
     [Fact]
+    public async Task A_source_removed_under_the_read_is_404__not_503_forever()
+    {
+        using var publication = new Publication();
+        await using var host = await Host.StartAsync(publication.Root);
+        host.Registry.Outcomes["Essentials"] = "granted";
+        host.Shelf.BeforeOpen = _ => Directory.Delete(publication.SourceDirectory, recursive: true);
+
+        (await host.GetAsync(Bundle)).StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    [Fact]
+    public async Task A_share_that_cannot_be_read_is_503_with_Retry_After__never_a_500()
+    {
+        using var publication = new Publication();
+        await using var host = await Host.StartAsync(publication.Root);
+        host.Registry.Outcomes["Essentials"] = "granted";
+        host.Shelf.BeforeOpen = _ => throw new IOException("share fault (test)");
+
+        var response = await host.GetAsync(Bundle);
+
+        response.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+        response.Headers.RetryAfter.Should().NotBeNull();
+    }
+
+    [Fact]
     public async Task An_unreachable_registry_is_503_with_Retry_After()
     {
         using var publication = new Publication();
@@ -415,6 +440,24 @@ public sealed class PackageHostTest
         stored[0].KeyHash.Should().NotContain(FakeRegistry.GoodKey);
         stored[0].KeyHash.Should().NotContain("mwi_");
         stored.Any(s => s.Source.Contains("mwi_") || s.Package.Contains("mwi_")).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task A_full_cache_never_flushes_another_callers_grants()
+    {
+        using var publication = new Publication();
+        await using var host = await Host.StartAsync(publication.Root);
+        host.Registry.Outcomes["Essentials"] = "granted";
+        host.Registry.Outcomes["Pro"] = "granted";
+        host.Cache.Capacity = 1;
+
+        await host.GetAsync(Bundle);
+        await host.GetAsync($"/v1/{Publication.Identity}/{Publication.Source}/Pro/2.0.1");
+        await host.GetAsync(Bundle);
+
+        // Essentials stayed cached (two Essentials requests, one registry call); Pro was not stored.
+        host.Registry.Calls.Count(c => c.Packages.Contains("plugins/Essentials")).Should().Be(1);
+        host.Cache.Count.Should().Be(1);
     }
 
     [Fact]
