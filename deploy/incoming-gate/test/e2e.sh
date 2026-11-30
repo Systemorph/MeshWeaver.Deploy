@@ -5,7 +5,10 @@
 #   e2e.sh <gate image> <headscale test image (deploy/headscale --target test)> <tailscale client image>
 # Asserts: the signed delivery is answered 202 and an unsigned one 401; the member receives the ORIGINAL body
 # and the forwarded headers byte for byte, after one retry (the member answers 503 first); /status records it
-# delivered after retrying; the gate is one node of its key's user. Needs docker, openssl, jq, python3.
+# delivered after retrying; the gate is one node of its key's user; a proxied GET and a proxied 3 MiB PUT reach
+# the member through the network and come back with the receiver's answer (Set-Cookie and Server dropped,
+# X-Forwarded-For the socket peer, never the client's claim), and a path off the allowlist never leaves the gate.
+# Needs docker, openssl, jq, python3.
 # KEEP=1 leaves the containers running for debugging.
 set -euo pipefail
 gate="$1" hs_image="$2" ts_image="$3"
@@ -64,14 +67,18 @@ printf '%s' "$gate_key" > "$work/gate/authkey"
 cp "$work/ca.crt" "$work/gate/ca.crt"
 cat > "$work/gate/config.json" <<JSON
 { "dbPath": "/tmp/data/queue.db", "holdFile": "/tmp/data/HOLD", "proxy": "127.0.0.1:1055", "caFile": "/run/gate/ca.crt",
+  "publicHost": "hooks.example.com",
   "queue": { "backoffBaseSeconds": 1, "backoffMaxSeconds": 5 },
   "targets": [ { "name": "builds", "source": "github", "url": "https://mac.tailnet.example.com/api/hooks/Hosting/PlatformBuilds",
-                 "secretFiles": ["/run/gate/builds.0"], "events": ["push"] } ] }
+                 "secretFiles": ["/run/gate/builds.0"], "events": ["push"] },
+               { "name": "control", "source": "proxy", "upstream": "https://mac.tailnet.example.com",
+                 "routes": [ { "method": "GET", "path": "/api/version" }, { "method": "PUT", "path": "/api/builds/seeds/" } ] } ] }
 JSON
 docker create --name ig-gate --network "$net" -e GATE_CONFIG=/run/gate/config.json -e TS_LOGIN_SERVER=http://ig-hs:8080 \
   -e TS_AUTHKEY_FILE=/run/gate/authkey -e TS_STATE_DIR=/tmp/ts -e TS_HOSTNAME=incoming-gate "$gate" >/dev/null
 docker cp "$work/gate/." ig-gate:/run/gate >/dev/null
 docker cp "$here/e2e_send.py" ig-gate:/run/gate/e2e_send.py >/dev/null
+docker cp "$here/e2e_proxy.py" ig-gate:/run/gate/e2e_proxy.py >/dev/null
 docker start ig-gate >/dev/null
 
 st() { docker exec ig-gate incoming-gate status 2>/dev/null || true; }
@@ -89,11 +96,14 @@ row=$(jq -c '[.recent[] | select(.deliveryId == "e2e-0001-delivery" and .verdict
   && echo "PASS delivered over the network after retrying (the member answered 503 first): $(jq -r .attempts <<<"$row") attempts" || fail "unexpected record: $row"
 [ "$(jq -r '.counts.refused // 0' <<<"$status")" = 1 ] && echo "PASS the refused delivery is recorded" || fail "refused not recorded: $(jq -c .counts <<<"$status")"
 
-seen=$(docker exec ig-echo cat /tmp/seen.jsonl)
-python3 - "$sent" "$seen" <<'PY'
+# The gate has joined (the delivery got through): now the synchronous proxy, over the same network.
+proxied=$(docker exec ig-gate python3 /run/gate/e2e_proxy.py)
+docker exec ig-echo cat /tmp/seen.jsonl > "$work/seen.jsonl"   # a file: the 3 MiB PUT is too large for an argv
+python3 - "$sent" "$work/seen.jsonl" <<'PY'
 import json, sys
 sent = json.loads(sys.argv[1])
-seen = [json.loads(l) for l in sys.argv[2].splitlines() if l.strip()]
+seen = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
+seen = [s for s in seen if s["method"] == "POST"]
 assert len(seen) == 2, f"the member got {len(seen)} request(s), expected 2 (503, then 202)"
 for i, got in enumerate(seen):
     assert got["path"] == "/api/hooks/Hosting/PlatformBuilds", got["path"]
@@ -104,7 +114,36 @@ for i, got in enumerate(seen):
     assert h.get("host") == "mac.tailnet.example.com", h.get("host")
 print("PASS the member received the original body and every forwarded header byte for byte (both attempts)")
 PY
+python3 - "$proxied" "$work/seen.jsonl" <<'PY'
+import base64, hashlib, json, sys
+got = json.loads(sys.argv[1])
+seen = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
+calls = [s for s in seen if s["method"] in ("GET", "PUT")]
+assert [(s["method"], s["path"]) for s in calls] == [("GET", "/api/version"), ("PUT", "/api/builds/seeds/blobs/sha256:e2e")],     f"the member saw {[(s['method'], s['path']) for s in calls]} — the off-list path must never arrive"
+g = got["get"]
+assert (g["status"], g["body"]) == (200, '{"version":"e2e"}'), g
+assert not g["setCookie"] and "receiver-banner" not in g["server"], g
+p = got["put"]
+assert (p["status"], p["body"]) == (201, p["sha256"]), p
+assert hashlib.sha256(base64.b64decode(calls[1]["body"])).hexdigest() == p["sha256"], "the member received other bytes than were PUT"
+assert got["offList"] == 404, got["offList"]
+for s in calls:
+    h = {}
+    for k, v in s["headers"]:
+        h.setdefault(k.lower(), []).append(v)
+    assert h["host"] == ["mac.tailnet.example.com"], h["host"]
+    assert h["x-forwarded-for"] == ["127.0.0.1"], h["x-forwarded-for"]     # the socket peer, not the client's 6.6.6.6
+    assert h["x-forwarded-proto"] == ["https"] and h["x-forwarded-host"] == ["hooks.example.com"], h
+    assert "forwarded" not in h and "x-real-ip" not in h, h
+assert dict((k.lower(), v) for k, v in calls[0]["headers"])["authorization"] == "Bearer e2e-oidc"
+assert dict((k.lower(), v) for k, v in calls[1]["headers"])["x-seed-signature"] == "sha256=e2e"
+print(f"PASS a proxied GET and a proxied {p['len']}-byte PUT crossed the network with the receiver's answer; headers filtered both ways; the off-list path stayed at the gate")
+PY
+status=$(st)
+pc=$(jq -c '.proxy.control.byState' <<<"$status")
+[ "$(jq -r '.proxy.control.byState.proxied // 0' <<<"$status")" = 2 ] && [ "$(jq -r '.proxy.control.byState.refused // 0' <<<"$status")" = 1 ] \
+  && echo "PASS /status counts the proxied requests: $pc" || fail "/status proxy counts: $pc"
 n=$(hc nodes list -o json | jq -r '[.[] | select(.user.name == "incoming-gate")] | length')
 [ "$n" = 1 ] && echo "PASS the gate is one node of user incoming-gate" || fail "user incoming-gate has $n node(s)"
-! docker logs ig-gate 2>&1 | grep -qE 'e2e-webhook-secret|refs/heads/main|sha256=[0-9a-f]{64}' && echo "PASS the gate's log carries no secret, body or signature" || fail "the gate's log leaks a secret, body or signature"
-echo "e2e: 7 checks passed"
+! docker logs ig-gate 2>&1 | grep -qE 'e2e-webhook-secret|refs/heads/main|sha256=[0-9a-f]{64}|e2e-oidc' && echo "PASS the gate's log carries no secret, body or signature" || fail "the gate's log leaks a secret, body or signature"
+echo "e2e: 9 checks passed"

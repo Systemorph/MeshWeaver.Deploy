@@ -5,14 +5,18 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import os
 import socket
+import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from email.message import Message
@@ -446,7 +450,12 @@ class ConnectProxy(BaseHTTPRequestHandler):
     def do_CONNECT(self):
         host, port = self.path.rsplit(":", 1)
         ConnectProxy.tunnels.append(self.path)
-        up = socket.create_connection((host, int(port)))
+        try:
+            up = socket.create_connection((host, int(port)))
+        except OSError:
+            self.send_response(502)    # as tailscaled answers a tunnel it cannot open
+            self.end_headers()
+            return
         self.send_response(200)
         self.end_headers()
         a, b = self.connection, up
@@ -566,6 +575,409 @@ class Config(Fixture):
         self._refused(targets=[dict(t[0], source="gitlab")])
         self._refused(targets=[dict(t[0], events=[])])
         self._refused(proxy="not a proxy")
+
+
+# ── Proxy targets: synchronous machine calls to control ─────────────────────────────────────────────────
+
+
+PROXY_ROUTES = [
+    {"method": "GET", "path": "/api/version"},
+    {"method": "GET", "path": "/health"},
+    {"method": "PUT", "path": "/api/builds/seeds/"},
+    {"method": "GET", "path": "/api/builds/channels/"},
+    {"method": "POST", "path": "/api/hooks/Hosting/PlatformBuilds"},
+    {"method": "GET", "path": "/api/slow"},
+    {"method": "GET", "path": "/api/big"},
+    {"method": "GET", "path": "/api/stream"},
+    {"method": "GET", "path": "/api/block"},
+    {"method": "HEAD", "path": "/api/version"},
+]
+
+
+def proxy_target(**kv):
+    return dict({"name": "control", "source": "proxy", "upstream": "https://control.net.example.com", "routes": PROXY_ROUTES}, **kv)
+
+
+class NormalisePath(unittest.TestCase):
+    def test_plain_paths_pass_and_decode(self):
+        self.assertEqual(gate.normalise_path("/control/api/version"), "/control/api/version")
+        self.assertEqual(gate.normalise_path("/control/api/builds/seeds/blobs/sha256:ab12"), "/control/api/builds/seeds/blobs/sha256:ab12")
+        self.assertEqual(gate.normalise_path("/control/api/builds/seeds/"), "/control/api/builds/seeds/")
+        self.assertEqual(gate.normalise_path("/control/a%20b"), "/control/a b")
+        self.assertEqual(gate.normalise_path("/control/caf%C3%A9"), "/control/café")
+
+    def test_every_escape_attack_is_refused(self):
+        for raw in ("/control/api/version/../../admin", "/control/api/../admin", "/control/./api/version", "/control/api/..",
+                    "/control/api/..;/admin", "/control/%2e%2e/admin", "/control/%2E%2E/admin", "/control/.%2e/admin",
+                    "/control/api%2fversion", "/control/api%2Fversion", "/control/api%5cversion", "/control/%252e%252e/admin",
+                    "/control//api/version", "//control/api/version", "/control/api\\..\\admin", "/control/api\\version",
+                    "/control/api\x00/version", "/control/api%00/version", "/control/api%0a/version", "/control/api%7f",
+                    "/control/%c0%ae%c0%ae/admin", "/control/%c0%af", "/control/%e0%80%ae", "/control/%ff",
+                    "/control/api%", "/control/api%2", "/control/api%zz", "/control/api version", "/control/apí",
+                    "control/api/version", "http://evil.example.com/control/api/version", "*", "/control/api#frag"):
+            self.assertIsNone(gate.normalise_path(raw), repr(raw))
+
+
+class ProxyConfig(Fixture):
+    def test_defaults(self):
+        cfg = self.load(targets=[proxy_target()], publicHost="hooks.example.com")
+        t = cfg.targets["control"]
+        self.assertEqual((t.url, t.max_body_bytes, t.max_response_bytes, t.timeout_seconds, t.max_concurrent),
+                         ("https://control.net.example.com", 32 * 1024 * 1024, 32 * 1024 * 1024, 120.0, 32))
+        self.assertTrue(t.routes[2].prefix and not t.routes[0].prefix)
+
+    def test_refusals(self):
+        def refused(msg, **override):
+            with self.assertRaises(gate.ConfigError) as e:
+                self.load(**dict({"publicHost": "hooks.example.com"}, **override))
+            self.assertIn(msg, str(e.exception))
+        refused("no routes", targets=[proxy_target(routes=[])])
+        refused("must start with '/'", targets=[proxy_target(routes=[{"method": "GET", "path": "api/version"}])])
+        refused("not a normalised path", targets=[proxy_target(routes=[{"method": "GET", "path": "/api/../admin"}])])
+        refused("not a normalised path", targets=[proxy_target(routes=[{"method": "GET", "path": "/api//x"}])])
+        refused("not a normalised path", targets=[proxy_target(routes=[{"method": "GET", "path": "/api/%2e"}])])
+        refused("admits every path", targets=[proxy_target(routes=[{"method": "GET", "path": "/"}])])
+        refused("is not one of", targets=[proxy_target(routes=[{"method": "get", "path": "/api/version"}])])
+        refused("is not one of", targets=[proxy_target(routes=[{"method": "CONNECT", "path": "/api/version"}])])
+        refused("must be https://", targets=[proxy_target(upstream="http://control.net.example.com")])
+        refused("must be https://", targets=[proxy_target(upstream="https://control.net.example.com/api")])
+        refused("must be https://", targets=[proxy_target(upstream="https://user@control.net.example.com")])
+        refused("webhook prefix", targets=[proxy_target(name="github")])
+        refused("positive whole number", targets=[proxy_target(maxBodyBytes=0)])
+        refused("positive whole number", targets=[proxy_target(maxBodyBytes=1.5)])
+        refused("positive whole number", targets=[proxy_target(timeoutSeconds=0.5)])
+        refused("positive whole number", targets=[proxy_target(maxConcurrent="4")])
+        refused("positive whole number", targets=[proxy_target(maxConcurrent=True)])
+        refused("not a normalised path", targets=[proxy_target(routes=[{"method": "GET", "path": "/api/..;x"}])])
+        refused("publicHost", targets=[proxy_target()], publicHost="")
+        refused("not a CIDR", targets=[proxy_target()], trustedProxies=["10.0.0.1/8"])
+
+
+class Upstream(BaseHTTPRequestHandler):
+    """The receiver behind a proxy target (plain HTTP in the unit tests; the e2e test proves TLS)."""
+    server_version = "upstream-banner/1.0"
+    sys_version = ""
+    seen: list = []
+    release = threading.Event()
+    big = 1024
+
+    def log_message(self, *a):
+        pass
+
+    def _record(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n else b""
+        Upstream.seen.append((self.command, self.path, [(k, v) for k, v in self.headers.items()], body))
+        return body
+
+    def do_GET(self):
+        self._record()
+        p = self.path.split("?")[0]
+        if p == "/api/slow":
+            time.sleep(2)
+        if p == "/api/block":
+            Upstream.release.wait(10)
+        if p == "/api/stream":   # close-delimited, no Content-Length, larger than the cap
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"x" * (Upstream.big + 100))
+            return
+        body = b'{"version":"1.2.3"}' if p != "/api/big" else b"y" * (Upstream.big + 1)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Set-Cookie", "session=must-not-travel")
+        self.send_header("Set-Cookie", "second=must-not-travel")
+        self.send_header("set-cookie2", "legacy=must-not-travel")
+        self.send_header("Keep-Alive", "timeout=5")
+        self.send_header("Connection", "X-Hop")
+        self.send_header("X-Hop", "named by Connection")
+        self.send_header("X-Request-Id", "kept")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    do_HEAD = do_GET
+
+    def do_PUT(self):
+        body = self._record()
+        out = hashlib.sha256(body).hexdigest().encode()
+        self.send_response(201)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    do_POST = do_PUT
+
+
+class Proxying(Fixture):
+    def setUp(self):
+        super().setUp()
+        Upstream.seen, ConnectProxy.tunnels = [], []
+        Upstream.release = threading.Event()
+        self.up = _serve(Upstream)
+        self.tunnel = _serve(ConnectProxy)
+        self.servers = [self.up, self.tunnel]
+        self.start()
+
+    def start(self, **target_override):
+        cfg = self.load(targets=[proxy_target(**target_override)] + self.raw["targets"], publicHost="hooks.example.com",
+                        proxy=f"127.0.0.1:{self.tunnel.server_port}", **getattr(self, "extra", {}))
+        t = cfg.targets["control"]
+        # load_config admits https:// only; the unit tests' receiver is plain HTTP (the e2e test proves TLS)
+        targets = dict(cfg.targets, control=dataclasses.replace(t, url=f"http://localhost:{self.up.server_port}"))
+        self.cfg = dataclasses.replace(cfg, targets=targets)
+        self.gate = gate.Gate(self.cfg, self.queue)
+        if hasattr(self, "front"):
+            self.front.shutdown()
+            self.front.server_close()
+            self.servers.remove(self.front)
+        self.front = _serve(gate.make_public_handler(self.gate))
+        self.servers.append(self.front)
+
+    def tearDown(self):
+        Upstream.release.set()
+        for srv in self.servers:
+            srv.shutdown()
+            srv.server_close()
+        super().tearDown()
+
+    def call(self, method, path, body=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.front.server_port, timeout=10)
+        try:
+            c.request(method, path, body=body, headers=headers or {})
+            r = c.getresponse()
+            return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+        finally:
+            c.close()
+
+    def send_raw(self, request_line: bytes):
+        """A request sent byte for byte — http.client would refuse to send most of the attacks."""
+        s = socket.create_connection(("127.0.0.1", self.front.server_port), timeout=10)
+        try:
+            s.sendall(request_line + b"\r\nHost: hooks.example.com\r\nContent-Length: 0\r\n\r\n")
+            data = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            return int(data.split(b" ", 2)[1])
+        finally:
+            s.close()
+
+    def proxy_rows(self, n: int | None = None):
+        """The proxied-request records. The gate writes a record right AFTER the answer's last byte (its duration
+        includes the answer), so a caller that has its answer can be ahead of it: wait for the `n` expected."""
+        rows = []
+        for _ in range(200):
+            rows = [r for r in self.rows() if r["source"] == "proxy"]
+            if n is None or len(rows) >= n:
+                break
+            time.sleep(0.025)
+        return rows
+
+    # the allowlist
+
+    def test_exact_route_is_proxied_and_answered_with_the_receivers_answer(self):
+        code, hdrs, body = self.call("GET", "/control/api/version?pretty=1&x=%2F")
+        self.assertEqual((code, body), (200, b'{"version":"1.2.3"}'))
+        method, path, _, _ = Upstream.seen[0]
+        self.assertEqual((method, path), ("GET", "/api/version?pretty=1&x=%2F"))
+        self.assertEqual(ConnectProxy.tunnels, [f"localhost:{self.up.server_port}"])
+
+    def test_prefix_route_streams_the_body_byte_for_byte(self):
+        body = bytes(range(256)) * 4096 + b"tail"   # 1 MiB + 4
+        code, _, answer = self.call("PUT", "/control/api/builds/seeds/blobs/sha256:abc", body,
+                                    {"Content-Type": "application/octet-stream", "X-Seed-Signature": "sha256=feed"})
+        self.assertEqual((code, answer), (201, hashlib.sha256(body).hexdigest().encode()))
+        self.assertEqual(Upstream.seen[0][3], body)
+
+    def test_prefix_does_not_match_its_parent_or_a_sibling(self):
+        self.assertEqual(self.call("PUT", "/control/api/builds/seeds", b"x")[0], 404)
+        self.assertEqual(self.call("PUT", "/control/api/builds/seedsX/y", b"x")[0], 404)
+        self.assertEqual(self.call("GET", "/control/api/version/extra")[0], 404)
+        self.assertEqual(Upstream.seen, [])
+
+    def test_method_mismatch_and_unlisted_paths_are_404_and_never_reach_the_receiver(self):
+        for m, p in (("POST", "/control/api/version"), ("DELETE", "/control/api/builds/seeds/x"), ("GET", "/control/api/builds/seeds/x"),
+                     ("GET", "/control/admin"), ("GET", "/control/"), ("GET", "/control"), ("PATCH", "/control/health"),
+                     ("GET", "/nope/api/version")):
+            self.assertEqual(self.call(m, p, b"" if m != "GET" else None)[0], 404, (m, p))
+        self.assertEqual(Upstream.seen, [])
+        # `/control` (no '/') and `/nope/…` name no proxy target: the webhook side answers them, unrecorded
+        rows = self.proxy_rows(6)
+        self.assertEqual(len(rows), 6)
+        self.assertTrue(all(r["verdict"] == "refused" for r in rows))
+
+    def test_every_normalisation_attack_is_404_at_the_gate(self):
+        for target in (b"/control/api/version/../../admin", b"/control/api/builds/channels/../../../admin",
+                       b"/control/api/builds/channels/%2e%2e/%2e%2e/admin", b"/control/api/builds/channels/..%2fadmin",
+                       b"/control/api/builds/channels/x%2f..%2f..%2fadmin", b"/control/api/builds/channels//admin",
+                       b"/control/api/builds/channels/..\\..\\admin", b"/control/api/builds/channels/x%00",
+                       b"/control/api/builds/channels/%c0%ae%c0%ae/admin", b"/control/api/builds/channels/%252e%252e/admin",
+                       b"/control/api/builds/channels/..;/admin", b"/%63ontrol/api/version"):
+            self.assertEqual(self.send_raw(b"GET " + target + b" HTTP/1.1"), 404, target)
+        self.assertEqual(self.send_raw(b"GET /control/api/version?" + b"a" * 3000 + b" HTTP/1.1"), 414)
+        self.assertEqual(self.send_raw(b"GET /control/api/version?a=<b> HTTP/1.1"), 400)
+        self.assertEqual(Upstream.seen, [])
+
+    # headers, both directions
+
+    def test_request_headers_pass_through_except_forwarding_hop_by_hop_and_cookie(self):
+        self.call("POST", "/control/api/hooks/Hosting/PlatformBuilds", b'{"a":1}', {
+            "Authorization": "Bearer oidc-token", "X-Signature-256": "sha256=abc", "Content-Type": "application/json",
+            "X-Forwarded-For": "6.6.6.6", "X-Forwarded-Host": "evil.example.com", "X-Forwarded-Proto": "http",
+            "X-Forwarded-Prefix": "/x", "Forwarded": "for=6.6.6.6", "X-Real-IP": "6.6.6.6", "Cookie": "session=1",
+            "Connection": "close, X-Secret-Hop", "X-Secret-Hop": "1", "Keep-Alive": "300", "Proxy-Authorization": "Basic x",
+            "Upgrade": "h2c", "TE": "trailers"})
+        _, _, got, body = Upstream.seen[0]
+        h = {}
+        for k, v in got:
+            h.setdefault(k.lower(), []).append(v)
+        self.assertEqual(body, b'{"a":1}')
+        self.assertEqual(h["authorization"], ["Bearer oidc-token"])
+        self.assertEqual(h["x-signature-256"], ["sha256=abc"])
+        self.assertEqual(h["content-type"], ["application/json"])
+        self.assertEqual(h["x-forwarded-for"], ["127.0.0.1"])       # the socket peer, not the client's claim
+        self.assertEqual(h["x-forwarded-proto"], ["https"])
+        self.assertEqual(h["x-forwarded-host"], ["hooks.example.com"])
+        self.assertEqual(h["host"], [f"localhost:{self.up.server_port}"])
+        for gone in ("x-forwarded-prefix", "forwarded", "x-real-ip", "cookie", "x-secret-hop", "keep-alive",
+                     "proxy-authorization", "upgrade", "te"):
+            self.assertNotIn(gone, h)
+
+    def test_a_trusted_proxys_real_ip_names_the_client_and_an_untrusted_one_is_ignored(self):
+        self.extra = {"trustedProxies": ["127.0.0.0/8"]}
+        self.start()
+        self.call("GET", "/control/api/version", headers={"X-Real-IP": "203.0.113.7", "X-Forwarded-For": "6.6.6.6"})
+        self.call("GET", "/control/api/version", headers={"X-Real-IP": "not an address"})
+        self.extra = {"trustedProxies": ["10.0.0.0/8", "2001:db8::/32"]}
+        self.start()
+        self.call("GET", "/control/api/version", headers={"X-Real-IP": "203.0.113.7"})
+        xff = [dict((k.lower(), v) for k, v in h)["x-forwarded-for"] for _, _, h, _ in Upstream.seen]
+        self.assertEqual(xff, ["203.0.113.7", "127.0.0.1", "127.0.0.1"])
+
+    def test_response_headers_drop_server_cookies_and_hop_by_hop(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.front.server_port, timeout=10)
+        c.request("GET", "/control/api/version")
+        names = [k.lower() for k, _ in c.getresponse().getheaders()]
+        c.close()
+        self.assertFalse([n for n in names if n.startswith("set-cookie")], names)   # every value, not only the first
+        code, h, _ = self.call("GET", "/control/api/version")
+        self.assertEqual(code, 200)
+        self.assertEqual(h["x-request-id"], "kept")
+        self.assertEqual(h["content-type"], "application/json")
+        self.assertEqual(h["content-length"], str(len(b'{"version":"1.2.3"}')))
+        self.assertEqual(h["server"].strip(), "incoming-gate")               # the gate's own banner, never the receiver's
+        for gone in ("set-cookie", "set-cookie2", "keep-alive", "x-hop"):
+            self.assertNotIn(gone, h)
+        self.assertEqual(h["connection"], "close")
+
+    def test_head_carries_the_length_and_no_body(self):
+        code, h, body = self.call("HEAD", "/control/api/version")
+        self.assertEqual((code, body, h.get("content-length")), (200, b"", str(len(b'{"version":"1.2.3"}'))))
+
+    # limits and failures
+
+    def test_request_body_over_the_cap_is_413_and_never_sent(self):
+        self.start(maxBodyBytes=1000)
+        self.assertEqual(self.call("PUT", "/control/api/builds/seeds/x", b"z" * 1001)[0], 413)
+        self.assertEqual(self.call("PUT", "/control/api/builds/seeds/x", b"z" * 1000)[0], 201)
+        self.assertEqual([len(b) for _, _, _, b in Upstream.seen], [1000])
+
+    def test_chunked_request_body_is_411(self):
+        self.assertEqual(self.send_raw(b"PUT /control/api/builds/seeds/x HTTP/1.1\r\nTransfer-Encoding: chunked"), 411)
+
+    def test_response_over_the_cap(self):
+        self.start(maxResponseBytes=Upstream.big)
+        code, _, _ = self.call("GET", "/control/api/big")     # declared length over the cap → 502, nothing relayed
+        self.assertEqual(code, 502)
+        code, _, body = self.call("GET", "/control/api/stream")
+        self.assertEqual(code, 200)                           # undeclared: relayed up to the cap, then cut
+        self.assertLessEqual(len(body), Upstream.big)
+        states = [r["state"] for r in self.proxy_rows(2)]
+        self.assertEqual(states, ["truncated", "truncated"])
+
+    def test_unreachable_receiver_is_502(self):
+        cfg = self.cfg
+        dead = dataclasses.replace(cfg.targets["control"], url="http://127.0.0.1:1")
+        self.gate = gate.Gate(dataclasses.replace(cfg, targets=dict(cfg.targets, control=dead)), self.queue)
+        self.front.RequestHandlerClass = gate.make_public_handler(self.gate)
+        self.assertEqual(self.call("GET", "/control/api/version")[0], 502)
+        self.assertEqual(self.proxy_rows(1)[0]["state"], "unreachable")
+
+    def test_receiver_timeout_is_504(self):
+        self.start(timeoutSeconds=1)
+        self.assertEqual(self.call("GET", "/control/api/slow")[0], 504)
+        self.assertEqual(self.proxy_rows(1)[0]["state"], "timeout")
+
+    def test_hold_answers_503_with_retry_after_and_queues_nothing(self):
+        open(self.hold_file, "w").close()
+        code, h, _ = self.call("PUT", "/control/api/builds/seeds/x", b"abc")
+        self.assertEqual((code, h.get("retry-after")), (503, "30"))
+        self.assertEqual(Upstream.seen, [])
+        self.assertEqual(self.proxy_rows(1)[0]["state"], "held")
+        self.assertEqual(self.queue.counts().get("queued"), None)
+
+    def test_saturation_answers_503_with_retry_after(self):
+        self.start(maxConcurrent=1)
+        first = {}
+        t = threading.Thread(target=lambda: first.setdefault("code", self.call("GET", "/control/api/block")[0]))
+        t.start()
+        for _ in range(100):
+            if self.gate.in_flight()["control"] == 1:
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.gate.in_flight()["control"], 1)
+        code, h, _ = self.call("GET", "/control/api/version")
+        self.assertEqual((code, h.get("retry-after")), (503, "5"))
+        self.assertEqual(gate.status(self.cfg, self.queue, self.gate.hold, self.gate.in_flight())["proxy"]["control"]["inFlight"], 1)
+        Upstream.release.set()
+        t.join(10)
+        self.assertEqual(first["code"], 200)
+        for _ in range(100):    # the slot is released right after the answer's last byte
+            if self.gate.in_flight()["control"] == 0:
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.gate.in_flight()["control"], 0)
+        self.assertEqual(self.call("GET", "/control/api/version")[0], 200)
+
+    # the record
+
+    def test_every_request_is_a_record_without_body_headers_or_query(self):
+        self.call("PUT", "/control/api/builds/seeds/blobs/b1?token=secret-query", b"secret-body", {"Authorization": "Bearer secret-token"})
+        self.call("GET", "/control/admin")
+        rows = self.proxy_rows(2)
+        put, refused = rows[1], rows[0]
+        self.assertEqual((put["event"], put["verdict"], put["state"], put["lastStatus"]), ("PUT /api/builds/seeds/", "proxied", "proxied", 201))
+        self.assertIsInstance(put["durationMs"], float)
+        self.assertEqual((refused["event"], refused["lastStatus"], refused["verdict"]), ("GET (no route)", 404, "refused"))
+        stored = self.queue._x("SELECT headers, body FROM deliveries WHERE source='proxy'").fetchall()
+        self.assertEqual(stored, [(None, None), (None, None)])
+        dump = json.dumps(self.rows()) + repr(self.queue._x("SELECT * FROM deliveries").fetchall())
+        for secret in ("secret-query", "secret-body", "secret-token"):
+            self.assertNotIn(secret, dump)
+        st = gate.status(self.cfg, self.queue, self.gate.hold, self.gate.in_flight())["proxy"]["control"]
+        self.assertEqual((st["byState"], st["byStatus"]), ({"proxied": 1, "refused": 1}, {"2xx": 1, "4xx": 1}))
+        self.assertEqual(st["inFlight"], 0)
+
+    def test_webhook_paths_are_unchanged_beside_a_proxy_target(self):
+        body = b'{"ref":"x"}'
+        code, _, _ = self.call("POST", "/github/builds", body, {"X-GitHub-Event": "push", "X-Hub-Signature-256": sign(body, ORG_SECRET)})
+        self.assertEqual(code, 202)
+        self.assertEqual(self.call("GET", "/github/builds")[0], 404)
+        self.assertEqual(Upstream.seen, [])
+
+    def test_a_queue_from_the_webhook_only_gate_gains_the_duration_column(self):
+        self.queue.close()
+        db = os.path.join(self.dir, "old.db")
+        old = sqlite3.connect(db)
+        old.executescript(gate.SCHEMA.replace(",\n    duration_ms     REAL                -- proxied requests: from the request line to the last byte answered", ""))
+        old.close()
+        self.queue = gate.Queue(db, clock=self.clock)
+        self.queue.record_proxied(target="control", route="GET /api/version", verdict="proxied", state="proxied", status=200, duration_ms=1.0)
+        self.assertEqual(self.queue.recent(1)[0]["durationMs"], 1.0)
 
 
 if __name__ == "__main__":

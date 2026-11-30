@@ -4,6 +4,10 @@
              → :8080 here: verify (HMAC / Graph clientState) → durable queue (SQLite) → 202 at once
              → a worker per target forwards the ORIGINAL body and headers over the private network
 
+    machine calls → their own Ingress (/<proxy target>/…; that target's source ranges; its body limit)
+             → :8080 here: an explicit {method, path} allowlist → proxied SYNCHRONOUSLY over the private network
+               to the target's upstream; the receiver authenticates (HMAC / OIDC), the gate only narrows
+
 Python standard library only (the image stays small and has nothing to patch but the interpreter).
 
 🚨 Never log a secret, a signature or a body. Log lines carry the source, target, event kind, delivery id,
@@ -15,6 +19,7 @@ from __future__ import annotations
 import hmac
 import hashlib
 import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -33,7 +38,10 @@ LOG = logging.getLogger("incoming-gate")
 
 MAX_BODY = 25 * 1024 * 1024  # GitHub's own payload cap (25 MiB)
 TARGET_NAME = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
-SOURCES = ("github", "graph")
+SOURCES = ("github", "graph")              # the webhook sources: each is a path prefix (/github/, /graph/)
+PROXY = "proxy"                            # a synchronous machine-call target, served at /<target name>/…
+ALL_SOURCES = SOURCES + (PROXY,)
+DNS_NAME = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+$")
 
 # What a GitHub delivery carries to the receiver, unchanged. The receiver keeps its own HMAC check, so the
 # signature headers travel with the body they sign; the gate re-signs nothing.
@@ -50,9 +58,32 @@ GITHUB_FORWARD_HEADERS = (
 )
 GRAPH_FORWARD_HEADERS = ("Content-Type", "User-Agent")
 
+# ── The proxy's limits and header rules ──
+PROXY_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
+PROXY_MAX_BODY = 32 * 1024 * 1024          # seed blobs are PUT through it
+PROXY_MAX_RESPONSE = 32 * 1024 * 1024
+PROXY_TIMEOUT = 120.0
+PROXY_MAX_CONCURRENT = 32                  # per target; one more is answered 503 + Retry-After
+MAX_REQUEST_TARGET = 2048                  # a longer path + query is 414
+CHUNK = 64 * 1024
+# RFC 7230 §6.1 hop-by-hop headers (plus the legacy Proxy-Connection), never forwarded in either direction.
+HOP_BY_HOP = frozenset({"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te",
+                        "trailer", "trailers", "transfer-encoding", "upgrade"})
+# Never sent upstream: what the gate sets itself (Host, Content-Length, X-Forwarded-*), what only a browser sends
+# (Cookie), and Expect (the gate has already read the request line; the body follows).
+STRIP_REQUEST = HOP_BY_HOP | {"host", "content-length", "expect", "cookie", "forwarded", "x-real-ip"}
+# Never returned to the caller: the receiver's Server banner, any cookie, and what the gate sets itself.
+STRIP_RESPONSE = HOP_BY_HOP | {"server", "content-length", "date"}
+# A raw path may hold only RFC 3986 path characters; a query only query characters. Everything else (a backslash,
+# a space, a NUL, a raw non-ASCII byte, a '#') is refused before anything is matched.
+RAW_PATH = re.compile(r"^/[A-Za-z0-9\-._~!$&'()*+,;=:@/%]*$")
+RAW_QUERY = re.compile(r"^[A-Za-z0-9\-._~!$&'()*+,;=:@/?%]*$")
+
 # Delivery states. `queued` is the only one the worker reads; every other one is terminal until an operator
 # re-queues it (`incoming-gate redeliver`).
 QUEUED, DELIVERED, FAILED, LOST, IGNORED, REFUSED = "queued", "delivered", "failed", "lost", "ignored", "refused"
+# Proxied-request states (records only, never queued): the receiver answered (any status) | the gate answered.
+PROXIED, HELD, SATURATED, UNREACHABLE, TIMEOUT, TRUNCATED = "proxied", "held", "saturated", "unreachable", "timeout", "truncated"
 
 
 class ConfigError(Exception):
@@ -69,6 +100,12 @@ class Target:
     events: tuple[str, ...] = ()             # github: admitted X-GitHub-Event kinds (ping is always admitted)
     repositories: tuple[str, ...] = ()       # github: admitted repository.full_name (empty = any), lower-case
     insecure_skip_verify: bool = False       # the receiver's certificate is not verified (WireGuard authenticates the peer)
+    # proxy only (`url` is then the upstream's base, https://<host>[:port])
+    routes: tuple["Route", ...] = ()         # the allowlist: anything else is 404 at the gate
+    max_body_bytes: int = PROXY_MAX_BODY
+    max_response_bytes: int = PROXY_MAX_RESPONSE
+    timeout_seconds: float = PROXY_TIMEOUT
+    max_concurrent: int = PROXY_MAX_CONCURRENT
 
     @property
     def host_port(self) -> tuple[str, int, str]:
@@ -77,6 +114,25 @@ class Target:
         if u.query:
             path += "?" + u.query
         return u.hostname or "", u.port or (443 if u.scheme == "https" else 80), path
+
+
+@dataclass(frozen=True)
+class Route:
+    """One allowlisted machine call: an exact path, or a prefix when the path ends in '/'."""
+    method: str
+    path: str
+
+    @property
+    def prefix(self) -> bool:
+        return self.path.endswith("/")
+
+    def matches(self, method: str, path: str) -> bool:
+        if method != self.method:
+            return False
+        return path.startswith(self.path) if self.prefix else path == self.path
+
+    def __str__(self) -> str:
+        return f"{self.method} {self.path}"
 
 
 @dataclass(frozen=True)
@@ -97,6 +153,9 @@ class Config:
     public_port: int = 8080
     admin_port: int = 8081
     admin_bind: str = "0.0.0.0"
+    public_host: str = ""                    # the gate's public name: X-Forwarded-Host on every proxied request
+    # Peers whose X-Real-IP names the real client (the public ingress controller). Any other peer IS the client.
+    trusted_proxies: tuple = ()
 
 
 def _need(cond: bool, msg: str) -> None:
@@ -118,7 +177,10 @@ def load_config(path: str) -> Config:
         _need(bool(TARGET_NAME.match(name)), f"target name {name!r} is not a lower-case DNS label")
         _need(name not in targets, f"target {name!r} is declared twice")
         source = str(t.get("source", ""))
-        _need(source in SOURCES, f"target {name!r}: source {source!r} is not one of {SOURCES}")
+        _need(source in ALL_SOURCES, f"target {name!r}: source {source!r} is not one of {ALL_SOURCES}")
+        if source == PROXY:
+            targets[name] = _proxy_target(name, t)
+            continue
         url = str(t.get("url", ""))
         u = urllib.parse.urlsplit(url)
         _need(u.scheme == "https" and bool(u.hostname), f"target {name!r}: url {url!r} must be https://<host>[:port]/<path>")
@@ -162,11 +224,94 @@ def load_config(path: str) -> Config:
         public_port=int(raw.get("publicPort", 8080)),
         admin_port=int(raw.get("adminPort", 8081)),
         admin_bind=str(raw.get("adminBind") or "0.0.0.0"),
+        public_host=str(raw.get("publicHost") or ""),
+        trusted_proxies=tuple(_network(c) for c in (raw.get("trustedProxies") or [])),
     )
+    if any(t.source == PROXY for t in targets.values()):
+        _need(bool(DNS_NAME.match(cfg.public_host)), f"publicHost {cfg.public_host!r} must be the gate's public DNS name (proxy targets send it as X-Forwarded-Host)")
     _need(cfg.record_retention_seconds >= cfg.retention_seconds, "queue.recordRetentionDays is shorter than queue.retentionDays")
     if cfg.proxy:
         _need(bool(re.match(r"^[A-Za-z0-9.-]+:[0-9]{1,5}$", cfg.proxy)), f"proxy {cfg.proxy!r} is not host:port")
     return cfg
+
+
+def _network(cidr) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
+    try:
+        return ipaddress.ip_network(str(cidr), strict=True)
+    except ValueError as e:
+        raise ConfigError(f"trustedProxies entry {cidr!r} is not a CIDR: {e}") from None
+
+
+def _proxy_target(name: str, t: dict) -> Target:
+    """A synchronous machine-call target. Refused: a name that is a webhook prefix, a non-https upstream or one
+    with a path/query, no routes, a route whose method or path is not one the matcher can hold exactly."""
+    _need(name not in SOURCES, f"target {name!r}: a proxy target cannot be named like the webhook prefix /{name}/")
+    upstream = str(t.get("upstream", ""))
+    u = urllib.parse.urlsplit(upstream)
+    _need(u.scheme == "https" and bool(u.hostname) and u.path in ("", "/") and not u.query and not u.fragment
+          and u.username is None, f"target {name!r}: upstream {upstream!r} must be https://<host>[:port] (no path)")
+    routes = []
+    items = t.get("routes") or []
+    _need(isinstance(items, list) and items, f"target {name!r}: no routes — a proxy target admits only an explicit allowlist")
+    for r in items:
+        _need(isinstance(r, dict), f"target {name!r}: route {r!r} is not {{method, path}}")
+        method, path = str(r.get("method", "")), str(r.get("path", ""))
+        _need(method in PROXY_METHODS, f"target {name!r}: route method {method!r} is not one of {PROXY_METHODS}")
+        _need(path.startswith("/"), f"target {name!r}: route path {path!r} must start with '/'")
+        _need(path != "/", f"target {name!r}: route {method} / admits every path — name the paths")
+        _need(normalise_path(path) == path and "%" not in path,
+              f"target {name!r}: route path {path!r} is not a normalised path (no '..', '.', '//', '%', '\\')")
+        routes.append(Route(method, path))
+
+    def positive(key, default, cast):
+        v = t.get(key, default)
+        whole = (isinstance(v, int) and not isinstance(v, bool)) or (isinstance(v, float) and v.is_integer())
+        _need(whole and v > 0, f"target {name!r}: {key} {v!r} must be a positive whole number")
+        return cast(v)
+
+    return Target(
+        name=name,
+        source=PROXY,
+        url=f"https://{u.netloc}",
+        insecure_skip_verify=bool(t.get("insecureSkipVerify", False)),
+        routes=tuple(routes),
+        max_body_bytes=positive("maxBodyBytes", PROXY_MAX_BODY, int),
+        max_response_bytes=positive("maxResponseBytes", PROXY_MAX_RESPONSE, int),
+        timeout_seconds=positive("timeoutSeconds", PROXY_TIMEOUT, float),
+        max_concurrent=positive("maxConcurrent", PROXY_MAX_CONCURRENT, int),
+    )
+
+
+def normalise_path(raw: str) -> str | None:
+    """The DECODED path a route is matched against, or None when the raw path could be read two ways.
+
+    Refused before anything is matched, so no route can be escaped into another: anything outside RFC 3986's path
+    characters (a backslash, a NUL, a space, a raw non-ASCII byte); a malformed escape; an escape that encodes a
+    character with structure ('/', '\\', '.', '%' — so neither %2f nor %2e%2e nor a double-encoded %252e survive)
+    or a control character; an escape sequence that is not strict UTF-8 (overlong forms such as %c0%ae); an empty
+    segment ('//'); a '.' or '..' segment (also as '..;x'). A trailing '/' is kept (a prefix is matched with it)."""
+    if not RAW_PATH.match(raw):
+        return None
+    i = raw.find("%")
+    while i != -1:
+        pair = raw[i + 1:i + 3]
+        if len(pair) != 2 or not all(c in "0123456789abcdefABCDEF" for c in pair):
+            return None
+        b = int(pair, 16)
+        if b < 0x20 or b == 0x7F or chr(b) in "/\\.%":
+            return None
+        i = raw.find("%", i + 3)
+    try:
+        decoded = urllib.parse.unquote_to_bytes(raw).decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None
+    segments = decoded.split("/")[1:]
+    for k, seg in enumerate(segments):
+        if seg == "" and k != len(segments) - 1:
+            return None
+        if seg.split(";", 1)[0] in (".", ".."):
+            return None
+    return decoded
 
 
 def read_secret(path: str) -> bytes:
@@ -261,7 +406,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
     last_error      TEXT NOT NULL DEFAULT '',
     last_status     INTEGER,
     headers         TEXT,               -- JSON [[name, value], ...] of the forwarded headers
-    body            BLOB                -- dropped once the delivery leaves the retention window
+    body            BLOB,               -- dropped once the delivery leaves the retention window
+    duration_ms     REAL                -- proxied requests: from the request line to the last byte answered
 );
 CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(state, target, next_attempt_at);
 CREATE INDEX IF NOT EXISTS deliveries_received ON deliveries(received_at);
@@ -283,6 +429,9 @@ class Queue:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=FULL")
         self._db.executescript(SCHEMA)
+        # a queue written by the webhook-only gate has no duration column yet
+        if "duration_ms" not in {r[1] for r in self._db.execute("PRAGMA table_info(deliveries)").fetchall()}:
+            self._db.execute("ALTER TABLE deliveries ADD COLUMN duration_ms REAL")
 
     def close(self) -> None:
         with self._lock:
@@ -303,6 +452,29 @@ class Queue:
              sqlite3.Binary(body) if body is not None else None),
         )
         return int(cur.lastrowid)
+
+    def record_proxied(self, *, target: str, route: str, verdict: str, state: str, status: int, duration_ms: float,
+                       reason: str = "") -> int:
+        """A proxied request's record: method + route, verdict, state, the status answered and the duration.
+        Never its body, its headers or its query (a token may travel in any of them)."""
+        now = self.clock()
+        cur = self._x(
+            "INSERT INTO deliveries(source,target,event,delivery_id,received_at,verdict,state,reason,last_status,duration_ms,attempts)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,1)",
+            (PROXY, target, route[:300], "", now, verdict, state, reason[:300], status, round(duration_ms, 1)),
+        )
+        return int(cur.lastrowid)
+
+    def proxy_counts(self) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        for target, state, status, n in self._x(
+                "SELECT target, state, last_status, COUNT(*) FROM deliveries WHERE source=? GROUP BY target, state, last_status",
+                (PROXY,)).fetchall():
+            t = out.setdefault(target, {"byState": {}, "byStatus": {}})
+            t["byState"][state] = t["byState"].get(state, 0) + n
+            key = f"{status // 100}xx" if isinstance(status, int) else "none"
+            t["byStatus"][key] = t["byStatus"].get(key, 0) + n
+        return out
 
     def next_due(self, target: str):
         row = self._x(
@@ -376,9 +548,9 @@ class Queue:
 
     def recent(self, limit: int = 50) -> list[dict]:
         rows = self._x("SELECT id, source, target, event, delivery_id, received_at, verdict, state, reason, attempts,"
-                       " delivered_at, last_status, last_error FROM deliveries ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+                       " delivered_at, last_status, last_error, duration_ms FROM deliveries ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         keys = ("id", "source", "target", "event", "deliveryId", "receivedAt", "verdict", "state", "reason", "attempts",
-                "deliveredAt", "lastStatus", "lastError")
+                "deliveredAt", "lastStatus", "lastError", "durationMs")
         return [dict(zip(keys, r)) for r in rows]
 
 
@@ -449,21 +621,27 @@ class Forwarder:
             ctx.verify_mode = ssl.CERT_NONE
         return ctx
 
-    def send(self, target: Target, headers: list[list[str]], body: bytes) -> Outcome:
-        host, port, path = target.host_port
+    def connection(self, target: Target, timeout: float) -> http.client.HTTPConnection:
+        """A connection to the target's receiver: through the network's CONNECT proxy when one is configured, TLS
+        (and SNI) to the receiver itself. Nothing is sent until the first request goes out."""
+        host, port, _ = target.host_port
         ctx = self._context(target)
         # load_config admits https:// only; the plain-HTTP branch exists for the in-image unit tests, which have
         # no certificate tooling (the e2e test proves the TLS path against a real receiver).
         tls = urllib.parse.urlsplit(target.url).scheme == "https"
+        if self.cfg.proxy:
+            phost, pport = self.cfg.proxy.rsplit(":", 1)
+            conn = (http.client.HTTPSConnection(phost, int(pport), timeout=timeout, context=ctx) if tls
+                    else http.client.HTTPConnection(phost, int(pport), timeout=timeout))
+            conn.set_tunnel(host, port)   # CONNECT through the network's proxy; TLS (and SNI) to the receiver
+            return conn
+        return (http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx) if tls
+                else http.client.HTTPConnection(host, port, timeout=timeout))
+
+    def send(self, target: Target, headers: list[list[str]], body: bytes) -> Outcome:
+        _, _, path = target.host_port
         try:
-            if self.cfg.proxy:
-                phost, pport = self.cfg.proxy.rsplit(":", 1)
-                conn = (http.client.HTTPSConnection(phost, int(pport), timeout=self.cfg.forward_timeout, context=ctx) if tls
-                        else http.client.HTTPConnection(phost, int(pport), timeout=self.cfg.forward_timeout))
-                conn.set_tunnel(host, port)   # CONNECT through the network's proxy; TLS (and SNI) to the receiver
-            else:
-                conn = (http.client.HTTPSConnection(host, port, timeout=self.cfg.forward_timeout, context=ctx) if tls
-                        else http.client.HTTPConnection(host, port, timeout=self.cfg.forward_timeout))
+            conn = self.connection(target, self.cfg.forward_timeout)
             try:
                 conn.putrequest("POST", path, skip_accept_encoding=True)
                 for name, value in headers:
@@ -528,7 +706,7 @@ class Worker(threading.Thread):
 # ── Status and the loud hold ──────────────────────────────────────────────────────────────────────────────
 
 
-def status(cfg: Config, queue: Queue, hold: Hold) -> dict:
+def status(cfg: Config, queue: Queue, hold: Hold, in_flight=None) -> dict:
     now = queue.clock()
     on = hold.on()
     since = hold.since()
@@ -548,8 +726,16 @@ def status(cfg: Config, queue: Queue, hold: Hold) -> dict:
         "oldestUndeliveredAgeSeconds": round(now - oldest, 1) if oldest is not None else None,
         "hold": {"on": on, "sinceAgeSeconds": round(now - since, 1) if on and since is not None else None},
         "targets": {n: {"source": t.source, "url": t.url} for n, t in cfg.targets.items()},
+        "proxy": _proxy_status(cfg, queue, in_flight or {}),
         "alerts": alerts,
     }
+
+
+def _proxy_status(cfg: Config, queue: Queue, in_flight: dict) -> dict:
+    counts = queue.proxy_counts()
+    return {n: {"upstream": t.url, "routes": [str(r) for r in t.routes], "inFlight": in_flight.get(n, 0),
+                "maxConcurrent": t.max_concurrent, **counts.get(n, {"byState": {}, "byStatus": {}})}
+            for n, t in cfg.targets.items() if t.source == PROXY}
 
 
 def check_alerts(cfg: Config, queue: Queue, hold: Hold) -> list[dict]:
@@ -568,10 +754,225 @@ def check_alerts(cfg: Config, queue: Queue, hold: Hold) -> list[dict]:
 # ── HTTP ──────────────────────────────────────────────────────────────────────────────────────────────────
 
 
+def client_address(cfg: Config, peer: str, headers) -> str:
+    """The address X-Forwarded-For names: the SOCKET peer — unless that peer is a trusted proxy (the public ingress
+    controller, `trustedProxies`), whose own X-Real-IP then names the client. A header from any other peer is the
+    client's own claim and is ignored."""
+    try:
+        ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    if any(ip.version == n.version and ip in n for n in cfg.trusted_proxies):
+        try:
+            return str(ipaddress.ip_address((headers.get("X-Real-IP") or "").strip()))
+        except ValueError:
+            pass
+    return str(ip)
+
+
+def _connection_tokens(headers) -> set[str]:
+    return {t.strip().lower() for v in (headers.get_all("Connection") or []) for t in str(v).split(",") if t.strip()}
+
+
+def proxy_request_headers(headers, client_ip: str, public_host: str) -> list[tuple[str, str]]:
+    """Everything the caller sent, unchanged (an HMAC signature, `Authorization: Bearer <OIDC>`, the content type)
+    — except hop-by-hop headers and those named in Connection, Host, Content-Length, Expect, Cookie, and every
+    forwarding header the CLIENT claimed (X-Forwarded-*, Forwarded, X-Real-IP), which the gate sets itself."""
+    named = _connection_tokens(headers)
+    out = [(k, v) for k, v in headers.items()
+           if k.lower() not in STRIP_REQUEST and k.lower() not in named and not k.lower().startswith("x-forwarded-")]
+    out += [("X-Forwarded-For", client_ip), ("X-Forwarded-Proto", "https"), ("X-Forwarded-Host", public_host)]
+    return out
+
+
+def proxy_response_headers(headers: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The receiver's answer headers, minus hop-by-hop ones (and those its Connection names), Server, Date and
+    Content-Length (the gate sets those itself) and anything named Set-Cookie."""
+    named = {t.strip().lower() for k, v in headers if k.lower() == "connection" for t in v.split(",") if t.strip()}
+    return [(k, v) for k, v in headers
+            if k.lower() not in STRIP_RESPONSE and k.lower() not in named and not k.lower().startswith("set-cookie")]
+
+
+def answer(h, code: int, body: bytes, extra=(), ctype: str = "text/plain") -> None:
+    h.send_response(code)
+    h.send_header("Content-Type", ctype)
+    h.send_header("X-Content-Type-Options", "nosniff")
+    for k, v in extra:
+        h.send_header(k, v)
+    h.send_header("Content-Length", str(len(body)))
+    h.send_header("Connection", "close")
+    h.end_headers()
+    h.wfile.write(body)
+    h.close_connection = True
+
+
+class _CallerGone(Exception):
+    pass
+
+
 class Gate:
-    def __init__(self, cfg: Config, queue: Queue):
+    def __init__(self, cfg: Config, queue: Queue, forwarder: "Forwarder | None" = None):
         self.cfg, self.queue = cfg, queue
         self.hold = Hold(cfg, queue)
+        self.forwarder = forwarder or Forwarder(cfg)
+        self._slots = {n: threading.BoundedSemaphore(t.max_concurrent) for n, t in cfg.targets.items() if t.source == PROXY}
+        self._flight_lock = threading.Lock()
+        self._in_flight = {n: 0 for n in self._slots}
+
+    def in_flight(self) -> dict[str, int]:
+        with self._flight_lock:
+            return dict(self._in_flight)
+
+    # ── Proxy targets ──
+
+    def proxy_target_for(self, raw_target: str) -> Target | None:
+        """The proxy target whose prefix the RAW request target names exactly (`/<name>/…`), else None."""
+        seg = raw_target.split("?", 1)[0].split("/")
+        if len(seg) >= 3 and seg[0] == "":
+            t = self.cfg.targets.get(seg[1])
+            if t is not None and t.source == PROXY:
+                return t
+        return None
+
+    def proxy(self, h, method: str, target: Target) -> None:
+        """Proxy ONE allowlisted request synchronously and answer the caller with the receiver's answer.
+
+        `h` is the request handler (path, headers, rfile, client_address, and the response methods). The gate
+        verifies no signature here — the receiver authenticates every route — it only narrows: the route, the
+        size, the time, the concurrency, the hold. Every request is a record (method + route, status, duration)."""
+        t0 = time.monotonic()
+        label = f"{method} (no route)"
+
+        def record(verdict: str, state: str, code: int, reason: str = "") -> None:
+            ms = (time.monotonic() - t0) * 1000
+            self.queue.record_proxied(target=target.name, route=label, verdict=verdict, state=state, status=code,
+                                      duration_ms=ms, reason=reason)
+            log = LOG.info if state == PROXIED else LOG.warning
+            log("proxy %s %s → %s %s %.0fms%s", target.name, label, code, state, ms, f": {reason}" if reason else "")
+
+        def refuse(code: int, reason: str, state: str = REFUSED, extra=(), drain: int = 0) -> None:
+            if drain:
+                _drain(h.rfile, drain)
+            msg = {404: b"not found\n", 503: b"unavailable\n"}.get(code, b"refused\n")
+            answer(h, code, msg, extra)
+            record("refused", state, code, reason)
+
+        raw = h.path
+        if len(raw) > MAX_REQUEST_TARGET:
+            return refuse(414, "request target too long")
+        raw_path, has_query, raw_query = raw.partition("?")
+        decoded = normalise_path(raw_path)
+        if decoded is None:
+            return refuse(404, "path not normalised")
+        if has_query and not RAW_QUERY.match(raw_query):
+            return refuse(400, "query not well formed")
+        rest_raw, rest = raw_path[len(target.name) + 1:], decoded[len(target.name) + 1:]
+        route = next((r for r in target.routes if r.matches(method, rest)), None)
+        if route is None:
+            return refuse(404, "no route")
+        label = str(route)
+
+        lengths = h.headers.get_all("Content-Length") or []
+        te = (h.headers.get("Transfer-Encoding") or "").strip().lower()
+        if te not in ("", "identity"):
+            return refuse(411, "chunked request body (send Content-Length)")
+        if len(set(lengths)) > 1 or (lengths and not str(lengths[0]).strip().isdigit()):
+            return refuse(400, "Content-Length not one number")
+        length = int(lengths[0]) if lengths else 0
+        if length > target.max_body_bytes:
+            return refuse(413, f"body {length} bytes over {target.max_body_bytes}")
+        if self.hold.on():
+            return refuse(503, "hold on", HELD, [("Retry-After", "30")], drain=length)
+        slot = self._slots[target.name]
+        if not slot.acquire(blocking=False):
+            return refuse(503, f"{target.max_concurrent} requests in flight", SATURATED, [("Retry-After", "5")], drain=length)
+        with self._flight_lock:
+            self._in_flight[target.name] += 1
+        try:
+            self._proxy(h, method, target, rest_raw + (("?" + raw_query) if has_query else ""), length,
+                        bool(lengths) or method in ("POST", "PUT", "PATCH"), t0, record)
+        finally:
+            with self._flight_lock:
+                self._in_flight[target.name] -= 1
+            slot.release()
+
+    def _proxy(self, h, method, target, upstream_target, length, send_length, t0, record) -> None:
+        deadline = t0 + target.timeout_seconds
+        host, port, _ = target.host_port
+        default_port = 443 if urllib.parse.urlsplit(target.url).scheme == "https" else 80
+        fwd = proxy_request_headers(h.headers, client_address(self.cfg, h.client_address[0], h.headers), self.cfg.public_host)
+        conn = self.forwarder.connection(target, target.timeout_seconds)
+        try:
+            try:
+                conn.putrequest(method, upstream_target, skip_host=True, skip_accept_encoding=True)
+                conn.putheader("Host", host if port == default_port else f"{host}:{port}")
+                for k, v in fwd:
+                    conn.putheader(k, v)
+                if send_length:
+                    conn.putheader("Content-Length", str(length))
+                conn.endheaders()
+                remaining = length
+                while remaining:
+                    try:
+                        chunk = h.rfile.read(min(CHUNK, remaining))
+                    except OSError as e:
+                        raise _CallerGone(type(e).__name__) from None
+                    if not chunk:
+                        raise _CallerGone("body shorter than its Content-Length")
+                    conn.send(chunk)
+                    remaining -= len(chunk)
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("request timeout")
+                resp = conn.getresponse()
+            except _CallerGone as e:
+                return record("refused", REFUSED, 400, f"caller's body incomplete: {e}")
+            except TimeoutError:
+                answer(h, 504, b"receiver timed out\n")
+                return record("proxied", TIMEOUT, 504, f"no answer within {target.timeout_seconds:.0f}s")
+            except (OSError, http.client.HTTPException) as e:
+                answer(h, 502, b"receiver unreachable\n")
+                return record("proxied", UNREACHABLE, 502, f"{type(e).__name__}: {e}"[:300])
+
+            status = resp.status
+            declared = resp.getheader("Content-Length")
+            n_declared = int(declared) if declared and declared.strip().isdigit() else None
+            if n_declared is not None and n_declared > target.max_response_bytes:
+                answer(h, 502, b"receiver's answer too large\n")
+                return record("proxied", TRUNCATED, 502, f"answer {n_declared} bytes over {target.max_response_bytes}")
+            no_body = method == "HEAD" or status in (204, 304) or 100 <= status < 200
+            try:
+                h.send_response(status, resp.reason)
+                for k, v in proxy_response_headers(resp.getheaders()):
+                    h.send_header(k, v)
+                if n_declared is not None and (method == "HEAD" or not no_body):
+                    h.send_header("Content-Length", str(n_declared))
+                h.send_header("Connection", "close")   # an answer without a length ends when the connection does
+                h.end_headers()
+                h.close_connection = True
+                total = 0
+                while not no_body:
+                    try:
+                        chunk = resp.read(CHUNK)
+                    except TimeoutError:
+                        return record("proxied", TRUNCATED, status, "receiver stalled mid-answer; connection cut")
+                    except (OSError, http.client.HTTPException) as e:
+                        return record("proxied", TRUNCATED, status, f"receiver's answer cut: {type(e).__name__}")
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > target.max_response_bytes:
+                        return record("proxied", TRUNCATED, status, f"answer over {target.max_response_bytes} bytes; connection cut")
+                    h.wfile.write(chunk)
+                    if time.monotonic() > deadline:
+                        return record("proxied", TRUNCATED, status, "request timeout mid-answer; connection cut")
+                h.wfile.flush()
+            except OSError as e:
+                return record("proxied", PROXIED, status, f"caller went away: {type(e).__name__}")
+            return record("proxied", PROXIED, status)
+        finally:
+            conn.close()
+
+    # ── Webhook targets ──
 
     def handle_post(self, path: str, query: str, headers, read_body) -> tuple[int, str, bytes]:
         """Returns (status, content type, body). `read_body(limit)` reads the request body or raises ValueError."""
@@ -638,6 +1039,18 @@ class Gate:
         return 202, "text/plain", b"accepted\n"
 
 
+def _drain(rfile, n: int) -> None:
+    """Read (and drop) a body the gate refuses, so the caller reads the answer instead of a reset connection."""
+    try:
+        while n > 0:
+            chunk = rfile.read(min(CHUNK, n))
+            if not chunk:
+                return
+            n -= len(chunk)
+    except OSError:
+        pass
+
+
 def _reader(rfile, headers):
     def read(limit: int) -> bytes:
         if (headers.get("Transfer-Encoding") or "").lower() not in ("", "identity"):
@@ -674,7 +1087,24 @@ def make_public_handler(gate: Gate):
             self.wfile.write(body)
             self.close_connection = True
 
+        def _proxied(self, method: str) -> bool:
+            target = gate.proxy_target_for(self.path)
+            if target is None:
+                return False
+            try:
+                gate.proxy(self, method, target)
+            except Exception:
+                LOG.exception("unexpected error proxying a request to %s", target.name)
+                try:
+                    self._answer(500, "text/plain", b"error\n")
+                except OSError:
+                    pass
+            self.close_connection = True
+            return True
+
         def do_POST(self):
+            if self._proxied("POST"):
+                return
             u = urllib.parse.urlsplit(self.path)
             try:
                 code, ctype, body = gate.handle_post(u.path, u.query, self.headers, _reader(self.rfile, self.headers))
@@ -683,15 +1113,21 @@ def make_public_handler(gate: Gate):
                 code, ctype, body = 500, "text/plain", b"error\n"
             self._answer(code, ctype, body)
 
-        def _not_found(self):
-            self._answer(404, "text/plain", b"not found\n")
+        def _other(method):
+            def handle(self):
+                if not self._proxied(method):
+                    self._answer(404, "text/plain", b"not found\n")
+            return handle
 
-        do_GET = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _not_found
+        do_GET, do_PUT, do_DELETE, do_PATCH, do_HEAD = _other("GET"), _other("PUT"), _other("DELETE"), _other("PATCH"), _other("HEAD")
+
+        def do_OPTIONS(self):
+            self._answer(404, "text/plain", b"not found\n")
 
     return Public
 
 
-def make_admin_handler(cfg: Config, queue: Queue, hold: Hold):
+def make_admin_handler(cfg: Config, queue: Queue, hold: Hold, in_flight=lambda: {}):
     class Admin(BaseHTTPRequestHandler):
         server_version = "incoming-gate-admin"
         sys_version = ""
@@ -717,7 +1153,7 @@ def make_admin_handler(cfg: Config, queue: Queue, hold: Hold):
                 except Exception as e:
                     self._json(503, {"ok": False, "error": type(e).__name__})
             elif p == "/status":
-                doc = status(cfg, queue, hold)
+                doc = status(cfg, queue, hold, in_flight())
                 doc["recent"] = queue.recent(50)
                 self._json(200, doc)
             else:
@@ -728,11 +1164,12 @@ def make_admin_handler(cfg: Config, queue: Queue, hold: Hold):
 
 def serve(cfg: Config) -> None:
     queue = Queue(cfg.db_path)
-    gate = Gate(cfg, queue)
+    gate = Gate(cfg, queue, Forwarder(cfg))
     stop = threading.Event()
     fwd = Forwarder(cfg)
     for t in cfg.targets.values():
-        Worker(cfg, queue, gate.hold, t, fwd, stop).start()
+        if t.source != PROXY:   # a proxied request is answered synchronously; nothing of it is queued
+            Worker(cfg, queue, gate.hold, t, fwd, stop).start()
 
     def monitor():
         while not stop.wait(60):
@@ -743,7 +1180,7 @@ def serve(cfg: Config) -> None:
 
     threading.Thread(target=monitor, name="monitor", daemon=True).start()
     public = ThreadingHTTPServer(("0.0.0.0", cfg.public_port), make_public_handler(gate))
-    admin = ThreadingHTTPServer((cfg.admin_bind, cfg.admin_port), make_admin_handler(cfg, queue, gate.hold))
+    admin = ThreadingHTTPServer((cfg.admin_bind, cfg.admin_port), make_admin_handler(cfg, queue, gate.hold, gate.in_flight))
     public.daemon_threads = admin.daemon_threads = True
     threading.Thread(target=admin.serve_forever, name="admin", daemon=True).start()
     check_alerts(cfg, queue, gate.hold)

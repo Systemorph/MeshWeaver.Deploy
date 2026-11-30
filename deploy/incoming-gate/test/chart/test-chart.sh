@@ -5,6 +5,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 c="$here/../../helm"
 v="$here/ci-values.yaml"
+pv="$here/proxy-values.yaml"
 err() { echo "::error::$*"; exit 1; }
 
 off=$(helm template ig "$c")
@@ -87,11 +88,59 @@ grep -q 'secretName: hooks-tls' <<<"$out" || err "the supplied TLS secret is not
 out=$(helm template ig "$c" -f "$v" --set receiverCa.configMap=receiver-ca)
 grep -q '"caFile": "/etc/incoming-gate-ca/ca.crt"' <<<"$out" || err "receiverCa does not reach the config"
 grep -q 'name: receiver-ca' <<<"$out" || err "receiverCa is not mounted"
+grep -q 'meshweaver.io/receiver-ca-ref: "receiver-ca/ca.crt"' <<<"$out" || err "the pod does not name the receiver CA ConfigMap it trusts"
+grep -q 'checksum/receiver-ca' <<<"$out" && err "a NAME hash is labelled as a content checksum of the receiver CA"
 helm template ig "$c" -f "$v" | grep -q caFile && err "a caFile is configured without receiverCa"
 # Valid ranges of every shape render.
 for r in 140.82.112.0/20 192.30.252.0/22 0.0.0.0/32 255.255.255.255/32 2a0a:a440::/29 2606:50c0::/32 ::1/128 fe80::1:2/64 2001:db8:0:0:0:0:0:1/128; do
   helm template ig "$c" -f "$v" --set "ingress.sourceRanges[0]=$r" >/dev/null 2>&1 || err "the valid range $r is refused"
 done
+# Proxy targets: each its OWN Ingress with its own ranges; the webhook Ingress unchanged; the config the gate reads.
+pkinds=$(helm template ig "$c" -f "$v" -f "$pv" | grep -E '^kind:' | sort | tr '\n' ' ')
+[ "$pkinds" = "kind: ConfigMap kind: Deployment kind: Ingress kind: Ingress kind: Ingress kind: NetworkPolicy kind: PersistentVolumeClaim kind: SecretProviderClass kind: Service " ] \
+  || err "with two proxy targets the chart rendered [$pkinds]"
+out=$(helm template ig "$c" -f "$v" -f "$pv")
+PYTHONPATH="$here/../../app" python3 - "$out" <<'PY'
+import json, os, sys, tempfile, yaml
+import gate
+docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
+ings = {d["metadata"]["name"]: d for d in docs if d["kind"] == "Ingress"}
+main, ctl, run = ings["ig-incoming-gate"], ings["ig-incoming-gate-control"], ings["ig-incoming-gate-runners"]
+paths = lambda i: [p["path"] for p in i["spec"]["rules"][0]["http"]["paths"]]
+assert paths(main) == ["/github/", "/graph/"], paths(main)
+assert main["metadata"]["annotations"]["nginx.ingress.kubernetes.io/whitelist-source-range"] == "192.0.2.0/24,2001:db8::/32"
+assert paths(ctl) == ["/control/"] and paths(run) == ["/runners/"], (paths(ctl), paths(run))
+a, b = ctl["metadata"]["annotations"], run["metadata"]["annotations"]
+assert a["nginx.ingress.kubernetes.io/whitelist-source-range"] == "198.51.100.0/24,2001:db8:1::/48", a
+assert a["nginx.ingress.kubernetes.io/proxy-body-size"] == "33554432" and a["nginx.ingress.kubernetes.io/proxy-read-timeout"] == "125", a
+assert b["meshweaver.io/any-source-reason"].startswith("hosted runners come from all of Azure"), b
+assert "nginx.ingress.kubernetes.io/whitelist-source-range" not in b, b
+assert b["nginx.ingress.kubernetes.io/proxy-body-size"] == "1048576" and b["nginx.ingress.kubernetes.io/proxy-send-timeout"] == "35", b
+for i in (ctl, run):
+    assert "cert-manager.io/cluster-issuer" not in i["metadata"]["annotations"], "a second Ingress claims the certificate"
+    assert i["spec"]["tls"] == main["spec"]["tls"], i["spec"]["tls"]
+    assert i["spec"]["ingressClassName"] == main["spec"]["ingressClassName"]
+cm = next(d for d in docs if d["kind"] == "ConfigMap")
+raw = json.loads(cm["data"]["config.json"])
+assert raw["publicHost"] == "hooks.example.com" and raw["trustedProxies"] == ["10.244.0.0/16"], raw
+# the rendered config is one the SHIPPED gate accepts (secret paths pointed at stand-in files)
+d = tempfile.mkdtemp()
+for t in raw["targets"]:
+    t["secretFiles"] = [open(os.path.join(d, os.path.basename(f)), "w").name for f in t.get("secretFiles", [])]
+    if "clientStateFile" in t:
+        t["clientStateFile"] = open(os.path.join(d, "cs"), "w").name
+raw["dbPath"] = os.path.join(d, "q.db")
+json.dump(raw, open(os.path.join(d, "c.json"), "w"))
+cfg = gate.load_config(os.path.join(d, "c.json"))
+c, r = cfg.targets["control"], cfg.targets["runners"]
+assert (c.url, [str(x) for x in c.routes], c.max_body_bytes, c.timeout_seconds) == (
+    "https://control.net.example.com", ["GET /api/version", "PUT /api/builds/seeds/", "POST /api/hooks/Hosting/PlatformBuilds"], 33554432, 120), c
+assert (r.url, r.max_body_bytes, r.timeout_seconds, r.max_concurrent) == ("https://control.net.example.com:8443", 1048576, 30, 4), r
+spc = next(d for d in docs if d["kind"] == "SecretProviderClass")
+assert "control" not in spc["spec"]["parameters"]["objects"] and "runners" not in spc["spec"]["parameters"]["objects"]
+print("chart: each proxy target its own Ingress (own ranges, own body limit + timeouts, the main certificate); the webhook Ingress unchanged; the gate loads the rendered config")
+PY
+
 # The hold from the values reaches the config.
 helm template ig "$c" -f "$v" --set hold=true | grep -q '"hold": true' || err "hold: true does not reach the config"
 
@@ -110,7 +159,7 @@ refuse "a target url is not https" "must be https://"               -f "$v" --se
 refuse "a target delivers to the gate itself" "own public name"    -f "$v" --set 'targets[0].url=https://hooks.example.com/github/app'
 refuse "a target name is not a DNS label" "is not a lower-case DNS label"        -f "$v" --set 'targets[0].name=Platform_Builds'
 refuse "two targets share a name" "declared twice"                -f "$v" --set 'targets[1].name=platform-builds'
-refuse "a target's source is unknown" "is not github or graph"            -f "$v" --set 'targets[0].source=gitlab'
+refuse "a target's source is unknown" "is not github, graph or proxy"            -f "$v" --set 'targets[0].source=gitlab'
 refuse "a secret is not a vault object name" "is not a vault object name"     -f "$v" --set 'targets[0].secrets[0]=a/b'
 refuse "the image has no digest" "is not an image digest"                 -f "$v" --set image.digest=
 for d in "1.104.4-0000000" "sha256:abc" "latest" "sha256:$(printf 'A%.0s' {1..64})"; do
@@ -136,5 +185,30 @@ refuse "no vault is named" "keyVault.vaultName"                       -f "$v" --
 refuse "the login server is not https" "network.loginServer"           -f "$v" --set network.loginServer=http://hs.example.com
 refuse "no pre-auth key source is named" "EXACTLY ONE"         -f "$v" --set network.authKey.keyVaultObject=
 refuse "two pre-auth key sources are named" "EXACTLY ONE"      -f "$v" --set network.authKey.existingSecret=hs-preauth-incoming-gate
+# proxy targets (targets[3] = control, targets[4] = runners in proxy-values.yaml)
+P=(-f "$v" -f "$pv")
+refuse "a proxy target has no routes" "has no routes"                     "${P[@]}" --set 'targets[3].routes=null'
+refuse "a route has no leading /" "must start with '/'"                   "${P[@]}" --set 'targets[3].routes[0].path=api/version'
+refuse "a route admits every path" "admits every path"                   "${P[@]}" --set 'targets[3].routes[0].path=/'
+for p in /api/../admin /api/./x '/api/..;x' '/api/.;y' /api//x '/api/%2e' '/a\\b' '/a b'; do
+  refuse "the route path '$p' is not normalised" "is not a normalised path" "${P[@]}" --set "targets[3].routes[0].path=$p"
+done
+refuse "a route method is unknown" "is not GET, HEAD"                     "${P[@]}" --set 'targets[3].routes[0].method=get'
+refuse "the upstream is not https" "must be https://"                     "${P[@]}" --set 'targets[3].upstream=http://control.net.example.com'
+refuse "the upstream has a path" "with no path"                           "${P[@]}" --set 'targets[3].upstream=https://control.net.example.com/api'
+refuse "the upstream is the gate itself" "own public name"                "${P[@]}" --set 'targets[3].upstream=https://hooks.example.com'
+refuse "a proxy target is named like a webhook prefix" "webhook prefix"   "${P[@]}" --set 'targets[3].name=github'
+refuse "a proxy target has no ranges" "has no sourceRanges"               "${P[@]}" --set 'targets[3].sourceRanges=null'
+for r in 0.0.0.0/0 ::/0; do
+  refuse "a proxy target admits $r without allowAnySource" "admits the whole internet" "${P[@]}" --set "targets[3].sourceRanges[0]=$r"
+done
+refuse "a proxy range is not a CIDR" "is not a CIDR"                      "${P[@]}" --set 'targets[3].sourceRanges[0]=github'
+refuse "allowAnySource without a reason" "allowAnySource needs a reason"  "${P[@]}" --set 'targets[4].reason='
+refuse "maxBodyBytes is zero" "must be a positive whole number"           "${P[@]}" --set 'targets[4].maxBodyBytes=0'
+refuse "timeoutSeconds is a fraction" "must be a positive whole number"   "${P[@]}" --set 'targets[4].timeoutSeconds=1.5'
+refuse "a controller CIDR is not a CIDR" "ingress.controllerCidrs entry"  "${P[@]}" --set 'ingress.controllerCidrs[0]=10.0.0.1'
+refuse "an annotation names a second issuer" "the chart owns it"          "${P[@]}" --set 'ingress.annotations.cert-manager\.io/cluster-issuer=other'
+refuse "a proxy Ingress name is over 63" "longer than 63 characters"      "${P[@]}" --set "targets[4].name=$(printf 'r%.0s' {1..50})"
+refuse "an annotation overrides the proxy timeout" "the chart owns it"    "${P[@]}" --set 'ingress.annotations.nginx\.ingress\.kubernetes\.io/proxy-read-timeout=9999'
 refuse "the policy admits any namespace" "networkPolicy.ingressNamespaces is required"         -f "$v" --set 'networkPolicy.ingressNamespaces=null'
 echo "chart: nothing by default; enabled → $kinds; every refusal holds"

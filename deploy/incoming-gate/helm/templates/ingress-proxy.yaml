@@ -1,0 +1,49 @@
+{{- if .Values.enabled }}
+{{- include "incoming-gate.validate" . }}
+{{- range $t := .Values.targets }}
+{{- if eq (toString $t.source) "proxy" }}
+{{- $l := include "incoming-gate.proxyLimits" $t | fromJson }}
+---
+# A proxy target's OWN Ingress: nginx applies whitelist-source-range per Ingress, so these machine-call paths
+# carry this target's source ranges while the webhook prefixes keep GitHub's and Graph's. The TLS secret is the
+# one the main Ingress's certificate fills (no cert-manager annotation here: two Ingresses claiming one secret
+# would fight over its Certificate). The gate holds every route to the target's allowlist again.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ printf "%s-%s" (include "incoming-gate.fullname" $) $t.name }}   # ≤ 63 (validateProxy refuses longer)
+  labels:
+    {{- include "incoming-gate.labels" $ | nindent 4 }}
+    meshweaver.io/incoming-gate-target: {{ $t.name }}
+  annotations:
+    {{- if $t.allowAnySource }}
+    # NO address allowlist: every caller is authenticated by the receiver (HMAC or OIDC) on every route.
+    meshweaver.io/any-source-reason: {{ $t.reason | quote }}
+    {{- else }}
+    nginx.ingress.kubernetes.io/whitelist-source-range: {{ join "," $t.sourceRanges | quote }}
+    {{- end }}
+    nginx.ingress.kubernetes.io/proxy-body-size: {{ printf "%d" (int64 $l.maxBodyBytes) | quote }}
+    nginx.ingress.kubernetes.io/proxy-read-timeout: {{ printf "%d" (add (int64 $l.timeoutSeconds) 5) | quote }}
+    nginx.ingress.kubernetes.io/proxy-send-timeout: {{ printf "%d" (add (int64 $l.timeoutSeconds) 5) | quote }}
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    {{- with $.Values.ingress.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  ingressClassName: {{ $.Values.ingress.className }}
+  tls:
+    - hosts: [{{ $.Values.host | quote }}]
+      secretName: {{ default (printf "%s-tls" (include "incoming-gate.fullname" $)) $.Values.ingress.tlsSecret }}
+  rules:
+    - host: {{ $.Values.host | quote }}
+      http:
+        paths:
+          - path: /{{ $t.name }}/
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "incoming-gate.fullname" $ }}
+                port: { name: http }
+{{- end }}
+{{- end }}
+{{- end }}

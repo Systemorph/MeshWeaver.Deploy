@@ -45,7 +45,19 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- $data := include "incoming-gate.dataDir" . -}}
 {{- $targets := list -}}
 {{- range $t := .Values.targets -}}
-{{- $o := dict "name" $t.name "source" $t.source "url" $t.url "insecureSkipVerify" (default false $t.insecureSkipVerify) -}}
+{{- $o := dict "name" $t.name "source" $t.source "insecureSkipVerify" (default false $t.insecureSkipVerify) -}}
+{{- if eq (toString $t.source) "proxy" -}}
+{{- $routes := list -}}
+{{- range $r := $t.routes -}}
+{{- $routes = append $routes (dict "method" $r.method "path" $r.path) -}}
+{{- end -}}
+{{- $_ := set $o "upstream" $t.upstream -}}
+{{- $_ := set $o "routes" $routes -}}
+{{- $l := include "incoming-gate.proxyLimits" $t | fromJson -}}
+{{- range $k, $v := $l -}}{{- $_ := set $o $k $v -}}{{- end -}}
+{{- else -}}
+{{- $_ := set $o "url" $t.url -}}
+{{- end -}}
 {{- if eq (toString $t.source) "github" -}}
 {{- $files := list -}}
 {{- range $i, $s := $t.secrets -}}
@@ -54,16 +66,26 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- $_ := set $o "secretFiles" $files -}}
 {{- $_ := set $o "events" (default list $t.events) -}}
 {{- $_ := set $o "repositories" (default list $t.repositories) -}}
-{{- else -}}
+{{- else if eq (toString $t.source) "graph" -}}
 {{- $_ := set $o "clientStateFile" (printf "%s/%s.clientstate" $dir $t.name) -}}
 {{- end -}}
 {{- $targets = append $targets $o -}}
 {{- end -}}
-{{- $cfg := dict "dbPath" (printf "%s/queue.db" $data) "holdFile" (printf "%s/HOLD" $data) "hold" .Values.hold "proxy" "127.0.0.1:1055" "publicPort" 8080 "adminPort" 8081 "queue" .Values.queue "alerts" .Values.alerts "targets" $targets -}}
+{{- $cfg := dict "dbPath" (printf "%s/queue.db" $data) "holdFile" (printf "%s/HOLD" $data) "hold" .Values.hold "proxy" "127.0.0.1:1055" "publicPort" 8080 "adminPort" 8081 "queue" .Values.queue "alerts" .Values.alerts "targets" $targets "publicHost" .Values.host "trustedProxies" (default list .Values.ingress.controllerCidrs) -}}
 {{- if .Values.receiverCa.configMap -}}
 {{- $_ := set $cfg "caFile" "/etc/incoming-gate-ca/ca.crt" -}}
 {{- end -}}
 {{- toPrettyJson $cfg -}}
+{{- end -}}
+
+{{/* A proxy target's limits with their defaults (JSON): the gate's config and the proxy Ingress read the same numbers. */}}
+{{- define "incoming-gate.proxyLimits" -}}
+{{- dict "maxBodyBytes" (int64 (default 33554432 .maxBodyBytes)) "maxResponseBytes" (int64 (default 33554432 .maxResponseBytes)) "timeoutSeconds" (int64 (default 120 .timeoutSeconds)) "maxConcurrent" (int64 (default 32 .maxConcurrent)) | toJson -}}
+{{- end -}}
+
+{{/* The proxy targets, in declaration order. */}}
+{{- define "incoming-gate.hasProxy" -}}
+{{- range $t := .Values.targets }}{{- if eq (toString $t.source) "proxy" }}true{{- end }}{{- end -}}
 {{- end -}}
 
 {{/*
@@ -71,7 +93,8 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
   at most eight, at most one "::", prefix 0-128). A prefix of 0 is the whole internet and is refused too.
 */}}
 {{- define "incoming-gate.validateCidr" -}}
-{{- $r := . }}
+{{- $field := index . 0 }}
+{{- $r := index . 1 }}
 {{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" }}
 {{- $v4 := printf "^%s\\.%s\\.%s\\.%s/([0-9]|[12][0-9]|3[0-2])$" $octet $octet $octet $octet }}
 {{- $ok := regexMatch $v4 $r }}
@@ -90,10 +113,10 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
 {{- end }}
 {{- if not $ok }}
-{{- fail (printf "ingress.sourceRanges entry %q is not a CIDR (IPv4 a.b.c.d/0-32, IPv6 lower-case /0-128)" $r) }}
+{{- fail (printf "%s entry %q is not a CIDR (IPv4 a.b.c.d/0-32, IPv6 lower-case /0-128)" $field $r) }}
 {{- end }}
 {{- if hasSuffix "/0" $r }}
-{{- fail (printf "ingress.sourceRanges entry %q admits the whole internet" $r) }}
+{{- fail (printf "%s entry %q admits the whole internet" $field $r) }}
 {{- end }}
 {{- end -}}
 
@@ -128,10 +151,13 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- fail "ingress.sourceRanges is required — the CIDRs deliveries come from (GitHub's hooks ranges, Microsoft Graph's); the gate is never open to the whole internet" }}
 {{- end }}
 {{- range $r := .Values.ingress.sourceRanges }}
-{{- include "incoming-gate.validateCidr" (toString $r) }}
+{{- include "incoming-gate.validateCidr" (list "ingress.sourceRanges" (toString $r)) }}
+{{- end }}
+{{- range $r := .Values.ingress.controllerCidrs }}
+{{- include "incoming-gate.validateCidr" (list "ingress.controllerCidrs" (toString $r)) }}
 {{- end }}
 {{- range $k, $_ := .Values.ingress.annotations }}
-{{- if has $k (list "nginx.ingress.kubernetes.io/whitelist-source-range" "nginx.ingress.kubernetes.io/proxy-body-size" "nginx.ingress.kubernetes.io/server-snippet" "nginx.ingress.kubernetes.io/configuration-snippet") }}
+{{- if has $k (list "nginx.ingress.kubernetes.io/whitelist-source-range" "nginx.ingress.kubernetes.io/proxy-body-size" "nginx.ingress.kubernetes.io/proxy-read-timeout" "nginx.ingress.kubernetes.io/proxy-send-timeout" "nginx.ingress.kubernetes.io/server-snippet" "nginx.ingress.kubernetes.io/configuration-snippet" "cert-manager.io/cluster-issuer" "cert-manager.io/issuer") }}
 {{- fail (printf "ingress.annotations must not set %s — the chart owns it" $k) }}
 {{- end }}
 {{- end }}
@@ -159,13 +185,18 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- fail (printf "target %q is declared twice" $n) }}
 {{- end }}
 {{- $_ := set $seen $n true }}
+{{- if eq (toString $t.source) "proxy" }}
+{{- include "incoming-gate.validateProxy" (list $ $t) }}
+{{- else }}
 {{- if not (regexMatch "^https://[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]{1,5})?/" (toString $t.url)) }}
 {{- fail (printf "target %q: url %q must be https://<lower-case host>[:port]/<path> on the network" $n (toString $t.url)) }}
 {{- end }}
 {{- if contains (printf "//%s/" $.Values.host) (toString $t.url) }}
 {{- fail (printf "target %q delivers to the gate's own public name" $n) }}
 {{- end }}
-{{- if eq (toString $t.source) "github" }}
+{{- end }}
+{{- if eq (toString $t.source) "proxy" }}
+{{- else if eq (toString $t.source) "github" }}
 {{- if not $t.secrets }}
 {{- fail (printf "target %q has no secret — name the vault object(s) of the webhook secret(s) in targets[].secrets" $n) }}
 {{- end }}
@@ -182,7 +213,7 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- fail (printf "target %q has no secret — name the vault object of the subscription's clientState in targets[].clientState" $n) }}
 {{- end }}
 {{- else }}
-{{- fail (printf "target %q: source %q is not github or graph" $n (toString $t.source)) }}
+{{- fail (printf "target %q: source %q is not github, graph or proxy" $n (toString $t.source)) }}
 {{- end }}
 {{- end }}
 {{- if and .Values.receiverCa.configMap (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" (toString .Values.receiverCa.configMap))) }}
@@ -193,5 +224,74 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
 {{- if and .Values.networkPolicy.enabled (not .Values.networkPolicy.ingressNamespaces) }}
 {{- fail "networkPolicy.ingressNamespaces is required — name the public ingress controller's namespace(s)" }}
+{{- end }}
+{{- end -}}
+
+{{/*
+  A proxy target (synchronous machine calls, served at /<name>/…): an https upstream with no path, an explicit
+  route allowlist the gate can match exactly, its own source ranges (never the whole internet unless
+  allowAnySource: true carries a reason), and positive limits.
+*/}}
+{{- define "incoming-gate.validateProxy" -}}
+{{- $root := index . 0 }}
+{{- $t := index . 1 }}
+{{- $n := toString $t.name }}
+{{- $ing := printf "%s-%s" (include "incoming-gate.fullname" $root) $n }}
+{{- if gt (len $ing) 63 }}
+{{- fail (printf "target %q: its Ingress name %q is longer than 63 characters — shorten the release or the target name" $n $ing) }}
+{{- end }}
+{{- if has $n (list "github" "graph") }}
+{{- fail (printf "target %q: a proxy target cannot be named like the webhook prefix /%s/" $n $n) }}
+{{- end }}
+{{- if $t.url }}
+{{- fail (printf "target %q: a proxy target names its receiver in upstream, not url" $n) }}
+{{- end }}
+{{- if not (regexMatch "^https://[a-z0-9]([-a-z0-9.]*[a-z0-9])?(:[0-9]{1,5})?/?$" (toString $t.upstream)) }}
+{{- fail (printf "target %q: upstream %q must be https://<lower-case host>[:port] on the network, with no path" $n (toString $t.upstream)) }}
+{{- end }}
+{{- if contains (printf "//%s" $root.Values.host) (toString $t.upstream) }}
+{{- fail (printf "target %q proxies to the gate's own public name" $n) }}
+{{- end }}
+{{- if not $t.routes }}
+{{- fail (printf "target %q has no routes — a proxy target admits only an explicit {method, path} allowlist" $n) }}
+{{- end }}
+{{- range $r := $t.routes }}
+{{- $m := toString $r.method }}
+{{- $p := toString $r.path }}
+{{- if not (has $m (list "GET" "HEAD" "POST" "PUT" "PATCH" "DELETE")) }}
+{{- fail (printf "target %q: route method %q is not GET, HEAD, POST, PUT, PATCH or DELETE" $n $m) }}
+{{- end }}
+{{- if not (hasPrefix "/" $p) }}
+{{- fail (printf "target %q: route path %q must start with '/'" $n $p) }}
+{{- end }}
+{{- if eq $p "/" }}
+{{- fail (printf "target %q: route %s / admits every path — name the paths" $n $m) }}
+{{- end }}
+{{- if or (not (regexMatch "^(/[-A-Za-z0-9._~!$&'()*+,;=:@]+)+/?$" $p)) (regexMatch "(^|/)\\.\\.?(;[^/]*)?(/|$)" $p) }}
+{{- fail (printf "target %q: route path %q is not a normalised path (no '..', '.', '..;x', '//', '%%', '\\', spaces)" $n $p) }}
+{{- end }}
+{{- end }}
+{{- if $t.allowAnySource }}
+{{- if not (regexMatch "[A-Za-z]" (toString (default "" $t.reason))) }}
+{{- fail (printf "target %q: allowAnySource needs a reason — say why the address check is not wanted (the receiver authenticates every route)" $n) }}
+{{- end }}
+{{- else }}
+{{- if not $t.sourceRanges }}
+{{- fail (printf "target %q has no sourceRanges — name the CIDRs its callers come from, or set allowAnySource: true with a reason" $n) }}
+{{- end }}
+{{- range $r := $t.sourceRanges }}
+{{- include "incoming-gate.validateCidr" (list (printf "targets[%s].sourceRanges (set allowAnySource: true with a reason to admit any source)" $n) (toString $r)) }}
+{{- end }}
+{{- end }}
+{{- range $k := list "maxBodyBytes" "maxResponseBytes" "timeoutSeconds" "maxConcurrent" }}
+{{- if hasKey $t $k }}
+{{- $v := index $t $k }}
+{{- if not (or (kindIs "float64" $v) (kindIs "int64" $v) (kindIs "int" $v)) }}
+{{- fail (printf "target %q: %s %v must be a positive whole number" $n $k $v) }}
+{{- end }}
+{{- if or (le (float64 $v) 0.0) (ne (float64 (int64 $v)) (float64 $v)) }}
+{{- fail (printf "target %q: %s %v must be a positive whole number" $n $k (index $t $k)) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end -}}

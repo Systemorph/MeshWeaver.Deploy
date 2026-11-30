@@ -44,8 +44,11 @@ spec:
         - { port: {{ .port | default 443 }}, protocol: TCP }
     {{- end }}
     # The network: HTTPS to the control server and the DERP relays, STUN, and WireGuard to peers (any UDP
-    # port: a peer's port is its own choice). Deliveries leave ONLY inside WireGuard — nothing inside the
-    # cluster is reachable from here.
+    # port: a peer's port is its own choice). Deliveries (and proxied requests) leave ONLY inside WireGuard —
+    # nothing inside the cluster is reachable from here.
+    # IPv4 ONLY, deliberately: the reference cluster is single-stack IPv4 (networkProfile.ipFamilies = [IPv4]).
+    # A DUAL-STACK cluster also needs an IPv6 block here — cidr ::/0 except [fc00::/7, fe80::/10] on the same
+    # ports — or the control server, the DERP relays and STUN are unreachable over IPv6 (README → What runs).
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0

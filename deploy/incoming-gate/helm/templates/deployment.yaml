@@ -23,8 +23,9 @@ spec:
         # A different config (targets, policy, hold) or secret source is a different pod.
         checksum/config: {{ include "incoming-gate.config" . | sha256sum }}
         {{- with .Values.receiverCa.configMap }}
-        # the CA's content is read at start; roll the pod (a new ConfigMap name) to change it
-        checksum/receiver-ca: {{ printf "%s|%s" . $.Values.receiverCa.key | sha256sum }}
+        # NOT a content checksum: the chart never reads the ConfigMap, so this names WHICH ConfigMap and key the
+        # pod trusts. The CA is read at start; rotating it means a NEW ConfigMap name (README → The values).
+        meshweaver.io/receiver-ca-ref: {{ printf "%s/%s" . $.Values.receiverCa.key | quote }}
         {{- end }}
         checksum/secret-source: {{ include (print $.Template.BasePath "/secretproviderclass.yaml") . | printf "%s|%s" .Values.network.authKey.existingSecret | sha256sum }}
         {{- with .Values.podAnnotations }}

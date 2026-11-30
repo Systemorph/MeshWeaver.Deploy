@@ -25,7 +25,11 @@ ingress:
   # REQUIRED: the CIDRs deliveries may come from (GitHub's `meta` API `hooks`, Microsoft Graph's published
   # ranges). Anything else is answered 403 by the controller.
   sourceRanges: []
-  annotations: {}       # extra annotations (merged; the chart's own body limit / allowlist cannot be overridden)
+  annotations: {}       # extra annotations (merged; the chart's own body limit / allowlist / timeouts cannot be overridden)
+  # The public controller's POD CIDR(s). Behind the controller the gate's socket peer is the controller, so
+  # X-Forwarded-For on a PROXIED request would name the controller; from a peer in these ranges the gate reads
+  # the controller's X-Real-IP instead. Empty = X-Forwarded-For names the socket peer. Never a client's header.
+  controllerCidrs: []
 
 # Key Vault: every secret the gate reads is a vault object mounted as a FILE through the CSI driver. Object
 # NAMES only here; no value ever passes through values, a ConfigMap, the environment or a Kubernetes Secret.
@@ -59,6 +63,30 @@ targets: []
 #    source: graph
 #    url: https://portal.net.example.com/api/email
 #    clientState: graph-mail-client-state                 # vault object NAME
+#
+# `source: proxy` — SYNCHRONOUS machine calls (CD jobs on hosted runners → control), served at /<name>/<path>
+# and proxied to <upstream><path> over the network. The gate verifies no signature: the receiver authenticates
+# every route (HMAC X-Signature-* / X-Seed-Signature, or Authorization: Bearer <OIDC>), and those headers pass
+# unchanged. The gate narrows: anything not on `routes` is 404. README → Proxy targets.
+#  - name: control                                        # not `github` / `graph` (those are the webhook prefixes)
+#    source: proxy
+#    upstream: https://control.net.example.com            # https, host[:port], no path
+#    routes:                                              # exact path, or a prefix when it ends in '/'
+#      - { method: GET,  path: /api/version }
+#      - { method: GET,  path: /health }
+#      - { method: PUT,  path: /api/builds/seeds/ }
+#      - { method: GET,  path: /api/builds/channels/ }
+#      - { method: POST, path: /api/registry-maintenance/admission }
+#      - { method: POST, path: /api/hooks/Hosting/PlatformBuilds }
+#      - { method: POST, path: /api/hooks/Admin/ImageClosures }
+#    sourceRanges: [192.0.2.0/24]                         # this target's OWN Ingress allowlist, or instead:
+#    allowAnySource: false                                # true admits any address — requires `reason`
+#    reason: ""                                           # e.g. "hosted runners come from all of Azure; every route is HMAC/OIDC"
+#    maxBodyBytes: 33554432                               # 32 MiB (seed blobs); over it → 413
+#    maxResponseBytes: 33554432                           # 32 MiB; a larger answer → 502 (or cut, when undeclared)
+#    timeoutSeconds: 120                                  # → 504
+#    maxConcurrent: 32                                    # in flight at once; one more → 503 + Retry-After: 5
+#    insecureSkipVerify: false
 
 # A receiver whose certificate chains to a PRIVATE CA: a ConfigMap in this namespace holding that CA's
 # certificate (PEM; not a secret). The gate then trusts it IN ADDITION to the public roots, so a target can keep
