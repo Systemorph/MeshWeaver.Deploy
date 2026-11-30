@@ -739,6 +739,7 @@ portal:
 # A source whose tag is absent for the identity is UNSEALED: the init container logs it, writes
 # nothing for that source and exits 0 — the pre-warm compiles that source as it does today. Any
 # other failure (a denied pull, a network error, a torn publication) exits 1 and holds the pod.
+# `packageHost` (below) switches the same container to the package host's HTTP API instead.
 bundles:
   registry: ""                    # e.g. cr.meshweaver.cloud — set ⇒ the init container renders
   sources: []                     # source names as the publisher named them, e.g. [plugins]
@@ -756,6 +757,18 @@ bundles:
   # ORAS, pinned by digest. Resolved 2026-09-08 with `crane digest` (multi-arch index digest).
   image: "ghcr.io/oras-project/oras:v1.3.4@sha256:f7bc056d54d97baa399414ed5048ecc67c3371b750d4bbce1d871827a5758179"
   root: ""                        # defaults to config.memex_portal.PreWarm__PrebuiltBundleRoot
+  # 🌐 HTTP MODE (deploy/packages/README.md): set ⇒ the init container fetches from the PACKAGE HOST
+  # instead of the OCI registry — `GET <packageHost>/v1/<identity>/<source>/index.json`, then each
+  # GRANTED bundle (and its module) — and writes the same `<root>/<identity>/<source>/` layout, with
+  # `_complete` and `modules/_index` written LAST listing exactly what landed. The instance key is the
+  # password the pull secret's docker config holds for `registry` (no second secret), so `registry`
+  # stays set. Empty (the default) ⇒ ORAS mode, unchanged. An index that lists nothing (nothing sealed
+  # or nothing granted) is logged and skipped (exit 0); a refused key, a per-bundle refusal after the
+  # index listed it, a hash mismatch or a host that stays unavailable exits 1 and holds the pod.
+  packageHost: ""                 # e.g. https://packages.example.com — https, scheme and host only
+  # The HTTP mode's client image (the script is Python: JSON, status codes, sha256), pinned by digest.
+  # Resolved 2026-11-30 with `crane digest` (multi-arch index digest).
+  httpImage: "python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e"
   resources:
     requests: {cpu: "50m", memory: "64Mi"}
     limits: {memory: "256Mi"}

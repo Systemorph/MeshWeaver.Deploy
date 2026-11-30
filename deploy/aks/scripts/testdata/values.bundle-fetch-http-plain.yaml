@@ -1,0 +1,3 @@
+# A package host named over plain http — refused: the instance key would travel in clear.
+bundles:
+  packageHost: "http://packages.example.test"

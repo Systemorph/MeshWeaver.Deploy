@@ -1,0 +1,6 @@
+# The bundle-fetch init container in HTTP MODE (bundles.packageHost, deploy/packages/README.md) —
+# layered on values.yaml, values.mirror-consumer.yaml and values.bundle-fetch.yaml by
+# check-chart-invariants.sh. A FIXTURE, not a deployment: it switches the init container from ORAS
+# to the package host's /v1 API so invariant 13c can assert the script, the image and the env.
+bundles:
+  packageHost: "https://packages.example.test"
