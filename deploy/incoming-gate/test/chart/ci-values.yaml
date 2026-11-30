@@ -9,4 +9,4 @@ targets:
   - { name: platform-builds, source: github, url: "https://control.net.example.com/api/hooks/Hosting/PlatformBuilds", secrets: [org-webhook-secret, app-webhook-secret], events: [push, pull_request] }
   - { name: app, source: github, url: "https://control.net.example.com/webhooks/github", secrets: [app-webhook-secret], events: [push, issues], repositories: [acme/widgets] }
   - { name: mail, source: graph, url: "https://portal.net.example.com/api/email", clientState: graph-mail-client-state }
-networkPolicy: { ingressNamespaces: [app-routing-system] }
+networkPolicy: { ingressNamespaces: [app-routing-system], coordinationServer: { namespace: app-routing-system, podLabels: { app: nginx } } }

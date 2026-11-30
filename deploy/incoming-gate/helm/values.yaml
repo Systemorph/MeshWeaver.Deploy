@@ -92,6 +92,10 @@ networkPolicy:
   # REQUIRED while enabled: the namespace(s) of the PUBLIC ingress controller — the only pods that may reach
   # the delivery port. Nothing reaches the status port through the network (read it with `kubectl exec`).
   ingressNamespaces: []     # e.g. [app-routing-system]
+  # When the control server's PUBLIC name is served by THIS cluster's ingress controller, the pod reaches it at the
+  # controller's pod address (10.x), which the general egress rule excludes. Name those pods here, e.g.
+  #   coordinationServer: { namespace: app-routing-system, podLabels: { app: nginx }, port: 443 }
+  coordinationServer: {}
 
 resources:
   requests:
