@@ -29,7 +29,10 @@ spec:
     {{- with .Values.networkPolicy.coordinationServer }}
     # The control server when its PUBLIC name lands on this cluster's own ingress controller: inside the cluster
     # that address is translated to the controller's pod address (10.x), which the rule below excludes, so
-    # `tailscale up` would hang. Admit exactly those pods on 443 — the controller, never the services behind it.
+    # `tailscale up` would hang. Admit exactly those pods on 443. NetworkPolicy cannot confine this by host: the
+    # controller proxies to whichever of ITS hosts the request names, so the gate reaches what that controller
+    # serves — the PUBLIC controller's names, which the gate could reach from the internet anyway. Never point this
+    # at an internal controller.
     - to:
         - namespaceSelector:
             matchLabels:
