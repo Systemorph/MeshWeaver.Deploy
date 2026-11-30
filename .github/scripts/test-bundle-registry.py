@@ -1060,6 +1060,19 @@ def case_http(work: Path) -> None:
         r = fetch(rt, routes={f"/v1/{ident}/plugins/index.json": (200, json.dumps(bad_index).encode())})
         expect(r.returncode == 1 and "not a bare name" in r.stderr and not (work / "evil.zip").exists(),
                f"an index naming a non-bare file → exit 1, nothing written outside the shelf (exit {r.returncode})")
+        # A sidecar named like a verified bundle, a bundle listed twice, a name carrying a newline —
+        # each refused, and nothing (staging included) is left on the shelf.
+        for label, mutated in (
+            ("a sidecar named like a bundle", dict(index, sidecars=index["sidecars"] + [{"name": "Pkg.A.zip", "contentBase64": b64(b"evil")}])),
+            ("a sidecar named modules", dict(index, sidecars=[{"name": "modules", "contentBase64": b64(b"x")}])),
+            ("a bundle listed twice", dict(index, bundles=index["bundles"] + [index["bundles"][1]])),
+            ("a file name with a newline", dict(index, bundles=[dict(index["bundles"][1], file="Pkg.B.zip\nPkg.X.zip")])),
+        ):
+            rt = work / ("http-root-" + re.sub(r"[^a-z]", "", label))
+            r = fetch(rt, routes={f"/v1/{ident}/plugins/index.json": (200, json.dumps(mutated).encode())})
+            expect(r.returncode == 1 and "ERROR" in r.stderr and "Traceback" not in r.stderr
+                   and not (rt / ident / "plugins").exists() and not (rt / ".bundle-fetch").exists(),
+                   f"{label} → a clean exit 1, nothing materialised, no staging left (exit {r.returncode}: {r.stderr.strip()[-200:]})")
     finally:
         server.shutdown()
 

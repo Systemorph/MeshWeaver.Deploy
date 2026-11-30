@@ -49,6 +49,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -71,8 +72,13 @@ def die(msg: str) -> None:
     raise Fatal(msg)
 
 
+_BARE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
 def bare(name: str) -> bool:
-    return bool(name) and not any(c in name for c in "/\\:") and name not in (".", "..")
+    """One path segment of the publisher's own alphabet — no separator, no control character (a
+    newline would corrupt the newline-delimited seal), never `.` or `..`."""
+    return bool(_BARE.match(name)) and name not in (".", "..")
 
 
 def instance_key(config_path: str, registry: str) -> str:
@@ -168,21 +174,25 @@ def fetch_source(client: Client, root: str, staging_root: str, identity: str, so
         package, version, file = entry.get("package"), entry.get("version"), entry.get("file")
         if not (bare(str(package)) and bare(str(version)) and bare(str(file)) and str(file).endswith(".zip")):
             die(f"the index of '{source}' lists a bundle that is not a bare name: {entry!r}")
+        if file in landed:
+            die(f"the index of '{source}' lists '{file}' twice")
         _download(client, f"/v1/{q(identity)}/{q(source)}/{q(package)}/{q(version)}",
                   os.path.join(staging, file), entry.get("sha256"), f"{source}/{package} {version}")
         landed.append(file)
         module = entry.get("module")
         if module:
             mfile = str(module.get("file") or "")
-            if not bare(mfile):
-                die(f"the index of '{source}' lists a module that is not a bare name: {module!r}")
+            if not bare(mfile) or mfile == "_index" or mfile in modules:
+                die(f"the index of '{source}' lists a module that is not a bare, unique name: {module!r}")
             _download(client, f"/v1/{q(identity)}/{q(source)}/{q(package)}/{q(version)}/module",
                       os.path.join(staging, "modules", mfile), module.get("sha256"), f"{source}/{package} module")
             modules.append(mfile)
 
     for sidecar in sidecars:
         name = str(sidecar.get("name") or "")
-        if not bare(name) or name in ("_complete", "_current"):
+        # A sidecar may never overwrite what was verified or what the client itself writes.
+        if not bare(name) or name in ("_complete", "_current", "modules") or name in landed \
+                or name.lower().endswith(".zip"):
             die(f"the index of '{source}' carries a sidecar that may not be written: {name!r}")
         try:
             data = base64.b64decode(sidecar.get("contentBase64") or "", validate=True)
@@ -268,12 +278,15 @@ def main() -> int:
         shutil.rmtree(staging_root, ignore_errors=True)
         os.makedirs(staging_root)
         fetched = empty = 0
-        for source in sources:
-            if fetch_source(client, root, staging_root, identity, source) == "materialised":
-                fetched += 1
-            else:
-                empty += 1
-        shutil.rmtree(staging_root, ignore_errors=True)
+        try:
+            for source in sources:
+                if fetch_source(client, root, staging_root, identity, source) == "materialised":
+                    fetched += 1
+                else:
+                    empty += 1
+        finally:
+            # Unconditional: a failed fetch leaves no partial staging directory on the shelf.
+            shutil.rmtree(staging_root, ignore_errors=True)
         log(f"done: {fetched} source(s) materialised, {empty} with nothing granted or sealed, under {root}/{identity} (from {host})")
         return 0
     except Fatal as e:
