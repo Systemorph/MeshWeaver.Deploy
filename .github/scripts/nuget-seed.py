@@ -51,11 +51,29 @@ Http = Callable[[str, str, Optional[bytes], dict], "tuple[int, bytes]"]
 TRANSPORT_ERRORS = (urllib.error.URLError, OSError, ValueError, httpclient.HTTPException)
 
 
+_GATE_TOKEN_MODULE: list = []   # gate_token.py, loaded ONCE: its token cache lives in the module
+
+
+def _gate_headers(url: str) -> dict:
+    """The job's GitHub OIDC token for the incoming gate (gate_token.py, beside this script, loaded once so its 120 s
+    reuse holds across the run of PUTs), or {} — best effort; the X-Seed-Signature stays the receiver's own check."""
+    try:
+        if not _GATE_TOKEN_MODULE:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("gate_token", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gate_token.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _GATE_TOKEN_MODULE.append(mod)
+        return _GATE_TOKEN_MODULE[0].gate_headers(url)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def http(method: str, url: str, body: Optional[bytes], headers: dict) -> "tuple[int, bytes]":
     """One exchange; (status, body), status 0 for a TRANSPORT failure. Never raises for one: a connection reset, a
     timeout, an IncompleteRead or a chunked answer cut off mid-way (`ValueError: invalid literal for int() with base 16`,
     run 43081471912) — including while reading an error answer's body — is status 0, which `exchange` retries."""
-    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    req = urllib.request.Request(url, data=body, method=method, headers={**headers, **_gate_headers(url)})
     try:
         with urllib.request.urlopen(req, timeout=600) as r:
             return r.status, r.read()

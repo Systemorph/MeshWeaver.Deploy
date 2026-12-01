@@ -277,9 +277,11 @@ jobs:
             --runner-image meshweaver.azurecr.io/mw-build-host --runner-digest "$RUNNER_DIGEST" \
             --core-sha "$CORE_SHA" --instance "$RUN_URL")
           SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | sed 's/^.*= /sha256=/')
+          # the job's OIDC token for the incoming gate, from a 0600 file (empty when none can be minted)
+          python3 deploy/.github/scripts/gate_token.py header-file "$URL" "$RUNNER_TEMP/gate.h"
           code=$(curl -sS -o "$RUNNER_TEMP/build-host-resp" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
             -X POST "$URL" -H 'Content-Type: application/json' \
-            -H "X-Hub-Signature-256: $SIG" --data "$BODY") || code=000
+            -H "X-Hub-Signature-256: $SIG" -H "@$RUNNER_TEMP/gate.h" --data "$BODY") || code=000
           echo "POST $URL -> $code"; cat "$RUNNER_TEMP/build-host-resp" || true
           verdict=$(tr -d '\n' < "$RUNNER_TEMP/build-host-resp" 2>/dev/null | sed -n 's/.*"signature"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
           case "$code" in
