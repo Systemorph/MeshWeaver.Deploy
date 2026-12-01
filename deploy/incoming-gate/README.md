@@ -102,9 +102,36 @@ flowchart LR
 2. **The allowlist.** `routes` is a list of `{method, path}`: an exact path, or a prefix when it ends in `/`
    (`PUT /api/builds/seeds/` admits `PUT /api/builds/seeds/blobs/<digest>`, not `PUT /api/builds/seeds`). A method
    that does not match is `404`, as is every unlisted path. A route of `/` alone is refused (it would admit all).
-3. **The gate verifies no signature here.** The receiver authenticates every route — HMAC (`X-Signature-*`,
-   `X-Seed-Signature`) or `Authorization: Bearer <OIDC>` — and those headers pass through unchanged. The gate
-   only narrows: the route, the size, the time, the concurrency and the hold.
+3. **The caller's identity: `requireGitHubOidc`** (per target; `off` by default). Every proxy caller is a GitHub
+   Actions job, so the gate can check WHO calls before anything is forwarded: the job's OIDC token in
+   `Authorization: Bearer <JWT>` must carry an RS256 signature by one of GitHub's published keys
+   (`https://token.actions.githubusercontent.com/.well-known/jwks` — cached, refetched after an hour or when a
+   token names an unknown `kid`, at most every 30 s; fetched DIRECTLY, never through the network's proxy), `iss`
+   `https://token.actions.githubusercontent.com`, an `aud` in `oidcAudiences`, a live `exp` (and `nbf`/`iat`) with
+   60 s leeway, and a `repository_owner` in `oidcOwners` or a `repository_owner_id` in `oidcOwnerIds`. The
+   algorithm is fixed (RS256: `none`, HMAC and every other `alg` are refused), a header that names its own key
+   (`jku`, `jwk`, `x5u`) or a `crit` is refused, and a key under 2048 bits is never used. The verifier is the
+   standard library (`app/github_oidc.py`): RSASSA-PKCS1-v1_5 verification rebuilds the one encoding a SHA-256
+   digest may have and compares it whole, so there is no lenient parser to forge against.
+   - `log`: verify, RECORD the verdict, forward anyway — the mode a target runs in while its callers move to
+     sending tokens. `/status` → `proxy.<target>.githubOidc` counts `verified` / `missing` / `invalid` per route
+     and lists the distinct callers (the repository, workflow ref and event when verified; the reason and the
+     `User-Agent` otherwise), newest first.
+   - `enforce`: anything but a verified token is `401` + `WWW-Authenticate: Bearer` at the gate — for EVERY path,
+     listed or not, so an unauthenticated caller learns nothing of the allowlist — and nothing reaches the
+     upstream. A verified caller still meets the allowlist (`404` off it).
+   - The check comes AFTER the request-target checks (`414`, an unnormalised path `404`, a malformed query
+     `400`) and BEFORE the allowlist, the size and the hold.
+   - `Authorization` then travels on UNCHANGED, and the receiver keeps authenticating every route itself (HMAC
+     `X-Signature-*` / `X-Seed-Signature` / `X-Hub-Signature-256`, or the same OIDC token for the routes that read
+     it — admission, combo verification, the build API). That is safe on control: its default scheme is the
+     cookie, its Bearer readers act only on its own `mw_` API tokens and ignore any other Bearer, and its webhook
+     inbox stores no `Authorization` (`WebhookInbox.DropHeader`). A caller that already sends `Authorization` of
+     another kind (an `mw_` API token, Basic) sends the OIDC token in the gate's OWN header instead,
+     `X-Gate-Authorization: Bearer <JWT>`: the gate reads it first and never forwards it (on every target, in
+     every mode), so the receiver sees exactly the `Authorization` the caller meant for it. A caller with nothing
+     of its own in `Authorization` may use either.
+   - The token is never logged or recorded: a record carries the verdict label only.
 4. **Headers, towards the receiver:** everything the caller sent, except the hop-by-hop headers (and any the
    `Connection` header names), `Host` (set to the upstream's host), `Content-Length` (re-sent as read), `Expect`,
    `Cookie`, and every forwarding header the CLIENT claimed — `X-Forwarded-*`, `Forwarded`, `X-Real-IP`. The gate
@@ -125,7 +152,8 @@ flowchart LR
    they are synchronous, so nothing is queued for later.
 8. **Every proxied request is a record** in the same table (`source: proxy`): method + matched route (or
    `(no route)`), verdict (`proxied` / `refused`), state (`proxied`, `refused`, `held`, `saturated`,
-   `unreachable`, `timeout`, `truncated`), the status answered and the duration (`durationMs`). Never a body, a
+   `unreachable`, `timeout`, `truncated`), the status answered, the duration (`durationMs`) and the caller
+   verdict (`auth`, under `requireGitHubOidc`). Never a body, a token, a
    header or a query. `/status` → `proxy.<target>` counts them by state and by status class, with `inFlight` and
    `maxConcurrent`; `recent[]` lists them beside the deliveries.
 
@@ -142,8 +170,15 @@ keep GitHub's and Graph's hook ranges on the main Ingress. The proxy Ingress nam
 cert-manager issuer — the main Ingress's certificate fills it, and two Ingresses claiming one secret would fight
 over its Certificate. Hosted runners come from all of Azure, so a target may instead set `allowAnySource: true`
 with a required `reason` (rendered as the annotation `meshweaver.io/any-source-reason`): the receiver
-authenticates every route by HMAC or OIDC, so the address check is **defence in depth**, never the
-authentication. Without `allowAnySource`, a `/0` range is refused exactly as for webhooks.
+authenticates every route by HMAC or OIDC, and `requireGitHubOidc: enforce` refuses every caller that is not a
+declared owner's workflow at the gate, so the address check is **defence in depth**, never the authentication.
+Without `allowAnySource`, a `/0` range is refused exactly as for webhooks.
+
+**A rate limit per client address.** Every proxy Ingress carries nginx's `limit-rps`, `limit-burst-multiplier` and
+`limit-connections` (chart default `proxyRateLimit`: 20 requests a second with a burst of 100, 32 connections;
+a target's own `rateLimit` overrides any of the three). The controller keys them on the real client address and
+answers an excess `503` before it costs the gate a thread — what a scanner or a flood meets first. The webhook
+Ingress has no limit: GitHub does not redeliver a refused delivery.
 
 ### Who calls it
 
@@ -286,10 +321,11 @@ and a credential that may create Feedback, which is a design decision for contro
 |---|---|
 | `test/test_gate.py` (image test stage), proxy | `normalise_path` against every escape (`../`, `%2e%2e`, `%2f`, `%5c`, `%252e`, `//`, backslash, NUL, overlong UTF-8, `..;`, absolute-URI and `*` forms); the allowlist (exact, prefix, prefix vs. parent and sibling, method mismatch → 404, never reaching the receiver) and the same attacks as raw requests; headers both ways (signature / OIDC / content type kept; client-claimed X-Forwarded-*, Forwarded, X-Real-IP, Cookie, hop-by-hop and Connection-named dropped; X-Forwarded-For the socket peer, a trusted controller's X-Real-IP, an untrusted peer's ignored; Server, Set-Cookie, Keep-Alive dropped on the way back); a 1 MiB body streamed byte for byte; HEAD; 413 / 411 / 414; response cap declared (502) and undeclared (cut); 502 unreachable, 504 timeout; hold 503 + Retry-After; saturation 503 + Retry-After and the slot released; the record (route, status, duration; no body, header or query) and `/status`; config refusals; a queue from the webhook-only gate gaining its column |
 | `test/test_gate.py` (image test stage) | signatures (good, bad, missing, several secrets, the SHA-1 header alone refused), the Graph handshake and clientState, admission (events, repositories, form-encoded), hold (file, values, accepted while held, the 1-hour alert across a restart), the 15-minute alert, durability across a restart (the bytes), retry/backoff classification, the 7-day `lost` transition and the body/record windows, forwarding through a CONNECT proxy preserving the body and the listed headers byte for byte, config refusals |
+| `test/test_github_oidc.py` (image test stage), caller identity | RS256 with fixed TEST keys and a stub key set (nothing reaches GitHub): a good token verifies and names the caller; another key's signature, a re-signed payload, a cut signature, `s ≥ n`, an e = 3 lenient-parse forgery refused; `alg` none / HS256 / ES256 / RS512 refused; `jku` / `jwk` / `x5u` / `crit` refused; unknown `kid`; issuer, audience (string and list), owner by name (case-insensitive) and by id; `exp` / `nbf` / `iat` with the leeway; garbage; no key set at all → refused; the key set cached, refetched on an unknown kid at most every 30 s, refetched when stale with a failure keeping the old keys, unusable keys skipped; on a real proxy target: `off` checks nothing, `log` forwards everything and counts each verdict per route, `enforce` answers 401 for every unverified caller and every path (listed or not, a body drained) with nothing reaching the upstream, a verified caller still 404 off the list, and the token never in the record; the config refusals |
 | `test/smoke.py` (image test stage) | the shipped gate started as the entrypoint starts it, real HTTP on both ports: 202 / 401 / 404 / 413-free intake, the handshake, `/status`, `hold on`, the log carries no secret or body, the queue survives a restart, a target with no secret refuses to start |
-| CI negative control | the smoke and the unit tests re-run with signature verification disabled must go RED on the signature assertion |
+| CI negative control | the smoke and the unit tests re-run with signature verification disabled must go RED on the signature assertion; the unit tests re-run with the OIDC signature comparison disabled must go RED on `test_the_signature_must_be_the_keys` |
 | `test/e2e.sh` (CI) | a real Headscale, a member serving HTTPS on the network only (its certificate from a CA the gate trusts — TLS is verified), the gate joining with a key from a file: a signed delivery 202, an unsigned one 401, the member receives the original body and headers byte for byte after a 503 retry, `/status` records it; then a proxied GET and a proxied 3 MiB PUT through the network (the receiver's answer back, Set-Cookie and Server dropped, X-Forwarded-For the socket peer although the client claimed another, the OIDC and seed-signature headers through), an off-list path that never reaches the member, `/status` counting them; the log leaks nothing |
-| `test/chart/test-chart.sh` (CI) | nothing by default; the seven objects; digest pin, two prefixes, allowlist, body limit, status port unexposed, vault aliases = config files, the receiver-CA reference annotation; with proxy targets (`proxy-values.yaml`) one more Ingress each with its own ranges / body limit / timeouts and no second issuer, the webhook Ingress unchanged, and the rendered config LOADED by the shipped `gate.load_config`; every refusal, each by its own message |
+| `test/chart/test-chart.sh` (CI) | the per-address rate limit on every proxy Ingress (default and a target's own) and none on the webhook Ingress; `requireGitHubOidc` and its audiences / owners reaching the config the gate loads, and their refusals; nothing by default; the seven objects; digest pin, two prefixes, allowlist, body limit, status port unexposed, vault aliases = config files, the receiver-CA reference annotation; with proxy targets (`proxy-values.yaml`) one more Ingress each with its own ranges / body limit / timeouts and no second issuer, the webhook Ingress unchanged, and the rendered config LOADED by the shipped `gate.load_config`; every refusal, each by its own message |
 
 ```bash
 PYTHONPATH=deploy/incoming-gate/app python3 -m unittest discover -s deploy/incoming-gate/test -p 'test_*.py'
