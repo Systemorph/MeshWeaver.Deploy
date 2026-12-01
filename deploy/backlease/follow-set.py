@@ -570,7 +570,8 @@ def install(a, sh: Runner) -> int:
 
 
 # The control instance's build API on its PRIVATE name — the default --api (hand-run passes; first-attach passes its own).
-DEFAULT_API = "https://control.net.meshweaver.cloud/api/builds"
+DEFAULT_ORIGIN = "https://control.net.meshweaver.cloud"
+DEFAULT_API = DEFAULT_ORIGIN + "/api/builds"
 # The incoming gate (hooks.meshweaver.cloud/control) proxies only READ routes of the build API for GitHub-hosted runners;
 # the runners' claims are not on its list, so a gate base is refused with the reason rather than written as an origin.
 GATE_HOST = "hooks.meshweaver.cloud"
@@ -589,10 +590,10 @@ def set_control(profile: str, origin: str, sh: Runner, home: Optional[str] = Non
     the reload failed: the plist then already names the new URL (the line says so) and the agent may be unloaded until
     launchd loads it again (the next login, or a re-run of --install)."""
     origin = origin.rstrip("/")
-    if re.match(r"^https://" + re.escape(GATE_HOST) + r"(/|$)", origin):
+    if re.match(r"^https://" + re.escape(GATE_HOST) + r"(/|:|$)", origin):
         return 1, (f"follow-set: refused — {origin!r} is the incoming gate, which serves only the build API's read routes to "
                    f"GitHub-hosted runners (the runners' claims are not on its list); a Mac on the network follows control's "
-                   f"private origin, {DEFAULT_API.rsplit('/api/', 1)[0]}")
+                   f"private origin, {DEFAULT_ORIGIN}")
     if not ORIGIN.match(origin):
         return 1, f"follow-set: refused — {origin!r} is not an https origin with a lower-case host and no path"
     dst = agent_plist(profile, home)
@@ -842,7 +843,7 @@ def self_test() -> int:
         for bad in ("http://control.new.example", "https://control.new.example/api", "https://Control.New.example", "https://u@control.new.example"):
             rc, line = set_control("build", bad, fake, home)
             check(f"set-control: {bad!r} is refused", rc == 1 and "refused" in line, (rc, line))
-        for gate in ("https://hooks.meshweaver.cloud/control", "https://hooks.meshweaver.cloud"):
+        for gate in ("https://hooks.meshweaver.cloud/control", "https://hooks.meshweaver.cloud", "https://hooks.meshweaver.cloud:8443"):
             rc, line = set_control("build", gate, fake, home)
             check(f"set-control: the gate base {gate!r} is refused, naming the private origin instead",
                   rc == 1 and "incoming gate" in line and "https://control.net.meshweaver.cloud" in line, (rc, line))
