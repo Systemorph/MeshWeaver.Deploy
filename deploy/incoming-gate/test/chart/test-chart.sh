@@ -163,6 +163,7 @@ refuse "an oidc mode has no audiences" "needs oidcAudiences"     -f "$v" -f "$pv
 refuse "an oidc mode has no owners" "needs oidcOwners"          -f "$v" -f "$pv" --set 'targets[4].oidcOwners=null' --set 'targets[4].oidcOwnerIds=null'
 refuse "an oidc audience is not https" "must be an https URL"   -f "$v" -f "$pv" --set 'targets[4].oidcAudiences[0]=http://x.example.com'
 refuse "a rate limit of zero" "rateLimit.connections"           -f "$v" -f "$pv" --set 'proxyRateLimit.connections=0'
+refuse "the rate-limit defaults emptied" "rateLimit.rps"          -f "$v" -f "$pv" --set 'proxyRateLimit=null'
 refuse "annotations override the rate limit" "must not set nginx.ingress.kubernetes.io/limit-rps" -f "$v" -f "$pv" --set 'ingress.annotations.nginx\.ingress\.kubernetes\.io/limit-rps=1000'
 refuse "connectVia is an address" "connectVia"                    -f "$v" --set 'targets[0].connectVia=10.42.0.11'
 refuse "connectVia has port 0" "no valid port"                   -f "$v" --set 'targets[0].connectVia=entry.net.example.com:0'

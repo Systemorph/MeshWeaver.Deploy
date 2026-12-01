@@ -140,15 +140,18 @@ def parse_jwks(body: bytes) -> dict[str, tuple[int, int]]:
 
 class KeySet:
     """GitHub's signing keys, cached. Refetched when older than JWKS_MAX_AGE, or when a token names a kid the cache
-    does not hold (GitHub rotates keys) — at most every JWKS_MIN_REFETCH seconds. A failed fetch keeps the keys it
-    had; with none at all every token is `invalid: key set unavailable`, never admitted."""
+    does not hold (GitHub rotates keys) — at most every JWKS_MIN_REFETCH seconds, by ONE thread at a time, and
+    OUTSIDE the lock: while a fetch is in flight every other request is answered from the keys already held (a
+    token with an unknown kid is refused at once), so a sender of random kids cannot stall verified traffic. A
+    failed fetch keeps the keys it had; with none at all every token is `invalid: key set unavailable`."""
 
     def __init__(self, url: str = JWKS_URL, fetch=_fetch_jwks, clock=time.time):
         self.url, self._fetch, self.clock = url, fetch, clock
         self._lock = threading.Lock()
-        self._keys: dict[str, tuple[int, int]] = {}
+        self._keys: dict[str, tuple[int, int]] = {}   # replaced whole, never mutated: a reader holds a consistent set
         self._fetched_at = None      # last successful fetch
-        self._tried_at = None        # last attempt
+        self._tried_at = None        # last attempt (started)
+        self._fetching = False
         self.last_error = ""
 
     def status(self) -> dict:
@@ -157,26 +160,32 @@ class KeySet:
                 "ageSeconds": round(now - self._fetched_at, 1) if self._fetched_at is not None else None,
                 "lastError": self.last_error}
 
-    def _refresh(self) -> None:
-        self._tried_at = self.clock()
-        try:
-            self._keys = parse_jwks(self._fetch(self.url))
-            self._fetched_at = self._tried_at
-            if self.last_error:
-                LOG.info("github-oidc: key set fetched again (%d keys)", len(self._keys))
-            self.last_error = ""
-        except Exception as e:   # noqa: BLE001 — any failure keeps the old keys; the verdict says why
-            self.last_error = f"{type(e).__name__}: {e}"[:300]
-            LOG.warning("github-oidc: key set fetch from %s failed: %s", self.url, self.last_error)
-
     def key(self, kid: str) -> tuple[int, int] | None:
         with self._lock:
             now = self.clock()
             stale = self._fetched_at is None or now - self._fetched_at > JWKS_MAX_AGE
             unknown = kid not in self._keys
             may_try = self._tried_at is None or now - self._tried_at >= JWKS_MIN_REFETCH
-            if (stale or unknown) and may_try:
-                self._refresh()
+            fetch = (stale or unknown) and may_try and not self._fetching
+            if fetch:
+                self._fetching, self._tried_at = True, now
+            else:
+                return self._keys.get(kid)
+        keys, error = None, ""
+        try:
+            keys = parse_jwks(self._fetch(self.url))
+        except Exception as e:   # noqa: BLE001 — any failure keeps the old keys; the verdict says why
+            error = f"{type(e).__name__}: {e}"[:300]
+        with self._lock:
+            self._fetching = False
+            if keys is not None:
+                self._keys, self._fetched_at = keys, self.clock()
+                if self.last_error:
+                    LOG.info("github-oidc: key set fetched again (%d keys)", len(keys))
+                self.last_error = ""
+            else:
+                self.last_error = error
+                LOG.warning("github-oidc: key set fetch from %s failed: %s", self.url, error)
             return self._keys.get(kid)
 
 

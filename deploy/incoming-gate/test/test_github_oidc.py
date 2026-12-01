@@ -129,6 +129,27 @@ class KeySetTests(unittest.TestCase):
         self.assertEqual(self.stub.calls, 2)
         self.assertIn("unreachable", self.keys.status()["lastError"])
 
+    def test_a_fetch_in_flight_never_holds_other_verifications(self):
+        import threading
+        self.keys.key("k1")
+        self.t[0] += github_oidc.JWKS_MIN_REFETCH
+        entered, release = threading.Event(), threading.Event()
+
+        def slow(url):
+            entered.set()
+            release.wait(5)
+            return json.dumps({"keys": [jwk("k1", N1)]}).encode()
+        self.keys._fetch = slow
+        t = threading.Thread(target=self.keys.key, args=("unknown",))
+        t.start()
+        self.assertTrue(entered.wait(5))
+        # while the fetch is in flight: a known kid answers at once, an unknown one is refused at once (no 2nd fetch)
+        self.assertIsNotNone(self.keys.key("k1"))
+        self.assertIsNone(self.keys.key("other"))
+        release.set()
+        t.join(5)
+        self.assertEqual(self.stub.calls, 1)
+
     def test_unusable_keys_are_skipped(self):
         small = int("f" * 256, 16) | 1                  # 1024 bits
         body = json.dumps({"keys": [jwk("ec", N1, kty="EC"), jwk("enc", N1, use="enc"), jwk("hs", N1, alg="HS256"),
