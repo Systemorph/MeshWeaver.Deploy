@@ -74,7 +74,8 @@ HOP_BY_HOP = frozenset({"connection", "keep-alive", "proxy-authenticate", "proxy
                         "trailer", "trailers", "transfer-encoding", "upgrade"})
 # Never sent upstream: what the gate sets itself (Host, Content-Length, X-Forwarded-*), what only a browser sends
 # (Cookie), and Expect (the gate has already read the request line; the body follows).
-STRIP_REQUEST = HOP_BY_HOP | {"host", "content-length", "expect", "cookie", "forwarded", "x-real-ip"}
+# X-Gate-Authorization is the gate's OWN credential header (github_oidc.GATE_HEADER): checked here, never forwarded.
+STRIP_REQUEST = HOP_BY_HOP | {"host", "content-length", "expect", "cookie", "forwarded", "x-real-ip", "x-gate-authorization"}
 # Never returned to the caller: the receiver's Server banner, any cookie, and what the gate sets itself.
 STRIP_RESPONSE = HOP_BY_HOP | {"server", "content-length", "date"}
 # A raw path may hold only RFC 3986 path characters; a query only query characters. Everything else (a backslash,

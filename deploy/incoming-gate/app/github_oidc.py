@@ -41,6 +41,9 @@ JWKS_MIN_REFETCH = 30.0               # an unknown kid refetches at most this of
 SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
 
 VERIFIED, MISSING, INVALID = "verified", "missing", "invalid"
+# The gate's OWN header for the token, for a caller whose Authorization carries another credential (an mw_ API
+# token, Basic): read first, and never forwarded (gate.STRIP_REQUEST). Same syntax: `Bearer <JWT>`.
+GATE_HEADER = "X-Gate-Authorization"
 
 
 @dataclass(frozen=True)
@@ -177,9 +180,9 @@ class KeySet:
             return self._keys.get(kid)
 
 
-def bearer(headers) -> str | None:
-    """The token of the request's ONE `Authorization: Bearer <token>`, or None."""
-    values = headers.get_all("Authorization") or []
+def bearer(headers, name: str = "Authorization") -> str | None:
+    """The token of the request's ONE `<name>: Bearer <token>`, or None."""
+    values = headers.get_all(name) or []
     if len(values) != 1:
         return None
     scheme, _, token = str(values[0]).strip().partition(" ")
@@ -193,12 +196,13 @@ class Verifier:
         self.clock, self.leeway = clock, leeway
 
     def verify_request(self, headers, policy: Policy) -> Verdict:
-        values = headers.get_all("Authorization") or []
-        if not values:
+        """The token from X-Gate-Authorization when the request carries one, else from Authorization."""
+        name = GATE_HEADER if headers.get_all(GATE_HEADER) else "Authorization"
+        if not headers.get_all(name):
             return Verdict(MISSING, "no Authorization header")
-        token = bearer(headers)
+        token = bearer(headers, name)
         if token is None:
-            return Verdict(INVALID, "Authorization is not one Bearer token")
+            return Verdict(INVALID, f"{name} is not one Bearer token")
         return self.verify(token, policy)
 
     def verify(self, token: str, policy: Policy) -> Verdict:

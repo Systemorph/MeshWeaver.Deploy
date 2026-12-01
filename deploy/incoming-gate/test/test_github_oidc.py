@@ -283,6 +283,23 @@ class Modes(tg.ProxyFixture):
         self.assertEqual(a["byRoute"]["GET /api/version"], {"verified": 1, "missing": 1, "invalid": 1})
         self.assertEqual(len(a["callers"]), 3)
 
+    def test_the_gate_header_carries_the_token_beside_another_authorization_and_is_never_forwarded(self):
+        self.mode("enforce")
+        h = {"Authorization": "Bearer mw_receivers-own-token", "X-Gate-Authorization": "Bearer " + token()}
+        self.assertEqual(self.call("GET", "/control/api/version", headers=h)[0], 200)
+        sent = {k.lower(): v for k, v in tg.Upstream.seen[0][2]}
+        self.assertEqual(sent["authorization"], "Bearer mw_receivers-own-token")
+        self.assertNotIn("x-gate-authorization", sent)
+        # the gate header wins: a bad one is refused even beside a good Authorization
+        h = {"Authorization": "Bearer " + token(), "X-Gate-Authorization": "Bearer junk"}
+        self.assertEqual(self.call("GET", "/control/api/version", headers=h)[0], 401)
+        self.assertEqual(len(tg.Upstream.seen), 1)
+
+    def test_the_gate_header_is_stripped_even_when_the_target_checks_nothing(self):
+        self.mode("off")
+        self.call("GET", "/control/api/version", headers={"X-Gate-Authorization": "Bearer x"})
+        self.assertNotIn("x-gate-authorization", {k.lower() for k, _ in tg.Upstream.seen[0][2]})
+
     def test_off_checks_nothing(self):
         self.mode("off")
         self.assertEqual(self.call("GET", "/control/api/version")[0], 200)

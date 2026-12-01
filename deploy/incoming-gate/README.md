@@ -127,7 +127,10 @@ flowchart LR
      it — admission, combo verification, the build API). That is safe on control: its default scheme is the
      cookie, its Bearer readers act only on its own `mw_` API tokens and ignore any other Bearer, and its webhook
      inbox stores no `Authorization` (`WebhookInbox.DropHeader`). A caller that already sends `Authorization` of
-     another kind cannot also send the OIDC token, and is refused under `enforce` (none does today).
+     another kind (an `mw_` API token, Basic) sends the OIDC token in the gate's OWN header instead,
+     `X-Gate-Authorization: Bearer <JWT>`: the gate reads it first and never forwards it (on every target, in
+     every mode), so the receiver sees exactly the `Authorization` the caller meant for it. A caller with nothing
+     of its own in `Authorization` may use either.
    - The token is never logged or recorded: a record carries the verdict label only.
 4. **Headers, towards the receiver:** everything the caller sent, except the hop-by-hop headers (and any the
    `Connection` header names), `Host` (set to the upstream's host), `Content-Length` (re-sent as read), `Expect`,
