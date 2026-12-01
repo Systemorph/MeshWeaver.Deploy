@@ -568,6 +568,46 @@ class Forwarding(Fixture):
         self.assertEqual(gate.Forwarder(self.cfg).send(t, [], b"{}").kind, "delivered")
         self.assertEqual({k.lower(): v for k, v in Receiver.seen[0][1]}["host"], b"receiver.invalid")
 
+    def test_tls_through_the_tunnel_names_the_receiver_not_the_via_host(self):
+        # the https branch: CONNECT to the via host through the proxy, then TLS with SNI = the receiver's name.
+        # A recording context stands in for TLS (it returns the socket unwrapped, so the plain receiver answers).
+        names = []
+
+        class Recording:
+            def wrap_socket(self, sock, server_hostname=None):
+                names.append(server_hostname)
+                return sock
+
+        t = gate.Target(name="memex", source=gate.PROXY, url="https://receiver.invalid",
+                        connect_via=f"localhost:{self.recv.server_port}")
+        cfg = self.load(proxy=f"127.0.0.1:{self.proxy.server_port}")
+        f = gate.Forwarder(cfg)
+        f._context = lambda target: Recording()
+        conn = f.connection(t, 5)
+        self.assertIsInstance(conn, gate._HTTPSConnection)
+        conn.request("POST", "/x", body=b"{}", headers={"Host": "receiver.invalid"})
+        self.assertEqual(conn.getresponse().status, 202)
+        conn.close()
+        self.assertEqual(ConnectProxy.tunnels, [f"localhost:{self.recv.server_port}"])
+        self.assertEqual(names, ["receiver.invalid"])
+
+    def test_tls_without_connect_via_names_the_url_host(self):
+        names = []
+
+        class Recording:
+            def wrap_socket(self, sock, server_hostname=None):
+                names.append(server_hostname)
+                return sock
+
+        t = gate.Target(name="c", source=gate.PROXY, url=f"https://localhost:{self.recv.server_port}")
+        f = gate.Forwarder(self.load(proxy=f"127.0.0.1:{self.proxy.server_port}"))
+        f._context = lambda target: Recording()
+        conn = f.connection(t, 5)
+        conn.request("POST", "/x", body=b"{}")
+        self.assertEqual(conn.getresponse().status, 202)
+        conn.close()
+        self.assertEqual((ConnectProxy.tunnels, names), ([f"localhost:{self.recv.server_port}"], ["localhost"]))
+
     def test_dial_defaults_to_the_url_port(self):
         t = gate.Target(name="m", source=gate.PROXY, url="https://systemorph.net.example.com",
                         connect_via="control.net.example.com")

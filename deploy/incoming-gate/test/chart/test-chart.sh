@@ -153,6 +153,8 @@ refuse() { local why="$1" says="$2"; shift 2
   grep -qF -- "$says" <<<"$e" || err "refused '$why', but not for that reason: $e"
   echo "refused: $why"; }
 refuse "connectVia is an address" "connectVia"                    -f "$v" --set 'targets[0].connectVia=10.42.0.11'
+refuse "connectVia has port 0" "no valid port"                   -f "$v" --set 'targets[0].connectVia=entry.net.example.com:0'
+refuse "connectVia has port 70000" "no valid port"               -f "$v" --set 'targets[0].connectVia=entry.net.example.com:70000'
 refuse "connectVia is a URL" "connectVia"                         -f "$v" --set 'targets[0].connectVia=https://entry.net.example.com'
 refuse "there are no targets" "targets is empty"                    -f "$v" --set 'targets=null'
 refuse "a github target has no secret" "has no secret"           -f "$v" --set 'targets[0].name=a' --set 'targets[0].source=github' --set 'targets[0].url=https://control.net.example.com/x' --set 'targets[0].events={push}' --set 'targets[0].secrets=null'

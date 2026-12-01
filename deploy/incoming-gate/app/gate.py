@@ -766,7 +766,8 @@ def status(cfg: Config, queue: Queue, hold: Hold, in_flight=None) -> dict:
         "counts": queue.counts(),
         "oldestUndeliveredAgeSeconds": round(now - oldest, 1) if oldest is not None else None,
         "hold": {"on": on, "sinceAgeSeconds": round(now - since, 1) if on and since is not None else None},
-        "targets": {n: {"source": t.source, "url": t.url} for n, t in cfg.targets.items()},
+        "targets": {n: {"source": t.source, "url": t.url, **({"connectVia": t.connect_via} if t.connect_via else {})}
+                    for n, t in cfg.targets.items()},
         "proxy": _proxy_status(cfg, queue, in_flight or {}),
         "alerts": alerts,
     }
