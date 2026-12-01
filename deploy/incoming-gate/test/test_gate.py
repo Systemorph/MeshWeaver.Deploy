@@ -550,6 +550,31 @@ class Forwarding(Fixture):
             out = gate.Forwarder(self.cfg).send(self._target(), [["Content-Type", "application/json"]], b"{}")
             self.assertEqual(out.kind, kind, answer)
 
+    def test_connect_via_tunnels_to_the_via_host_and_keeps_the_receivers_name(self):
+        # the receiver's name does not resolve; only the via host reaches it (a Headscale extraRecords name)
+        t = gate.Target(name="memex", source="github", url="http://receiver.invalid/api/email",
+                        secret_files=("x",), events=("push",), connect_via=f"localhost:{self.recv.server_port}")
+        cfg = self.load(proxy=f"127.0.0.1:{self.proxy.server_port}")
+        out = gate.Forwarder(cfg).send(t, [["Content-Type", "application/json"]], b"{}")
+        self.assertEqual(out.kind, "delivered", out.error)
+        self.assertEqual(ConnectProxy.tunnels, [f"localhost:{self.recv.server_port}"])
+        path, got, _ = Receiver.seen[0]
+        self.assertEqual(path, "/api/email")
+        self.assertEqual({k.lower(): v for k, v in got}["host"], b"receiver.invalid")
+
+    def test_connect_via_without_a_proxy_dials_the_via_host(self):
+        t = gate.Target(name="memex", source="github", url="http://receiver.invalid/x",
+                        secret_files=("x",), events=("push",), connect_via=f"localhost:{self.recv.server_port}")
+        self.assertEqual(gate.Forwarder(self.cfg).send(t, [], b"{}").kind, "delivered")
+        self.assertEqual({k.lower(): v for k, v in Receiver.seen[0][1]}["host"], b"receiver.invalid")
+
+    def test_dial_defaults_to_the_url_port(self):
+        t = gate.Target(name="m", source=gate.PROXY, url="https://systemorph.net.example.com",
+                        connect_via="control.net.example.com")
+        self.assertEqual(t.dial, ("control.net.example.com", 443))
+        self.assertEqual(gate.Target(name="m", source=gate.PROXY, url="https://a.example.com:8443").dial,
+                         ("a.example.com", 8443))
+
     def test_unreachable_receiver_is_retried(self):
         t = gate.Target(name="x", source="github", url="http://127.0.0.1:1/x", secret_files=("x",), events=("push",))
         self.assertEqual(gate.Forwarder(self.cfg).send(t, [], b"{}").kind, "retry")
@@ -653,6 +678,17 @@ class ProxyConfig(Fixture):
         refused("not a normalised path", targets=[proxy_target(routes=[{"method": "GET", "path": "/api/..;x"}])])
         refused("publicHost", targets=[proxy_target()], publicHost="")
         refused("not a CIDR", targets=[proxy_target()], trustedProxies=["10.0.0.1/8"])
+        refused("connectVia", targets=[proxy_target(connectVia="https://control.net.example.com")])
+        refused("connectVia", targets=[proxy_target(connectVia="Control.net.example.com")])
+        refused("connectVia", targets=[proxy_target(connectVia="control.net.example.com:0")])
+        refused("connectVia", targets=[proxy_target(connectVia="control.net.example.com:70000")])
+        refused("connectVia", targets=[proxy_target(connectVia="10.42.0.11")])
+
+    def test_connect_via_is_read_and_shown(self):
+        cfg = self.load(targets=[proxy_target(connectVia="control.net.example.com")], publicHost="hooks.example.com")
+        t = cfg.targets["control"]
+        self.assertEqual((t.connect_via, t.dial), ("control.net.example.com", ("control.net.example.com", 443)))
+        self.assertEqual(self.load(targets=[proxy_target()], publicHost="hooks.example.com").targets["control"].connect_via, "")
 
 
 class Upstream(BaseHTTPRequestHandler):

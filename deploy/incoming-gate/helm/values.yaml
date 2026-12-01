@@ -87,6 +87,11 @@ targets: []
 #    timeoutSeconds: 120                                  # → 504
 #    maxConcurrent: 32                                    # in flight at once; one more → 503 + Retry-After: 5
 #    insecureSkipVerify: false
+#    connectVia: ""                                       # any target: open the TCP connection (the CONNECT) to this
+#                                                         # <dns-name>[:port] instead of the url's host; TLS SNI, the
+#                                                         # certificate check and Host still name the url's host. For a
+#                                                         # name served through another member's TCP forward (Headscale
+#                                                         # dns.extraRecords), which tailscaled's proxy cannot resolve.
 
 # A receiver whose certificate chains to a PRIVATE CA: a ConfigMap in this namespace holding that CA's
 # certificate (PEM; not a secret). The gate then trusts it IN ADDITION to the public roots, so a target can keep
