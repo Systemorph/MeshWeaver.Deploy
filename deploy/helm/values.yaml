@@ -1631,10 +1631,13 @@ config:
     Email__UseManagedIdentity: "false"
     Email__InboundEnabled: "false"
     Email__WebhookBaseUrl: ""
-    # Shared webhook-guard value Graph echoes on every inbound notification; the
-    # /api/email webhook rejects mismatches. Global (same across envs is fine —
-    # each deployment validates against its own configured value).
-    Email__SubscriptionClientState: "meshweaver-emailhook-7f3c9a21e84b46d2b1c05e9af6d3"
+    # The webhook guard Graph echoes on every inbound notification; /api/email rejects a mismatch.
+    # NEVER a committed value: this repository is public, so a literal here is a guard anyone can
+    # read. A deployment with Email__InboundEnabled=true supplies its OWN random value from Key Vault
+    # (a keyVaultSecrets mapping onto Email__SubscriptionClientState; the secret envFrom wins over
+    # this ConfigMap). Empty = no guard configured: the portal then creates no inbox subscription
+    # and refuses every notification, loudly, rather than accept one against a blank value.
+    Email__SubscriptionClientState: ""
     # ---- What the Executive Assistant may SEND as the user (Mail module, MeshWeaver.Plugins).
     # Empty = the module's safe default (mail: DraftOnly; Teams posting: Off). The ONLY value
     # that opens a gate is the word "Send". Set per environment in the overlay.
