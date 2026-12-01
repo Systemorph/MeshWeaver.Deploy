@@ -151,6 +151,8 @@ jobs:
         run: python3 deploy/.github/scripts/build-run.py --self-test
       - name: The package seed's publisher can say no (self-test)
         run: python3 deploy/.github/scripts/nuget-seed.py --self-test
+      - name: The incoming gate's token is minted only for the gate, only when the job may (self-test)
+        run: python3 deploy/.github/scripts/gate_token.py --self-test
       - name: The announcement can say no (self-test)
         run: python3 deploy/.github/scripts/build-host-announcement.py --self-test
       - name: The core-line placement can say no (self-test)
@@ -957,9 +959,11 @@ jobs:
               --runner-image "$ACR/mw-build-host" --runner-digest "$RUNNER_DIGEST" \
               --core-sha "$CORE_SHA" --plugins-sha "$PLUGINS_SHA" --instance "$RUN_URL" --supersedes "$SUPERSEDED")
             SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | sed 's/^.*= /sha256=/')
+            # the job's OIDC token for the incoming gate, from a 0600 file (empty when none can be minted)
+            python3 deploy/.github/scripts/gate_token.py header-file "$URL" "$RUNNER_TEMP/gate.h"
             code=$(curl -sS -o "$RUNNER_TEMP/build-host-resp" -w '%{http_code}' --connect-timeout 10 --max-time 60 \
               -X POST "$URL" -H 'Content-Type: application/json' \
-              -H "X-Hub-Signature-256: $SIG" --data "$BODY") || code=000
+              -H "X-Hub-Signature-256: $SIG" -H "@$RUNNER_TEMP/gate.h" --data "$BODY") || code=000
             echo "POST $URL ($CHANNEL) -> $code"; cat "$RUNNER_TEMP/build-host-resp" || true
             verdict=$(tr -d '\n' < "$RUNNER_TEMP/build-host-resp" 2>/dev/null | sed -n 's/.*"signature"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
             case "$code" in
