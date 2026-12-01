@@ -100,6 +100,11 @@ class Target:
     events: tuple[str, ...] = ()             # github: admitted X-GitHub-Event kinds (ping is always admitted)
     repositories: tuple[str, ...] = ()       # github: admitted repository.full_name (empty = any), lower-case
     insecure_skip_verify: bool = False       # the receiver's certificate is not verified (WireGuard authenticates the peer)
+    # Where the TCP connection goes when it is not the url's own host: "<host>[:port]". TLS SNI, the certificate check
+    # and the Host header still name the url's host. For a name the network serves through another member's TCP
+    # forward (Headscale dns.extraRecords): tailscaled's userspace proxy resolves only peer names itself and sends
+    # every other name to the system resolver, which may answer an address the network cannot route.
+    connect_via: str = ""
     # proxy only (`url` is then the upstream's base, https://<host>[:port])
     routes: tuple["Route", ...] = ()         # the allowlist: anything else is 404 at the gate
     max_body_bytes: int = PROXY_MAX_BODY
@@ -114,6 +119,15 @@ class Target:
         if u.query:
             path += "?" + u.query
         return u.hostname or "", u.port or (443 if u.scheme == "https" else 80), path
+
+    @property
+    def dial(self) -> tuple[str, int]:
+        """The host and port the TCP connection (or the proxy's CONNECT) goes to."""
+        host, port, _ = self.host_port
+        if not self.connect_via:
+            return host, port
+        h, _, p = self.connect_via.partition(":")
+        return h, int(p) if p else port
 
 
 @dataclass(frozen=True)
@@ -202,6 +216,7 @@ def load_config(path: str) -> Config:
             events=tuple(str(e) for e in (t.get("events") or [])),
             repositories=tuple(str(r).lower() for r in (t.get("repositories") or [])),
             insecure_skip_verify=bool(t.get("insecureSkipVerify", False)),
+            connect_via=_connect_via(name, t),
         )
         if source == "github":
             _need(bool(targets[name].events), f"target {name!r}: no events admitted — name the X-GitHub-Event kinds")
@@ -242,6 +257,22 @@ def _network(cidr) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
         raise ConfigError(f"trustedProxies entry {cidr!r} is not a CIDR: {e}") from None
 
 
+CONNECT_VIA = re.compile(r"^(?P<host>[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+)(:(?P<port>[0-9]{1,5}))?$")
+
+
+def _connect_via(name: str, t: dict) -> str:
+    """`connectVia`: a lower-case DNS name with an optional port 1-65535, or absent. Never an address: the network
+    renumbers members, and a name says which member carries the connection."""
+    v = t.get("connectVia")
+    if v in (None, ""):
+        return ""
+    m = CONNECT_VIA.match(str(v))
+    _need(bool(m) and not m.group("host").rsplit(".", 1)[-1].isdigit()
+          and (m.group("port") is None or 0 < int(m.group("port")) <= 65535),
+          f"target {name!r}: connectVia {v!r} must be <dns-name>[:port]")
+    return str(v)
+
+
 def _proxy_target(name: str, t: dict) -> Target:
     """A synchronous machine-call target. Refused: a name that is a webhook prefix, a non-https upstream or one
     with a path/query, no routes, a route whose method or path is not one the matcher can hold exactly."""
@@ -279,6 +310,7 @@ def _proxy_target(name: str, t: dict) -> Target:
         source=PROXY,
         url=f"https://{u.netloc}",
         insecure_skip_verify=bool(t.get("insecureSkipVerify", False)),
+        connect_via=_connect_via(name, t),
         routes=tuple(routes),
         max_body_bytes=positive("maxBodyBytes", PROXY_MAX_BODY, int),
         max_response_bytes=positive("maxResponseBytes", PROXY_MAX_RESPONSE, int),
@@ -629,26 +661,30 @@ class Forwarder:
     def connection(self, target: Target, timeout: float) -> http.client.HTTPConnection:
         """A connection to the target's receiver: through the network's CONNECT proxy when one is configured, TLS
         (and SNI) to the receiver itself. Nothing is sent until the first request goes out."""
-        host, port, _ = target.host_port
+        host, _, _ = target.host_port
+        dhost, dport = target.dial
         ctx = self._context(target)
         # load_config admits https:// only; the plain-HTTP branch exists for the in-image unit tests, which have
         # no certificate tooling (the e2e test proves the TLS path against a real receiver).
         tls = urllib.parse.urlsplit(target.url).scheme == "https"
         if self.cfg.proxy:
             phost, pport = self.cfg.proxy.rsplit(":", 1)
-            conn = (http.client.HTTPSConnection(phost, int(pport), timeout=timeout, context=ctx) if tls
+            conn = (_HTTPSConnection(phost, int(pport), sni=host, timeout=timeout, context=ctx) if tls
                     else http.client.HTTPConnection(phost, int(pport), timeout=timeout))
-            conn.set_tunnel(host, port)   # CONNECT through the network's proxy; TLS (and SNI) to the receiver
+            conn.set_tunnel(dhost, dport)   # CONNECT through the network's proxy; TLS (and SNI) to the receiver
             return conn
-        return (http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx) if tls
-                else http.client.HTTPConnection(host, port, timeout=timeout))
+        return (_HTTPSConnection(dhost, dport, sni=host, timeout=timeout, context=ctx) if tls
+                else http.client.HTTPConnection(dhost, dport, timeout=timeout))
 
     def send(self, target: Target, headers: list[list[str]], body: bytes) -> Outcome:
         _, _, path = target.host_port
         try:
             conn = self.connection(target, self.cfg.forward_timeout)
             try:
-                conn.putrequest("POST", path, skip_accept_encoding=True)
+                host, port, _ = target.host_port
+                default_port = 443 if urllib.parse.urlsplit(target.url).scheme == "https" else 80
+                conn.putrequest("POST", path, skip_host=True, skip_accept_encoding=True)
+                conn.putheader("Host", host if port == default_port else f"{host}:{port}")
                 for name, value in headers:
                     conn.putheader(name, value)
                 conn.putheader("Content-Length", str(len(body)))
@@ -730,15 +766,29 @@ def status(cfg: Config, queue: Queue, hold: Hold, in_flight=None) -> dict:
         "counts": queue.counts(),
         "oldestUndeliveredAgeSeconds": round(now - oldest, 1) if oldest is not None else None,
         "hold": {"on": on, "sinceAgeSeconds": round(now - since, 1) if on and since is not None else None},
-        "targets": {n: {"source": t.source, "url": t.url} for n, t in cfg.targets.items()},
+        "targets": {n: {"source": t.source, "url": t.url, **({"connectVia": t.connect_via} if t.connect_via else {})}
+                    for n, t in cfg.targets.items()},
         "proxy": _proxy_status(cfg, queue, in_flight or {}),
         "alerts": alerts,
     }
 
 
+class _HTTPSConnection(http.client.HTTPSConnection):
+    """An HTTPS connection whose TLS server name (SNI and the certificate check) is fixed to the receiver's name,
+    whatever host the TCP connection or the proxy's CONNECT goes to."""
+
+    def __init__(self, host, port, *, sni: str, timeout, context):
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._sni = sni
+
+    def connect(self):
+        http.client.HTTPConnection.connect(self)   # TCP, and the CONNECT tunnel when one is set
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=self._sni)
+
+
 def _proxy_status(cfg: Config, queue: Queue, in_flight: dict) -> dict:
     counts = queue.proxy_counts()
-    return {n: {"upstream": t.url, "routes": [str(r) for r in t.routes], "inFlight": in_flight.get(n, 0),
+    return {n: {"upstream": t.url, **({"connectVia": t.connect_via} if t.connect_via else {}), "routes": [str(r) for r in t.routes], "inFlight": in_flight.get(n, 0),
                 "maxConcurrent": t.max_concurrent, **counts.get(n, {"byState": {}, "byStatus": {}})}
             for n, t in cfg.targets.items() if t.source == PROXY}
 

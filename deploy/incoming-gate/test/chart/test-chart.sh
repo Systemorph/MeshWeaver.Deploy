@@ -136,6 +136,7 @@ c, r = cfg.targets["control"], cfg.targets["runners"]
 assert (c.url, [str(x) for x in c.routes], c.max_body_bytes, c.timeout_seconds) == (
     "https://control.net.example.com", ["GET /api/version", "PUT /api/builds/seeds/", "POST /api/hooks/Hosting/PlatformBuilds"], 33554432, 120), c
 assert (r.url, r.max_body_bytes, r.timeout_seconds, r.max_concurrent) == ("https://control.net.example.com:8443", 1048576, 30, 4), r
+assert (r.connect_via, r.dial, c.connect_via) == ("entry.net.example.com", ("entry.net.example.com", 8443), ""), (r, c)
 spc = next(d for d in docs if d["kind"] == "SecretProviderClass")
 assert "control" not in spc["spec"]["parameters"]["objects"] and "runners" not in spc["spec"]["parameters"]["objects"]
 print("chart: each proxy target its own Ingress (own ranges, own body limit + timeouts, the main certificate); the webhook Ingress unchanged; the gate loads the rendered config")
@@ -151,6 +152,10 @@ refuse() { local why="$1" says="$2"; shift 2
   if e=$(helm template ig "$c" "$@" 2>&1 >/dev/null); then err "rendered although $why"; fi
   grep -qF -- "$says" <<<"$e" || err "refused '$why', but not for that reason: $e"
   echo "refused: $why"; }
+refuse "connectVia is an address" "connectVia"                    -f "$v" --set 'targets[0].connectVia=10.42.0.11'
+refuse "connectVia has port 0" "no valid port"                   -f "$v" --set 'targets[0].connectVia=entry.net.example.com:0'
+refuse "connectVia has port 70000" "no valid port"               -f "$v" --set 'targets[0].connectVia=entry.net.example.com:70000'
+refuse "connectVia is a URL" "connectVia"                         -f "$v" --set 'targets[0].connectVia=https://entry.net.example.com'
 refuse "there are no targets" "targets is empty"                    -f "$v" --set 'targets=null'
 refuse "a github target has no secret" "has no secret"           -f "$v" --set 'targets[0].name=a' --set 'targets[0].source=github' --set 'targets[0].url=https://control.net.example.com/x' --set 'targets[0].events={push}' --set 'targets[0].secrets=null'
 refuse "a graph target has no clientState" "has no secret"       -f "$v" --set 'targets[0].name=m' --set 'targets[0].source=graph' --set 'targets[0].url=https://portal.net.example.com/x' --set 'targets[0].secrets=null' --set 'targets[0].events=null'

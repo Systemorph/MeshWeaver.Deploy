@@ -15,6 +15,7 @@ targets:
   - name: runners
     source: proxy
     upstream: "https://control.net.example.com:8443"
+    connectVia: entry.net.example.com
     routes: [{ method: GET, path: /health }]
     allowAnySource: true
     reason: hosted runners come from all of Azure; every route is authenticated by the receiver

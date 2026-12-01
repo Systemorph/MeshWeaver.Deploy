@@ -46,6 +46,16 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- $targets := list -}}
 {{- range $t := .Values.targets -}}
 {{- $o := dict "name" $t.name "source" $t.source "insecureSkipVerify" (default false $t.insecureSkipVerify) -}}
+{{- with $t.connectVia -}}
+{{- if or (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+(:[0-9]{1,5})?$" (toString .))) (regexMatch "\\.[0-9]+(:[0-9]+)?$" (toString .)) -}}
+{{- fail (printf "target %q: connectVia %q must be <lower-case dns name>[:port]" $t.name (toString .)) -}}
+{{- end -}}
+{{- $vp := regexFind ":[0-9]+$" (toString .) | trimPrefix ":" -}}
+{{- if and $vp (or (lt (atoi $vp) 1) (gt (atoi $vp) 65535)) -}}
+{{- fail (printf "target %q: connectVia %q has no valid port (1-65535)" $t.name (toString .)) -}}
+{{- end -}}
+{{- $_ := set $o "connectVia" (toString .) -}}
+{{- end -}}
 {{- if eq (toString $t.source) "proxy" -}}
 {{- $routes := list -}}
 {{- range $r := $t.routes -}}
