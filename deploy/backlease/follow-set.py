@@ -569,6 +569,11 @@ def install(a, sh: Runner) -> int:
     return 0
 
 
+# The control instance's build API on its PRIVATE name — the default --api (hand-run passes; first-attach passes its own).
+DEFAULT_API = "https://control.net.meshweaver.cloud/api/builds"
+# The incoming gate (hooks.meshweaver.cloud/control) proxies only READ routes of the build API for GitHub-hosted runners;
+# the runners' claims are not on its list, so a gate base is refused with the reason rather than written as an origin.
+GATE_HOST = "hooks.meshweaver.cloud"
 ORIGIN = re.compile(r"^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?$")
 
 
@@ -584,6 +589,10 @@ def set_control(profile: str, origin: str, sh: Runner, home: Optional[str] = Non
     the reload failed: the plist then already names the new URL (the line says so) and the agent may be unloaded until
     launchd loads it again (the next login, or a re-run of --install)."""
     origin = origin.rstrip("/")
+    if re.match(r"^https://" + re.escape(GATE_HOST) + r"(/|$)", origin):
+        return 1, (f"follow-set: refused — {origin!r} is the incoming gate, which serves only the build API's read routes to "
+                   f"GitHub-hosted runners (the runners' claims are not on its list); a Mac on the network follows control's "
+                   f"private origin, {DEFAULT_API.rsplit('/api/', 1)[0]}")
     if not ORIGIN.match(origin):
         return 1, f"follow-set: refused — {origin!r} is not an https origin with a lower-case host and no path"
     dst = agent_plist(profile, home)
@@ -632,6 +641,9 @@ def self_test() -> int:
     def check(name: str, ok: bool, detail: object = "") -> None:
         if not ok:
             fails.append(f"{name}: {detail}")
+
+    check("the default --api is control's private name, never the retired public one",
+          DEFAULT_API == "https://control.net.meshweaver.cloud/api/builds", DEFAULT_API)
 
     V, T, P, R = "3.1.12784", "sha256:" + "a" * 64, "sha256:" + "b" * 64, "sha256:" + "c" * 64
     good = {"channel": "latest", "platformVersion": V, "testerDigest": T, "portalDigest": P, "runnerDigest": R, "complete": True}
@@ -830,6 +842,10 @@ def self_test() -> int:
         for bad in ("http://control.new.example", "https://control.new.example/api", "https://Control.New.example", "https://u@control.new.example"):
             rc, line = set_control("build", bad, fake, home)
             check(f"set-control: {bad!r} is refused", rc == 1 and "refused" in line, (rc, line))
+        for gate in ("https://hooks.meshweaver.cloud/control", "https://hooks.meshweaver.cloud"):
+            rc, line = set_control("build", gate, fake, home)
+            check(f"set-control: the gate base {gate!r} is refused, naming the private origin instead",
+                  rc == 1 and "incoming gate" in line and "https://control.net.meshweaver.cloud" in line, (rc, line))
         # the AGENT route (a full upgrade with the staged Mac values): the estate keeps every key, apiUrl moved or not
         ag = os.path.join(t, "agent")
         os.makedirs(ag)
@@ -1102,7 +1118,10 @@ def main() -> int:
     ap.add_argument("--profile", default="build")
     ap.add_argument("--channel", default="mac", help="the host's own channel (release build-host-<channel>)")
     ap.add_argument("--follow", default="latest", help="the channel whose sealed set this host follows")
-    ap.add_argument("--api", default="https://control.systemorph.com/api/builds")
+    # control's PRIVATE name (the Macs are on the Headscale network): the public control.systemorph.com loses its machine
+    # routes (owner, 2026-11-30: "no more public access at all"). first-attach.sh passes --api explicitly; this is the
+    # fallback for a hand-run pass.
+    ap.add_argument("--api", default=DEFAULT_API)
     ap.add_argument("--chart", default=None)
     ap.add_argument("--interval", type=int, default=300)
     ap.add_argument("--dry-run", action="store_true")
