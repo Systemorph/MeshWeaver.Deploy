@@ -17,7 +17,7 @@ metadata:
     meshweaver.io/incoming-gate-target: {{ $t.name }}
   annotations:
     {{- if $t.allowAnySource }}
-    # NO address allowlist: every caller is authenticated by the receiver (HMAC or OIDC) on every route.
+    # NO address allowlist: every caller is authenticated (requireGitHubOidc at the gate; HMAC or OIDC at the receiver).
     meshweaver.io/any-source-reason: {{ $t.reason | quote }}
     {{- else }}
     nginx.ingress.kubernetes.io/whitelist-source-range: {{ join "," $t.sourceRanges | quote }}
@@ -26,6 +26,12 @@ metadata:
     nginx.ingress.kubernetes.io/proxy-read-timeout: {{ printf "%d" (add (int64 $l.timeoutSeconds) 5) | quote }}
     nginx.ingress.kubernetes.io/proxy-send-timeout: {{ printf "%d" (add (int64 $l.timeoutSeconds) 5) | quote }}
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    # Per client address (the controller keys its limit on the real client IP): a scanner or a flood is answered by
+    # the controller (503) before it costs the gate a thread. proxyRateLimit, or the target's own rateLimit.
+    {{- $rl := include "incoming-gate.proxyRateLimit" (list $ $t) | fromJson }}
+    nginx.ingress.kubernetes.io/limit-rps: {{ printf "%d" (int64 $rl.rps) | quote }}
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: {{ printf "%d" (int64 $rl.burstMultiplier) | quote }}
+    nginx.ingress.kubernetes.io/limit-connections: {{ printf "%d" (int64 $rl.connections) | quote }}
     {{- with $.Values.ingress.annotations }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

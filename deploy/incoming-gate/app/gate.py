@@ -4,9 +4,10 @@
              → :8080 here: verify (HMAC / Graph clientState) → durable queue (SQLite) → 202 at once
              → a worker per target forwards the ORIGINAL body and headers over the private network
 
-    machine calls → their own Ingress (/<proxy target>/…; that target's source ranges; its body limit)
-             → :8080 here: an explicit {method, path} allowlist → proxied SYNCHRONOUSLY over the private network
-               to the target's upstream; the receiver authenticates (HMAC / OIDC), the gate only narrows
+    machine calls → their own Ingress (/<proxy target>/…; that target's source ranges, per-IP rate limit, body limit)
+             → :8080 here: the caller's GitHub Actions OIDC token (requireGitHubOidc: off | log | enforce) and an
+               explicit {method, path} allowlist → proxied SYNCHRONOUSLY over the private network to the target's
+               upstream; the receiver still authenticates (HMAC / OIDC) on its own
 
 Python standard library only (the image stays small and has nothing to patch but the interpreter).
 
@@ -33,6 +34,8 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import github_oidc
 
 LOG = logging.getLogger("incoming-gate")
 
@@ -111,6 +114,7 @@ class Target:
     max_response_bytes: int = PROXY_MAX_RESPONSE
     timeout_seconds: float = PROXY_TIMEOUT
     max_concurrent: int = PROXY_MAX_CONCURRENT
+    oidc: github_oidc.Policy = github_oidc.Policy()   # the caller's GitHub Actions token (off | log | enforce)
 
     @property
     def host_port(self) -> tuple[str, int, str]:
@@ -316,7 +320,33 @@ def _proxy_target(name: str, t: dict) -> Target:
         max_response_bytes=positive("maxResponseBytes", PROXY_MAX_RESPONSE, int),
         timeout_seconds=positive("timeoutSeconds", PROXY_TIMEOUT, float),
         max_concurrent=positive("maxConcurrent", PROXY_MAX_CONCURRENT, int),
+        oidc=_oidc_policy(name, t),
     )
+
+
+def _oidc_policy(name: str, t: dict) -> github_oidc.Policy:
+    """`requireGitHubOidc`: off (default) | log (verify, record the verdict, forward anyway) | enforce (401 at the gate
+    unless verified). Any mode but off needs the audiences a token may be minted for and the repository owners
+    (by name, `oidcOwners`, or numeric id, `oidcOwnerIds`) whose workflows may call."""
+    mode = str(t.get("requireGitHubOidc", "off"))
+    _need(mode in github_oidc.MODES, f"target {name!r}: requireGitHubOidc {mode!r} is not one of {github_oidc.MODES}")
+    auds = t.get("oidcAudiences") or []
+    owners = t.get("oidcOwners") or []
+    ids = t.get("oidcOwnerIds") or []
+    _need(all(isinstance(x, list) for x in (auds, owners, ids)), f"target {name!r}: oidcAudiences / oidcOwners / oidcOwnerIds must be lists")
+    for a in auds:
+        u = urllib.parse.urlsplit(str(a))
+        _need(isinstance(a, str) and u.scheme == "https" and bool(u.hostname), f"target {name!r}: oidc audience {a!r} must be an https URL")
+    for o in owners:
+        _need(isinstance(o, str) and bool(re.match(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,38})$", o)), f"target {name!r}: oidc owner {o!r} is not a GitHub account name")
+    for i in ids:
+        _need((isinstance(i, int) and not isinstance(i, bool) and i > 0) or (isinstance(i, str) and i.isascii() and i.isdigit()),
+              f"target {name!r}: oidc owner id {i!r} is not a number")
+    if mode != "off":
+        _need(bool(auds), f"target {name!r}: requireGitHubOidc {mode} needs oidcAudiences — the audiences callers mint tokens for")
+        _need(bool(owners or ids), f"target {name!r}: requireGitHubOidc {mode} needs oidcOwners or oidcOwnerIds — whose workflows may call")
+    return github_oidc.Policy(mode=mode, audiences=tuple(auds), owners=tuple(o.lower() for o in owners),
+                              owner_ids=tuple(str(i) for i in ids))
 
 
 def normalise_path(raw: str) -> str | None:
@@ -467,8 +497,12 @@ class Queue:
         self._db.execute("PRAGMA synchronous=FULL")
         self._db.executescript(SCHEMA)
         # a queue written by the webhook-only gate has no duration column yet
-        if "duration_ms" not in {r[1] for r in self._db.execute("PRAGMA table_info(deliveries)").fetchall()}:
+        cols = {r[1] for r in self._db.execute("PRAGMA table_info(deliveries)").fetchall()}
+        if "duration_ms" not in cols:
             self._db.execute("ALTER TABLE deliveries ADD COLUMN duration_ms REAL")
+        # a proxied request's caller verdict (requireGitHubOidc): '' when the target does not check
+        if "auth" not in cols:
+            self._db.execute("ALTER TABLE deliveries ADD COLUMN auth TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         with self._lock:
@@ -491,16 +525,35 @@ class Queue:
         return int(cur.lastrowid)
 
     def record_proxied(self, *, target: str, route: str, verdict: str, state: str, status: int, duration_ms: float,
-                       reason: str = "") -> int:
-        """A proxied request's record: method + route, verdict, state, the status answered and the duration.
-        Never its body, its headers or its query (a token may travel in any of them)."""
+                       reason: str = "", auth: str = "") -> int:
+        """A proxied request's record: method + route, verdict, state, the status answered, the duration and the
+        caller verdict (`auth`: who called, or why the token did not verify). Never its body, its headers, its
+        query or its token."""
         now = self.clock()
         cur = self._x(
-            "INSERT INTO deliveries(source,target,event,delivery_id,received_at,verdict,state,reason,last_status,duration_ms,attempts)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,1)",
-            (PROXY, target, route[:300], "", now, verdict, state, reason[:300], status, round(duration_ms, 1)),
+            "INSERT INTO deliveries(source,target,event,delivery_id,received_at,verdict,state,reason,last_status,duration_ms,attempts,auth)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,1,?)",
+            (PROXY, target, route[:300], "", now, verdict, state, reason[:300], status, round(duration_ms, 1), auth[:400]),
         )
         return int(cur.lastrowid)
+
+    def proxy_auth(self, target: str, since: float | None = None, limit: int = 100) -> dict:
+        """The caller verdicts of one target: per route {verified, missing, invalid} and the distinct callers (the
+        verdict label: repository + workflow when verified, the reason otherwise), newest first."""
+        where, args = "source=? AND target=? AND auth<>''", [PROXY, target]
+        if since is not None:
+            where += " AND received_at>=?"
+            args.append(since)
+        by_route: dict[str, dict] = {}
+        for route, auth, n in self._x(f"SELECT event, auth, COUNT(*) FROM deliveries WHERE {where} GROUP BY event, auth", args).fetchall():
+            outcome = auth.split(" ", 1)[0].rstrip(":")
+            r = by_route.setdefault(route, {github_oidc.VERIFIED: 0, github_oidc.MISSING: 0, github_oidc.INVALID: 0})
+            r[outcome] = r.get(outcome, 0) + n
+        callers = [{"route": route, "auth": auth, "count": n, "lastSeenAgeSeconds": round(self.clock() - last, 1)}
+                   for route, auth, n, last in self._x(
+                       f"SELECT event, auth, COUNT(*), MAX(received_at) FROM deliveries WHERE {where}"
+                       " GROUP BY event, auth ORDER BY MAX(received_at) DESC LIMIT ?", args + [limit]).fetchall()]
+        return {"byRoute": by_route, "callers": callers}
 
     def proxy_counts(self) -> dict[str, dict]:
         out: dict[str, dict] = {}
@@ -585,9 +638,9 @@ class Queue:
 
     def recent(self, limit: int = 50) -> list[dict]:
         rows = self._x("SELECT id, source, target, event, delivery_id, received_at, verdict, state, reason, attempts,"
-                       " delivered_at, last_status, last_error, duration_ms FROM deliveries ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+                       " delivered_at, last_status, last_error, duration_ms, auth FROM deliveries ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         keys = ("id", "source", "target", "event", "deliveryId", "receivedAt", "verdict", "state", "reason", "attempts",
-                "deliveredAt", "lastStatus", "lastError", "durationMs")
+                "deliveredAt", "lastStatus", "lastError", "durationMs", "auth")
         return [dict(zip(keys, r)) for r in rows]
 
 
@@ -747,7 +800,7 @@ class Worker(threading.Thread):
 # ── Status and the loud hold ──────────────────────────────────────────────────────────────────────────────
 
 
-def status(cfg: Config, queue: Queue, hold: Hold, in_flight=None) -> dict:
+def status(cfg: Config, queue: Queue, hold: Hold, in_flight=None, keys: "github_oidc.KeySet | None" = None) -> dict:
     now = queue.clock()
     on = hold.on()
     since = hold.since()
@@ -769,6 +822,7 @@ def status(cfg: Config, queue: Queue, hold: Hold, in_flight=None) -> dict:
         "targets": {n: {"source": t.source, "url": t.url, **({"connectVia": t.connect_via} if t.connect_via else {})}
                     for n, t in cfg.targets.items()},
         "proxy": _proxy_status(cfg, queue, in_flight or {}),
+        **({"githubOidc": {"keySet": keys.status()}} if keys is not None else {}),
         "alerts": alerts,
     }
 
@@ -789,7 +843,10 @@ class _HTTPSConnection(http.client.HTTPSConnection):
 def _proxy_status(cfg: Config, queue: Queue, in_flight: dict) -> dict:
     counts = queue.proxy_counts()
     return {n: {"upstream": t.url, **({"connectVia": t.connect_via} if t.connect_via else {}), "routes": [str(r) for r in t.routes], "inFlight": in_flight.get(n, 0),
-                "maxConcurrent": t.max_concurrent, **counts.get(n, {"byState": {}, "byStatus": {}})}
+                "maxConcurrent": t.max_concurrent, **counts.get(n, {"byState": {}, "byStatus": {}}),
+                "githubOidc": {"mode": t.oidc.mode, "audiences": list(t.oidc.audiences), "owners": list(t.oidc.owners),
+                               "ownerIds": list(t.oidc.owner_ids),
+                               **(queue.proxy_auth(n) if t.oidc.mode != "off" else {})}}
             for n, t in cfg.targets.items() if t.source == PROXY}
 
 
@@ -866,10 +923,12 @@ class _CallerGone(Exception):
 
 
 class Gate:
-    def __init__(self, cfg: Config, queue: Queue, forwarder: "Forwarder | None" = None):
+    def __init__(self, cfg: Config, queue: Queue, forwarder: "Forwarder | None" = None,
+                 verifier: "github_oidc.Verifier | None" = None):
         self.cfg, self.queue = cfg, queue
         self.hold = Hold(cfg, queue)
         self.forwarder = forwarder or Forwarder(cfg)
+        self.verifier = verifier or github_oidc.Verifier()
         self._slots = {n: threading.BoundedSemaphore(t.max_concurrent) for n, t in cfg.targets.items() if t.source == PROXY}
         self._flight_lock = threading.Lock()
         self._in_flight = {n: 0 for n in self._slots}
@@ -892,23 +951,27 @@ class Gate:
     def proxy(self, h, method: str, target: Target) -> None:
         """Proxy ONE allowlisted request synchronously and answer the caller with the receiver's answer.
 
-        `h` is the request handler (path, headers, rfile, client_address, and the response methods). The gate
-        verifies no signature here — the receiver authenticates every route — it only narrows: the route, the
-        size, the time, the concurrency, the hold. Every request is a record (method + route, status, duration)."""
+        `h` is the request handler (path, headers, rfile, client_address, and the response methods). The gate checks
+        the CALLER (requireGitHubOidc: its GitHub Actions token) and narrows: the route, the size, the time, the
+        concurrency, the hold. The receiver still authenticates every route itself, so `Authorization` travels on
+        unchanged (control ignores a Bearer that is not its own `mw_` token, and its webhook inbox stores no
+        Authorization). Every request is a record (method + route, status, duration, caller verdict)."""
         t0 = time.monotonic()
         label = f"{method} (no route)"
+        auth = ""
 
         def record(verdict: str, state: str, code: int, reason: str = "") -> None:
             ms = (time.monotonic() - t0) * 1000
             self.queue.record_proxied(target=target.name, route=label, verdict=verdict, state=state, status=code,
-                                      duration_ms=ms, reason=reason)
+                                      duration_ms=ms, reason=reason, auth=auth)
             log = LOG.info if state == PROXIED else LOG.warning
-            log("proxy %s %s → %s %s %.0fms%s", target.name, label, code, state, ms, f": {reason}" if reason else "")
+            log("proxy %s %s → %s %s %.0fms%s%s", target.name, label, code, state, ms, f": {reason}" if reason else "",
+                f" [oidc {auth}]" if auth else "")
 
         def refuse(code: int, reason: str, state: str = REFUSED, extra=(), drain: int = 0) -> None:
             if drain:
                 _drain(h.rfile, drain)
-            msg = {404: b"not found\n", 503: b"unavailable\n"}.get(code, b"refused\n")
+            msg = {401: b"unauthorized\n", 404: b"not found\n", 503: b"unavailable\n"}.get(code, b"refused\n")
             answer(h, code, msg, extra)
             record("refused", state, code, reason)
 
@@ -932,9 +995,18 @@ class Gate:
             return refuse(400, "query not well formed", drain=drainable)
         rest_raw, rest = raw_path[len(target.name) + 1:], decoded[len(target.name) + 1:]
         route = next((r for r in target.routes if r.matches(method, rest)), None)
+        if route is not None:
+            label = str(route)
+        # The caller's identity BEFORE the allowlist answers: under `enforce` an unauthenticated caller learns
+        # nothing (401 for every path, listed or not) and nothing of its request reaches the upstream.
+        if target.oidc.mode != "off":
+            v = self.verifier.verify_request(h.headers, target.oidc)
+            auth = v.label() if v.ok else f"{v.label()} ua={str(h.headers.get('User-Agent') or '')[:80]}"
+            if not v.ok and target.oidc.mode == "enforce":
+                return refuse(401, "no verified GitHub Actions token",
+                              extra=[("WWW-Authenticate", 'Bearer realm="incoming-gate"')], drain=drainable)
         if route is None:
             return refuse(404, "no route", drain=drainable)
-        label = str(route)
 
         te = (h.headers.get("Transfer-Encoding") or "").strip().lower()
         if te not in ("", "identity"):
@@ -1190,7 +1262,7 @@ def make_public_handler(gate: Gate):
     return Public
 
 
-def make_admin_handler(cfg: Config, queue: Queue, hold: Hold, in_flight=lambda: {}):
+def make_admin_handler(cfg: Config, queue: Queue, hold: Hold, in_flight=lambda: {}, keys=None):
     class Admin(BaseHTTPRequestHandler):
         server_version = "incoming-gate-admin"
         sys_version = ""
@@ -1216,7 +1288,7 @@ def make_admin_handler(cfg: Config, queue: Queue, hold: Hold, in_flight=lambda: 
                 except Exception as e:
                     self._json(503, {"ok": False, "error": type(e).__name__})
             elif p == "/status":
-                doc = status(cfg, queue, hold, in_flight())
+                doc = status(cfg, queue, hold, in_flight(), keys)
                 doc["recent"] = queue.recent(50)
                 self._json(200, doc)
             else:
@@ -1243,12 +1315,17 @@ def serve(cfg: Config) -> None:
 
     threading.Thread(target=monitor, name="monitor", daemon=True).start()
     public = ThreadingHTTPServer(("0.0.0.0", cfg.public_port), make_public_handler(gate))
-    admin = ThreadingHTTPServer((cfg.admin_bind, cfg.admin_port), make_admin_handler(cfg, queue, gate.hold, gate.in_flight))
+    checks = any(t.oidc.mode != "off" for t in cfg.targets.values())
+    admin = ThreadingHTTPServer((cfg.admin_bind, cfg.admin_port),
+                                make_admin_handler(cfg, queue, gate.hold, gate.in_flight, gate.verifier.keys if checks else None))
+    if checks:   # the key set is fetched before the first caller needs it (a failure is retried on use)
+        threading.Thread(target=lambda: gate.verifier.keys.key(""), name="jwks", daemon=True).start()
     public.daemon_threads = admin.daemon_threads = True
     threading.Thread(target=admin.serve_forever, name="admin", daemon=True).start()
     check_alerts(cfg, queue, gate.hold)
     LOG.info("listening: deliveries :%d, status :%d; targets: %s; hold: %s", cfg.public_port, cfg.admin_port,
-             ", ".join(f"{t.source}/{t.name}" for t in cfg.targets.values()), gate.hold.on())
+             ", ".join(f"{t.source}/{t.name}" + (f" (oidc {t.oidc.mode})" if t.oidc.mode != "off" else "")
+                       for t in cfg.targets.values()), gate.hold.on())
     try:
         public.serve_forever()
     finally:

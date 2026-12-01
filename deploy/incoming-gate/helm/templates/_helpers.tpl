@@ -65,6 +65,10 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- $_ := set $o "routes" $routes -}}
 {{- $l := include "incoming-gate.proxyLimits" $t | fromJson -}}
 {{- range $k, $v := $l -}}{{- $_ := set $o $k $v -}}{{- end -}}
+{{- with $t.requireGitHubOidc -}}{{- $_ := set $o "requireGitHubOidc" (toString .) -}}{{- end -}}
+{{- with $t.oidcAudiences -}}{{- $_ := set $o "oidcAudiences" . -}}{{- end -}}
+{{- with $t.oidcOwners -}}{{- $_ := set $o "oidcOwners" . -}}{{- end -}}
+{{- with $t.oidcOwnerIds -}}{{- $_ := set $o "oidcOwnerIds" . -}}{{- end -}}
 {{- else -}}
 {{- $_ := set $o "url" $t.url -}}
 {{- end -}}
@@ -91,6 +95,15 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{/* A proxy target's limits with their defaults (JSON): the gate's config and the proxy Ingress read the same numbers. */}}
 {{- define "incoming-gate.proxyLimits" -}}
 {{- dict "maxBodyBytes" (int64 (default 33554432 .maxBodyBytes)) "maxResponseBytes" (int64 (default 33554432 .maxResponseBytes)) "timeoutSeconds" (int64 (default 120 .timeoutSeconds)) "maxConcurrent" (int64 (default 32 .maxConcurrent)) | toJson -}}
+{{- end -}}
+
+{{/* A proxy target's per-client-address rate limit (JSON): the chart default, then the target's own `rateLimit`. */}}
+{{- define "incoming-gate.proxyRateLimit" -}}
+{{- $root := index . 0 -}}
+{{- $t := index . 1 -}}
+{{- $d := $root.Values.proxyRateLimit | default dict -}}
+{{- $o := $t.rateLimit | default dict -}}
+{{- dict "rps" (int64 (default $d.rps $o.rps)) "burstMultiplier" (int64 (default $d.burstMultiplier $o.burstMultiplier)) "connections" (int64 (default $d.connections $o.connections)) | toJson -}}
 {{- end -}}
 
 {{/* The proxy targets, in declaration order. */}}
@@ -167,7 +180,7 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- include "incoming-gate.validateCidr" (list "ingress.controllerCidrs" (toString $r)) }}
 {{- end }}
 {{- range $k, $_ := .Values.ingress.annotations }}
-{{- if has $k (list "nginx.ingress.kubernetes.io/whitelist-source-range" "nginx.ingress.kubernetes.io/proxy-body-size" "nginx.ingress.kubernetes.io/proxy-read-timeout" "nginx.ingress.kubernetes.io/proxy-send-timeout" "nginx.ingress.kubernetes.io/server-snippet" "nginx.ingress.kubernetes.io/configuration-snippet" "cert-manager.io/cluster-issuer" "cert-manager.io/issuer") }}
+{{- if has $k (list "nginx.ingress.kubernetes.io/whitelist-source-range" "nginx.ingress.kubernetes.io/proxy-body-size" "nginx.ingress.kubernetes.io/proxy-read-timeout" "nginx.ingress.kubernetes.io/proxy-send-timeout" "nginx.ingress.kubernetes.io/limit-rps" "nginx.ingress.kubernetes.io/limit-rpm" "nginx.ingress.kubernetes.io/limit-burst-multiplier" "nginx.ingress.kubernetes.io/limit-connections" "nginx.ingress.kubernetes.io/limit-whitelist" "nginx.ingress.kubernetes.io/server-snippet" "nginx.ingress.kubernetes.io/configuration-snippet" "cert-manager.io/cluster-issuer" "cert-manager.io/issuer") }}
 {{- fail (printf "ingress.annotations must not set %s — the chart owns it" $k) }}
 {{- end }}
 {{- end }}
@@ -288,6 +301,29 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
 {{- if or (not (regexMatch "^(/[-A-Za-z0-9._~!$&'()*+,;=:@]+)+/?$" $p)) (regexMatch "(^|/)\\.\\.?(;[^/]*)?(/|$)" $p) }}
 {{- fail (printf "target %q: route path %q is not a normalised path (no '..', '.', '..;x', '//', '%%', '\\', spaces)" $n $p) }}
+{{- end }}
+{{- end }}
+{{- $mode := toString (default "off" $t.requireGitHubOidc) }}
+{{- if not (has $mode (list "off" "log" "enforce")) }}
+{{- fail (printf "target %q: requireGitHubOidc %q is not off, log or enforce" $n $mode) }}
+{{- end }}
+{{- if ne $mode "off" }}
+{{- if not $t.oidcAudiences }}
+{{- fail (printf "target %q: requireGitHubOidc %s needs oidcAudiences — the audiences callers mint their GitHub Actions tokens for" $n $mode) }}
+{{- end }}
+{{- if not (or $t.oidcOwners $t.oidcOwnerIds) }}
+{{- fail (printf "target %q: requireGitHubOidc %s needs oidcOwners or oidcOwnerIds — whose workflows may call" $n $mode) }}
+{{- end }}
+{{- end }}
+{{- range $a := $t.oidcAudiences }}
+{{- if not (regexMatch "^https://[^/\\s]+" (toString $a)) }}
+{{- fail (printf "target %q: oidc audience %q must be an https URL" $n (toString $a)) }}
+{{- end }}
+{{- end }}
+{{- $rl := include "incoming-gate.proxyRateLimit" (list $root $t) | fromJson }}
+{{- range $k := list "rps" "burstMultiplier" "connections" }}
+{{- if lt (int64 (index $rl $k)) 1 }}
+{{- fail (printf "target %q: rateLimit.%s must be a positive whole number (proxyRateLimit holds the default)" $n $k) }}
 {{- end }}
 {{- end }}
 {{- if $t.allowAnySource }}

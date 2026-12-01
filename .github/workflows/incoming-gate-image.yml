@@ -75,6 +75,17 @@ jobs:
             grep -q "$want" "negative-$suite.log" || { echo "::error::the $suite tests exited $code, but not on the signature assertion"; exit 1; }
             echo "negative control: the $suite tests exited $code with verification disabled, as they must"
           done
+      - name: Negative control — the tests go RED when the GitHub OIDC signature check admits anything
+        run: |
+          set -euo pipefail
+          mutate='cp -r /opt/incoming-gate /tmp/m && sed -i "s/return hmac.compare_digest(em, expected)/return True/" /tmp/m/github_oidc.py && ! cmp -s /opt/incoming-gate/github_oidc.py /tmp/m/github_oidc.py'
+          code=0
+          docker run --rm --entrypoint sh incoming-gate:test -c "$mutate && cd /tmp && PYTHONPATH=/tmp/m python3 -m unittest discover -s /test -p 'test_*.py'" > negative-oidc.log 2>&1 || code=$?
+          cat negative-oidc.log
+          [ "$code" -ne 0 ] || { echo "::error::the unit tests PASSED with the OIDC signature check disabled — their assertions cannot fail"; exit 1; }
+          [ "$code" -lt 125 ] || { echo "::error::the negative-control container failed to run (exit $code), not the assertion"; exit 1; }
+          grep -q '^FAIL: test_the_signature_must_be_the_keys' negative-oidc.log || { echo "::error::the unit tests exited $code, but not on the OIDC signature assertion"; exit 1; }
+          echo "negative control: the unit tests exited $code with the OIDC signature check disabled, as they must"
       - name: End to end — a real control server, a member on the private network only, the gate in front
         run: |
           set -euo pipefail

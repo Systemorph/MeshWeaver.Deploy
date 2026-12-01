@@ -86,12 +86,26 @@ targets: []
 #    maxResponseBytes: 33554432                           # 32 MiB; a larger answer → 502 (or cut, when undeclared)
 #    timeoutSeconds: 120                                  # → 504
 #    maxConcurrent: 32                                    # in flight at once; one more → 503 + Retry-After: 5
+#    requireGitHubOidc: off                               # the CALLER's GitHub Actions OIDC token, checked at the gate:
+#                                                         #   off | log (verify + record, forward anyway) | enforce (401)
+#    oidcAudiences: [https://control.example.com]         # the audiences a token may be minted for (any mode but off)
+#    oidcOwners: [acme]                                   # repository_owner names whose workflows may call, and/or
+#    oidcOwnerIds: [4242]                                 # repository_owner_id values (survive a rename)
+#    rateLimit: { rps: 20, burstMultiplier: 5, connections: 32 }   # per client address; defaults: proxyRateLimit
 #    insecureSkipVerify: false
 #    connectVia: ""                                       # any target: open the TCP connection (the CONNECT) to this
 #                                                         # <dns-name>[:port] instead of the url's host; TLS SNI, the
 #                                                         # certificate check and Host still name the url's host. For a
 #                                                         # name served through another member's TCP forward (Headscale
 #                                                         # dns.extraRecords), which tailscaled's proxy cannot resolve.
+
+# Every proxy target's Ingress limits each CLIENT ADDRESS (nginx limit-rps / limit-burst-multiplier /
+# limit-connections; over it the controller answers 503). A target's own `rateLimit` overrides any of the three.
+# The webhook Ingress has none: GitHub does not redeliver a refused delivery.
+proxyRateLimit:
+  rps: 20
+  burstMultiplier: 5
+  connections: 32
 
 # A receiver whose certificate chains to a PRIVATE CA: a ConfigMap in this namespace holding that CA's
 # certificate (PEM; not a secret). The gate then trusts it IN ADDITION to the public roots, so a target can keep

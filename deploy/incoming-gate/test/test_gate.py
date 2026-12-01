@@ -788,7 +788,9 @@ class Upstream(BaseHTTPRequestHandler):
     do_POST = do_PUT
 
 
-class Proxying(Fixture):
+class ProxyFixture(Fixture):
+    """An upstream, a CONNECT proxy and the gate's public port — no tests of its own."""
+
     def setUp(self):
         super().setUp()
         Upstream.seen, ConnectProxy.tunnels = [], []
@@ -805,7 +807,7 @@ class Proxying(Fixture):
         # load_config admits https:// only; the unit tests' receiver is plain HTTP (the e2e test proves TLS)
         targets = dict(cfg.targets, control=dataclasses.replace(t, url=f"http://localhost:{self.up.server_port}"))
         self.cfg = dataclasses.replace(cfg, targets=targets)
-        self.gate = gate.Gate(self.cfg, self.queue)
+        self.gate = gate.Gate(self.cfg, self.queue, verifier=getattr(self, "verifier", None))
         if hasattr(self, "front"):
             self.front.shutdown()
             self.front.server_close()
@@ -855,6 +857,8 @@ class Proxying(Fixture):
             time.sleep(0.025)
         return rows
 
+
+class Proxying(ProxyFixture):
     # the allowlist
 
     def test_exact_route_is_proxied_and_answered_with_the_receivers_answer(self):

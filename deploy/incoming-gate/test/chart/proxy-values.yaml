@@ -22,3 +22,8 @@ targets:
     maxBodyBytes: 1048576
     timeoutSeconds: 30
     maxConcurrent: 4
+    requireGitHubOidc: enforce
+    oidcAudiences: ["https://control.example.com"]
+    oidcOwners: [acme]
+    oidcOwnerIds: [4242]
+    rateLimit: { rps: 5 }
