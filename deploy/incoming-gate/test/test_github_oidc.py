@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import sqlite3
 import unittest
 
@@ -440,6 +441,24 @@ class Allow(tg.ProxyFixture):
         self.assertEqual(self.post(b"z" * 64)[0], 201)
         self.assertIn("over 64, not verified", self.proxy_rows(2)[0]["auth"] + self.proxy_rows(2)[1]["auth"])
 
+    def test_enforce_answers_an_unadmitted_caller_401_before_the_hold_and_the_size_limit(self):
+        self.mode("enforce")
+        open(self.hold_file, "w").close()
+        self.assertEqual(self.post(b"{}", None)[0], 401)                    # not 503: the hold is not revealed
+        self.assertEqual(self.post(b"{}", b"wrong")[0], 401)
+        self.assertEqual(self.post(b"{}")[0], 503)                          # an admitted caller meets the hold
+        os.remove(self.hold_file)
+        self.assertEqual(self.post(b"z" * (2 * 1024 * 1024), None)[0], 401)  # over the rule's limit: 401, not 413
+        self.assertEqual(tg.Upstream.seen, [])
+
+    def test_log_reads_a_signed_body_once_and_the_hold_still_answers(self):
+        self.mode("log")
+        open(self.hold_file, "w").close()
+        self.assertEqual(self.post(b'{"h":1}')[0], 503)
+        os.remove(self.hold_file)
+        self.assertEqual(self.post(b'{"h":2}')[0], 201)
+        self.assertEqual([b for *_, b in tg.Upstream.seen], [b'{"h":2}'])
+
     def test_a_verified_token_needs_no_signature(self):
         self.mode("enforce")
         code, _, _ = self.call("POST", HOOK, b"{}", {"Authorization": "Bearer " + token()})
@@ -511,6 +530,8 @@ class AllowConfig(tg.Fixture):
                 ([self.rule(secretFiles=[], sources=["10.0.0.1/8"])], {}, "not a CIDR"),
                 ([self.rule(secretFiles=[], sources=["0.0.0.0/0"])], {}, "admits every address"),
                 ([self.rule(maxBodyBytes=0)], {}, "maxBodyBytes"),
+                ([self.rule(secretFiles=[], sources=["10.0.0.0/8"], maxBodyBytes=1024)], {}, "applies to a signature rule only"),
+                ([self.rule(), self.rule(name="other", secretFiles=[], sources=["10.0.0.0/8"])], {}, "overlaps"),
                 ([self.rule(maxBodyBytes=64 * 1024 * 1024)], {}, "maxBodyBytes")):
             with self.assertRaisesRegex(gate.ConfigError, msg, msg=msg):
                 self.proxy(allow, **kv)

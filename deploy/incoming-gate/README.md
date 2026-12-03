@@ -143,8 +143,10 @@ flowchart LR
        unchanged. The secrets are vault objects mounted as files like every other.
      - `sources: [<CIDR>…]` — the client address (the controller's `X-Real-IP` from `controllerCidrs`, never a
        header from anyone else); `/0` is refused.
-     Under `enforce` a request the rule does not admit is `401` exactly as an unverified caller is, and nothing
-     reaches the upstream. Under `log` the same decision is RECORDED and everything is forwarded: `/status` →
+     Under `enforce` a request the rule does not admit is `401` exactly as an unverified caller is — decided
+     before the hold, the size limit and the framing checks, so it learns nothing more — and nothing reaches the
+     upstream. Two rules whose routes overlap are refused (one request, one rule), and `maxBodyBytes` on an address
+     rule is refused (it reads no body). Under `log` the same decision is RECORDED and everything is forwarded: `/status` →
      `proxy.<target>.githubOidc.byRoute` counts `allowed` apart from `missing` / `invalid`, `allow` lists the
      rules, and a caller a rule saw but did not admit carries `[allow <rule>: no signature | signature does not
      match | source not listed]` in its label — so the log says who `enforce` would refuse before it does. A

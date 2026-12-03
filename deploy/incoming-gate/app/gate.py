@@ -399,6 +399,10 @@ def _oidc_allow(name: str, t: dict, oidc: github_oidc.Policy, routes: tuple[Rout
                 raise ConfigError(f"target {name!r}: oidcAllow {rn!r}: source {c!r} is not a CIDR: {e}") from None
             _need(n.prefixlen > 0, f"target {name!r}: oidcAllow {rn!r}: source {c} admits every address")
             nets.append(n)
+        _need(not (sources and "maxBodyBytes" in r), f"target {name!r}: oidcAllow {rn!r}: maxBodyBytes applies to a signature rule only — an address rule reads no body")
+        for x in rules:
+            _need(not (x.route.method == method and (x.route.matches(method, path) or route.matches(method, x.route.path))),
+                  f"target {name!r}: oidcAllow {rn!r} overlaps {x.name!r} ({route} / {x.route}) — one request, one rule")
         mb = r.get("maxBodyBytes", ALLOW_SIGNED_MAX_BODY)
         _need(isinstance(mb, int) and not isinstance(mb, bool) and 0 < mb <= max_body,
               f"target {name!r}: oidcAllow {rn!r}: maxBodyBytes {mb!r} must be a positive whole number up to the target's {max_body}")
@@ -1109,21 +1113,22 @@ class Gate:
             return refuse(404, "no route", drain=drainable)
 
         te = (h.headers.get("Transfer-Encoding") or "").strip().lower()
+        malformed = te not in ("", "identity") or len(set(lengths)) > 1 or (lengths and not str(lengths[0]).strip().isdigit())
+        # A caller a signature rule has not admitted yet is decided FIRST under `enforce`: it learns nothing the
+        # unverified caller does not (no 411/400/413, no hold), exactly the 401 every other unverified caller gets.
+        if signed is not None and enforce and (malformed or int(lengths[0] if lengths else 0) > signed.max_body_bytes):
+            auth = (f"{auth} [allow {signed.name}: " + ("body length not readable" if malformed else
+                    f"body {lengths[0]} bytes over {signed.max_body_bytes}, not verified") + "]")
+            return refuse(401, "no verified GitHub Actions token", extra=unauthorised, drain=0 if malformed else drainable)
         if te not in ("", "identity"):
             return refuse(411, "chunked request body (send Content-Length)")
         if len(set(lengths)) > 1 or (lengths and not str(lengths[0]).strip().isdigit()):
             return refuse(400, "Content-Length not one number")
         length = int(lengths[0]) if lengths else 0
-        if length > target.max_body_bytes:
-            return refuse(413, f"body {length} bytes over {target.max_body_bytes}")
-        if self.hold.on():
-            return refuse(503, "hold on", HELD, [("Retry-After", "30")], drain=length)
         body = None
         if signed is not None:
-            if length > signed.max_body_bytes:
+            if length > signed.max_body_bytes:   # `log` only: `enforce` answered above
                 auth = f"{auth} [allow {signed.name}: body {length} bytes over {signed.max_body_bytes}, not verified]"
-                if enforce:
-                    return refuse(401, "no verified GitHub Actions token", extra=unauthorised, drain=length)
             else:
                 try:
                     body = _read_exact(h.rfile, length)
@@ -1137,9 +1142,14 @@ class Gate:
                     auth = f"{auth} [allow {signed.name}: {why}]"
                     if enforce:
                         return refuse(401, "no verified GitHub Actions token", extra=unauthorised)
+        unread = 0 if body is not None else length   # a body the gate already read is not drained again
+        if length > target.max_body_bytes:
+            return refuse(413, f"body {length} bytes over {target.max_body_bytes}")
+        if self.hold.on():
+            return refuse(503, "hold on", HELD, [("Retry-After", "30")], drain=unread)
         slot = self._slots[target.name]
         if not slot.acquire(blocking=False):
-            return refuse(503, f"{target.max_concurrent} requests in flight", SATURATED, [("Retry-After", "5")], drain=length)
+            return refuse(503, f"{target.max_concurrent} requests in flight", SATURATED, [("Retry-After", "5")], drain=unread)
         with self._flight_lock:
             self._in_flight[target.name] += 1
         try:
