@@ -131,6 +131,8 @@ assert raw["publicHost"] == "hooks.example.com" and raw["trustedProxies"] == ["1
 d = tempfile.mkdtemp()
 for t in raw["targets"]:
     t["secretFiles"] = [open(os.path.join(d, os.path.basename(f)), "w").name for f in t.get("secretFiles", [])]
+    for a in t.get("oidcAllow", []):
+        a["secretFiles"] = [open(os.path.join(d, os.path.basename(f)), "w").name for f in a.get("secretFiles", [])]
     if "clientStateFile" in t:
         t["clientStateFile"] = open(os.path.join(d, "cs"), "w").name
 raw["dbPath"] = os.path.join(d, "q.db")
@@ -143,8 +145,17 @@ assert (r.url, r.max_body_bytes, r.timeout_seconds, r.max_concurrent) == ("https
 assert (r.connect_via, r.dial, c.connect_via) == ("entry.net.example.com", ("entry.net.example.com", 8443), ""), (r, c)
 assert (r.oidc.mode, r.oidc.audiences, r.oidc.owners, r.oidc.owner_ids) == ("enforce", ("https://control.example.com",), ("acme",), ("4242",)), r.oidc
 assert c.oidc.mode == "off" and "requireGitHubOidc" not in next(t for t in raw["targets"] if t["name"] == "control"), c.oidc
+# oidcAllow: the signature rule's vault object mounted as the file its rule names, the address rule as CIDRs
+allow = [(a.name, str(a.route), [os.path.basename(f) for f in a.secret_files], [str(n) for n in a.sources], a.max_body_bytes) for a in r.oidc_allow]
+assert allow == [("signed", "POST /api/hooks/Hosting/PlatformBuilds", ["runners.allow-signed.0"], [], 65536),
+                 ("in-cluster", "GET /health", [], ["10.244.0.0/16"], 1048576)], allow
+assert c.oidc_allow == (), c.oidc_allow
 spc = next(d for d in docs if d["kind"] == "SecretProviderClass")
-assert "control" not in spc["spec"]["parameters"]["objects"] and "runners" not in spc["spec"]["parameters"]["objects"]
+objs = {o["objectAlias"]: o["objectName"] for o in (yaml.safe_load(x) for x in yaml.safe_load(spc["spec"]["parameters"]["objects"])["array"])}
+assert objs.get("runners.allow-signed.0") == "org-webhook-secret", objs
+assert not any(k.startswith("control") for k in objs), objs
+rendered = next(t for t in json.loads(cm["data"]["config.json"])["targets"] if t["name"] == "runners")["oidcAllow"][0]["secretFiles"]
+assert rendered == ["/var/run/secrets/incoming-gate/runners.allow-signed.0"], rendered
 print("chart: each proxy target its own Ingress (own ranges, own body limit + timeouts, the main certificate); the webhook Ingress unchanged; the gate loads the rendered config")
 PY
 
@@ -162,6 +173,13 @@ refuse "requireGitHubOidc is not a mode" "is not off, log or enforce" -f "$v" -f
 refuse "an oidc mode has no audiences" "needs oidcAudiences"     -f "$v" -f "$pv" --set 'targets[4].oidcAudiences=null'
 refuse "an oidc mode has no owners" "needs oidcOwners"          -f "$v" -f "$pv" --set 'targets[4].oidcOwners=null' --set 'targets[4].oidcOwnerIds=null'
 refuse "an oidc audience is not https" "must be an https URL"   -f "$v" -f "$pv" --set 'targets[4].oidcAudiences[0]=http://x.example.com'
+refuse "oidcAllow on a target that checks no token" "oidcAllow needs requireGitHubOidc" -f "$v" -f "$pv" --set 'targets[4].requireGitHubOidc=off'
+refuse "an oidcAllow rule names both a signature and sources" "exactly one of" -f "$v" -f "$pv" --set 'targets[4].oidcAllow[1].signature.secrets[0]=org-webhook-secret'
+refuse "an oidcAllow rule names neither" "exactly one of"      -f "$v" -f "$pv" --set 'targets[4].oidcAllow[1].sources=null'
+refuse "an oidcAllow secret is not a vault object" "is not a vault object name" -f "$v" -f "$pv" --set 'targets[4].oidcAllow[0].signature.secrets[0]=a/b'
+refuse "an oidcAllow source is not a CIDR" "is not a CIDR"     -f "$v" -f "$pv" --set 'targets[4].oidcAllow[1].sources[0]=10.244.0.1/16x'
+refuse "an oidcAllow source is the internet" "admits the whole internet" -f "$v" -f "$pv" --set 'targets[4].oidcAllow[1].sources[0]=0.0.0.0/0'
+refuse "an oidcAllow name is declared twice" "declared twice"  -f "$v" -f "$pv" --set 'targets[4].oidcAllow[1].name=signed'
 refuse "a rate limit of zero" "rateLimit.connections"           -f "$v" -f "$pv" --set 'proxyRateLimit.connections=0'
 refuse "the rate-limit defaults emptied" "rateLimit.rps"          -f "$v" -f "$pv" --set 'proxyRateLimit=null'
 refuse "annotations override the rate limit" "must not set nginx.ingress.kubernetes.io/limit-rps" -f "$v" -f "$pv" --set 'ingress.annotations.nginx\.ingress\.kubernetes\.io/limit-rps=1000'

@@ -116,6 +116,9 @@ class Target:
     timeout_seconds: float = PROXY_TIMEOUT
     max_concurrent: int = PROXY_MAX_CONCURRENT
     oidc: github_oidc.Policy = github_oidc.Policy()   # the caller's GitHub Actions token (off | log | enforce)
+    # Callers that present no GitHub Actions token and are admitted by their OWN credential instead (`oidcAllow`):
+    # a signature the gate verifies over the raw body, or a client address. Read only when the token did not verify.
+    oidc_allow: tuple["AllowRule", ...] = ()
 
     @property
     def host_port(self) -> tuple[str, int, str]:
@@ -152,6 +155,34 @@ class Route:
 
     def __str__(self) -> str:
         return f"{self.method} {self.path}"
+
+
+# The largest body a signature rule reads into memory to verify. Every admitted caller signs a small JSON event.
+ALLOW_SIGNED_MAX_BODY = 1024 * 1024
+SIGNATURE_HEADER = "X-Hub-Signature-256"
+ALLOWED = "allowed"   # a proxy caller verdict: no verified token, admitted by an `oidcAllow` rule
+
+
+@dataclass(frozen=True)
+class AllowRule:
+    """One caller admitted WITHOUT a GitHub Actions token (`oidcAllow`), on one route: by its signature
+    (`X-Hub-Signature-256`, HMAC-SHA256 of the raw body with one of `secret_files`) or by its client address
+    (`sources`). Exactly one of the two. Consulted only when the token is missing or invalid."""
+    name: str
+    route: Route
+    secret_files: tuple[str, ...] = ()
+    sources: tuple = ()
+    max_body_bytes: int = ALLOW_SIGNED_MAX_BODY
+
+    def matches(self, method: str, path: str) -> bool:
+        return self.route.matches(method, path)
+
+    def source_ok(self, client_ip: str) -> bool:
+        try:
+            ip = ipaddress.ip_address(client_ip)
+        except ValueError:
+            return False
+        return any(ip.version == n.version and ip in n for n in self.sources)
 
 
 @dataclass(frozen=True)
@@ -310,6 +341,8 @@ def _proxy_target(name: str, t: dict) -> Target:
         _need(whole and v > 0, f"target {name!r}: {key} {v!r} must be a positive whole number")
         return cast(v)
 
+    max_body = positive("maxBodyBytes", PROXY_MAX_BODY, int)
+    oidc = _oidc_policy(name, t)
     return Target(
         name=name,
         source=PROXY,
@@ -317,12 +350,65 @@ def _proxy_target(name: str, t: dict) -> Target:
         insecure_skip_verify=bool(t.get("insecureSkipVerify", False)),
         connect_via=_connect_via(name, t),
         routes=tuple(routes),
-        max_body_bytes=positive("maxBodyBytes", PROXY_MAX_BODY, int),
+        max_body_bytes=max_body,
         max_response_bytes=positive("maxResponseBytes", PROXY_MAX_RESPONSE, int),
         timeout_seconds=positive("timeoutSeconds", PROXY_TIMEOUT, float),
         max_concurrent=positive("maxConcurrent", PROXY_MAX_CONCURRENT, int),
-        oidc=_oidc_policy(name, t),
+        oidc=oidc,
+        oidc_allow=_oidc_allow(name, t, oidc, tuple(routes), max_body),
     )
+
+
+ALLOW_NAME = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _oidc_allow(name: str, t: dict, oidc: github_oidc.Policy, routes: tuple[Route, ...], max_body: int) -> tuple[AllowRule, ...]:
+    """`oidcAllow`: the callers admitted without a token. Refused: a list on a target that checks no token (it would
+    admit nothing the target does not already admit), a rule whose route is not inside the target's own allowlist, a
+    rule with both or neither of `secretFiles` / `sources`, a missing secret FILE, a source that is not a CIDR, and
+    a source of the whole address space."""
+    items = t.get("oidcAllow")
+    if items in (None, []):
+        return ()
+    _need(isinstance(items, list), f"target {name!r}: oidcAllow must be a list")
+    _need(oidc.mode != "off", f"target {name!r}: oidcAllow needs requireGitHubOidc log or enforce — with off every caller is admitted already")
+    rules: list[AllowRule] = []
+    for r in items:
+        _need(isinstance(r, dict), f"target {name!r}: oidcAllow entry {r!r} is not an object")
+        rn = str(r.get("name", ""))
+        _need(bool(ALLOW_NAME.match(rn)), f"target {name!r}: oidcAllow name {rn!r} is not a lower-case DNS label")
+        _need(rn not in {x.name for x in rules}, f"target {name!r}: oidcAllow {rn!r} is declared twice")
+        method, path = str(r.get("method", "")), str(r.get("path", ""))
+        _need(method in PROXY_METHODS, f"target {name!r}: oidcAllow {rn!r}: method {method!r} is not one of {PROXY_METHODS}")
+        _need(path.startswith("/") and path != "/" and normalise_path(path) == path and "%" not in path,
+              f"target {name!r}: oidcAllow {rn!r}: path {path!r} is not a normalised path below '/'")
+        route = Route(method, path)
+        _need(any(x.matches(method, path) and (not route.prefix or x.prefix) for x in routes),
+              f"target {name!r}: oidcAllow {rn!r}: {route} is not inside the target's routes")
+        secrets = r.get("secretFiles") or []
+        sources = r.get("sources") or []
+        _need(isinstance(secrets, list) and isinstance(sources, list), f"target {name!r}: oidcAllow {rn!r}: secretFiles / sources must be lists")
+        _need(bool(secrets) != bool(sources), f"target {name!r}: oidcAllow {rn!r} names exactly one of secretFiles (a signature) or sources (an address)")
+        for f in secrets:
+            _need(os.path.isfile(str(f)), f"target {name!r}: oidcAllow {rn!r}: secret file {f} does not exist")
+        nets = []
+        for c in sources:
+            try:
+                n = ipaddress.ip_network(str(c), strict=True)
+            except ValueError as e:
+                raise ConfigError(f"target {name!r}: oidcAllow {rn!r}: source {c!r} is not a CIDR: {e}") from None
+            _need(n.prefixlen > 0, f"target {name!r}: oidcAllow {rn!r}: source {c} admits every address")
+            nets.append(n)
+        _need(not (sources and "maxBodyBytes" in r), f"target {name!r}: oidcAllow {rn!r}: maxBodyBytes applies to a signature rule only — an address rule reads no body")
+        for x in rules:
+            _need(not (x.route.method == method and (x.route.matches(method, path) or route.matches(method, x.route.path))),
+                  f"target {name!r}: oidcAllow {rn!r} overlaps {x.name!r} ({route} / {x.route}) — one request, one rule")
+        mb = r.get("maxBodyBytes", ALLOW_SIGNED_MAX_BODY)
+        _need(isinstance(mb, int) and not isinstance(mb, bool) and 0 < mb <= max_body,
+              f"target {name!r}: oidcAllow {rn!r}: maxBodyBytes {mb!r} must be a positive whole number up to the target's {max_body}")
+        rules.append(AllowRule(name=rn, route=route, secret_files=tuple(str(f) for f in secrets), sources=tuple(nets),
+                               max_body_bytes=mb))
+    return tuple(rules)
 
 
 def _oidc_policy(name: str, t: dict) -> github_oidc.Policy:
@@ -539,8 +625,9 @@ class Queue:
         return int(cur.lastrowid)
 
     def proxy_auth(self, target: str, since: float | None = None, limit: int = 100) -> dict:
-        """The caller verdicts of one target: per route {verified, missing, invalid} and the distinct callers (the
-        verdict label: repository + workflow when verified, the reason otherwise), newest first."""
+        """The caller verdicts of one target: per route {verified, allowed, missing, invalid} and the distinct callers
+        (the verdict label: repository + workflow when verified, the `oidcAllow` rule when allowed, the reason
+        otherwise), newest first."""
         where, args = "source=? AND target=? AND auth<>''", [PROXY, target]
         if since is not None:
             where += " AND received_at>=?"
@@ -548,7 +635,7 @@ class Queue:
         by_route: dict[str, dict] = {}
         for route, auth, n in self._x(f"SELECT event, auth, COUNT(*) FROM deliveries WHERE {where} GROUP BY event, auth", args).fetchall():
             outcome = auth.split(" ", 1)[0].rstrip(":")
-            r = by_route.setdefault(route, {github_oidc.VERIFIED: 0, github_oidc.MISSING: 0, github_oidc.INVALID: 0})
+            r = by_route.setdefault(route, {github_oidc.VERIFIED: 0, ALLOWED: 0, github_oidc.MISSING: 0, github_oidc.INVALID: 0})
             r[outcome] = r.get(outcome, 0) + n
         callers = [{"route": route, "auth": auth, "count": n, "lastSeenAgeSeconds": round(self.clock() - last, 1)}
                    for route, auth, n, last in self._x(
@@ -847,6 +934,8 @@ def _proxy_status(cfg: Config, queue: Queue, in_flight: dict) -> dict:
                 "maxConcurrent": t.max_concurrent, **counts.get(n, {"byState": {}, "byStatus": {}}),
                 "githubOidc": {"mode": t.oidc.mode, "audiences": list(t.oidc.audiences), "owners": list(t.oidc.owners),
                                "ownerIds": list(t.oidc.owner_ids),
+                               "allow": [{"name": a.name, "route": str(a.route),
+                                          "by": "signature" if a.secret_files else "source"} for a in t.oidc_allow],
                                **(queue.proxy_auth(n) if t.oidc.mode != "off" else {})}}
             for n, t in cfg.targets.items() if t.source == PROXY}
 
@@ -1000,39 +1089,79 @@ class Gate:
             label = str(route)
         # The caller's identity BEFORE the allowlist answers: under `enforce` an unauthenticated caller learns
         # nothing (401 for every path, listed or not) and nothing of its request reaches the upstream.
+        # A caller without a verified token may still be ADMITTED by its own credential (`oidcAllow`): its client
+        # address now, its signature once the body is read (below). Under `log` the same verdict is recorded, so
+        # /status says who `enforce` would refuse before it does.
+        signed: AllowRule | None = None
+        enforce = target.oidc.mode == "enforce"
+        unauthorised = [("WWW-Authenticate", 'Bearer realm="incoming-gate"')]
         if target.oidc.mode != "off":
             v = self.verifier.verify_request(h.headers, target.oidc)
             auth = v.label() if v.ok else f"{v.label()} ua={str(h.headers.get('User-Agent') or '')[:80]}"
-            if not v.ok and target.oidc.mode == "enforce":
-                return refuse(401, "no verified GitHub Actions token",
-                              extra=[("WWW-Authenticate", 'Bearer realm="incoming-gate"')], drain=drainable)
+            admitted = v.ok
+            rule = None if v.ok else next((a for a in target.oidc_allow if a.matches(method, rest)), None)
+            if rule is not None and rule.sources:
+                if rule.source_ok(client_address(self.cfg, h.client_address[0], h.headers)):
+                    auth, admitted = f"allowed: {rule.name} by source; {auth}", True
+                else:
+                    auth = f"{auth} [allow {rule.name}: source not listed]"
+            elif rule is not None:
+                signed = rule   # decided once the body is read
+            if not admitted and signed is None and enforce:
+                return refuse(401, "no verified GitHub Actions token", extra=unauthorised, drain=drainable)
         if route is None:
             return refuse(404, "no route", drain=drainable)
 
         te = (h.headers.get("Transfer-Encoding") or "").strip().lower()
+        malformed = te not in ("", "identity") or len(set(lengths)) > 1 or (lengths and not str(lengths[0]).strip().isdigit())
+        # A caller a signature rule has not admitted yet is decided FIRST under `enforce`: it learns nothing the
+        # unverified caller does not (no 411/400/413, no hold), exactly the 401 every other unverified caller gets.
+        if signed is not None and enforce and (malformed or int(lengths[0] if lengths else 0) > signed.max_body_bytes):
+            auth = (f"{auth} [allow {signed.name}: " + ("body length not readable" if malformed else
+                    f"body {lengths[0]} bytes over {signed.max_body_bytes}, not verified") + "]")
+            return refuse(401, "no verified GitHub Actions token", extra=unauthorised, drain=0 if malformed else drainable)
         if te not in ("", "identity"):
             return refuse(411, "chunked request body (send Content-Length)")
         if len(set(lengths)) > 1 or (lengths and not str(lengths[0]).strip().isdigit()):
             return refuse(400, "Content-Length not one number")
         length = int(lengths[0]) if lengths else 0
+        body = None
+        if signed is not None:
+            if length > signed.max_body_bytes:   # `log` only: `enforce` answered above
+                auth = f"{auth} [allow {signed.name}: body {length} bytes over {signed.max_body_bytes}, not verified]"
+            else:
+                try:
+                    body = _read_exact(h.rfile, length)
+                except _CallerGone as e:
+                    return refuse(400, f"caller's body incomplete: {e}")
+                header = h.headers.get(SIGNATURE_HEADER)
+                if verify_github_signature(body, header, [read_secret(f) for f in signed.secret_files]):
+                    auth = f"allowed: {signed.name} by signature; {auth}"
+                else:
+                    why = "no signature" if not header else "signature does not match"
+                    auth = f"{auth} [allow {signed.name}: {why}]"
+                    if enforce:
+                        return refuse(401, "no verified GitHub Actions token", extra=unauthorised)
+        unread = 0 if body is not None else length   # a body the gate already read is not drained again
         if length > target.max_body_bytes:
             return refuse(413, f"body {length} bytes over {target.max_body_bytes}")
         if self.hold.on():
-            return refuse(503, "hold on", HELD, [("Retry-After", "30")], drain=length)
+            return refuse(503, "hold on", HELD, [("Retry-After", "30")], drain=unread)
         slot = self._slots[target.name]
         if not slot.acquire(blocking=False):
-            return refuse(503, f"{target.max_concurrent} requests in flight", SATURATED, [("Retry-After", "5")], drain=length)
+            return refuse(503, f"{target.max_concurrent} requests in flight", SATURATED, [("Retry-After", "5")], drain=unread)
         with self._flight_lock:
             self._in_flight[target.name] += 1
         try:
             self._proxy(h, method, target, rest_raw + (("?" + raw_query) if has_query else ""), length,
-                        bool(lengths) or method in ("POST", "PUT", "PATCH"), t0, record)
+                        bool(lengths) or method in ("POST", "PUT", "PATCH"), t0, record, body)
         finally:
             with self._flight_lock:
                 self._in_flight[target.name] -= 1
             slot.release()
 
-    def _proxy(self, h, method, target, upstream_target, length, send_length, t0, record) -> None:
+    def _proxy(self, h, method, target, upstream_target, length, send_length, t0, record, body=None) -> None:
+        """`body`: the request body when the gate already read it (a signature rule); else it is streamed."""
         deadline = t0 + target.timeout_seconds
         host, port, _ = target.host_port
         default_port = 443 if urllib.parse.urlsplit(target.url).scheme == "https" else 80
@@ -1047,7 +1176,9 @@ class Gate:
                 if send_length:
                     conn.putheader("Content-Length", str(length))
                 conn.endheaders()
-                remaining = length
+                remaining = 0 if body is not None else length
+                if body is not None:
+                    conn.send(body)
                 while remaining:
                     try:
                         chunk = h.rfile.read(min(CHUNK, remaining))
@@ -1173,6 +1304,21 @@ class Gate:
                                 verdict="accepted", state=QUEUED, reason="clientState ok", headers=fwd, body=body)
         LOG.info("accepted graph/%s row=%d", target.name, rid)
         return 202, "text/plain", b"accepted\n"
+
+
+def _read_exact(rfile, n: int) -> bytes:
+    """Exactly `n` bytes of the request body, or _CallerGone."""
+    parts, remaining = [], n
+    while remaining:
+        try:
+            chunk = rfile.read(min(CHUNK, remaining))
+        except OSError as e:
+            raise _CallerGone(type(e).__name__) from None
+        if not chunk:
+            raise _CallerGone("body shorter than its Content-Length")
+        parts.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(parts)
 
 
 def _drain(rfile, n: int) -> None:

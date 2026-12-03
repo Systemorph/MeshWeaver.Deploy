@@ -69,6 +69,23 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- with $t.oidcAudiences -}}{{- $_ := set $o "oidcAudiences" . -}}{{- end -}}
 {{- with $t.oidcOwners -}}{{- $_ := set $o "oidcOwners" . -}}{{- end -}}
 {{- with $t.oidcOwnerIds -}}{{- $_ := set $o "oidcOwnerIds" . -}}{{- end -}}
+{{- with $t.oidcAllow -}}
+{{- $allow := list -}}
+{{- range $a := . -}}
+{{- $r := dict "name" $a.name "method" $a.method "path" $a.path -}}
+{{- with $a.signature -}}
+{{- $files := list -}}
+{{- range $j, $s := .secrets -}}
+{{- $files = append $files (printf "%s/%s.allow-%s.%d" $dir $t.name $a.name $j) -}}
+{{- end -}}
+{{- $_ := set $r "secretFiles" $files -}}
+{{- end -}}
+{{- with $a.sources -}}{{- $_ := set $r "sources" . -}}{{- end -}}
+{{- with $a.maxBodyBytes -}}{{- $_ := set $r "maxBodyBytes" (int64 .) -}}{{- end -}}
+{{- $allow = append $allow $r -}}
+{{- end -}}
+{{- $_ := set $o "oidcAllow" $allow -}}
+{{- end -}}
 {{- else -}}
 {{- $_ := set $o "url" $t.url -}}
 {{- end -}}
@@ -313,6 +330,33 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
 {{- if not (or $t.oidcOwners $t.oidcOwnerIds) }}
 {{- fail (printf "target %q: requireGitHubOidc %s needs oidcOwners or oidcOwnerIds — whose workflows may call" $n $mode) }}
+{{- end }}
+{{- end }}
+{{- if $t.oidcAllow }}
+{{- if eq $mode "off" }}
+{{- fail (printf "target %q: oidcAllow needs requireGitHubOidc log or enforce — with off every caller is admitted already" $n) }}
+{{- end }}
+{{- $an := dict }}
+{{- range $a := $t.oidcAllow }}
+{{- $nm := toString $a.name }}
+{{- if or (not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $nm)) (hasKey $an $nm) }}
+{{- fail (printf "target %q: oidcAllow name %q is not a lower-case DNS label, or is declared twice" $n $nm) }}
+{{- end }}
+{{- $_ := set $an $nm true }}
+{{- $sig := and $a.signature $a.signature.secrets }}
+{{- if eq (not $sig) (not $a.sources) }}
+{{- fail (printf "target %q: oidcAllow %q names exactly one of signature.secrets (a signature) or sources (an address)" $n $nm) }}
+{{- end }}
+{{- if $sig }}
+{{- range $s := $a.signature.secrets }}
+{{- if not (regexMatch "^[0-9A-Za-z-]{1,127}$" (toString $s)) }}
+{{- fail (printf "target %q: oidcAllow %q: secret %q is not a vault object name" $n $nm (toString $s)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $c := $a.sources }}
+{{- include "incoming-gate.validateCidr" (list (printf "target %q oidcAllow %q sources" $n $nm) (toString $c)) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- range $a := $t.oidcAudiences }}

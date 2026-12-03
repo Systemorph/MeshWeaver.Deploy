@@ -91,6 +91,14 @@ targets: []
 #    oidcAudiences: [https://control.example.com]         # the audiences a token may be minted for (any mode but off)
 #    oidcOwners: [acme]                                   # repository_owner names whose workflows may call, and/or
 #    oidcOwnerIds: [4242]                                 # repository_owner_id values (survive a rename)
+#    oidcAllow:                                           # callers admitted WITHOUT a token (log | enforce only), each
+#      - name: platform-signed                            # on ONE route inside `routes`, by exactly one of:
+#        method: POST
+#        path: /api/hooks/Hosting/PlatformBuilds
+#        signature: { secrets: [webhook-secret] }         #   X-Hub-Signature-256 over the raw body with one of these
+#                                                         #   vault objects (the body, up to maxBodyBytes, is read first)
+#        # sources: [10.0.0.0/16]                         #   or the client address (X-Real-IP from controllerCidrs)
+#        # maxBodyBytes: 1048576                          #   signature only: a larger body is refused unverified
 #    rateLimit: { rps: 20, burstMultiplier: 5, connections: 32 }   # per client address; defaults: proxyRateLimit
 #    insecureSkipVerify: false
 #    connectVia: ""                                       # any target: open the TCP connection (the CONNECT) to this
