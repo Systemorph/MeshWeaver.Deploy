@@ -16,7 +16,7 @@ targets:
     source: proxy
     upstream: "https://control.net.example.com:8443"
     connectVia: entry.net.example.com
-    routes: [{ method: GET, path: /health }]
+    routes: [{ method: GET, path: /health }, { method: POST, path: /api/hooks/Hosting/PlatformBuilds }]
     allowAnySource: true
     reason: hosted runners come from all of Azure; every route is authenticated by the receiver
     maxBodyBytes: 1048576
@@ -26,4 +26,7 @@ targets:
     oidcAudiences: ["https://control.example.com"]
     oidcOwners: [acme]
     oidcOwnerIds: [4242]
+    oidcAllow:
+      - { name: signed, method: POST, path: /api/hooks/Hosting/PlatformBuilds, signature: { secrets: [org-webhook-secret] }, maxBodyBytes: 65536 }
+      - { name: in-cluster, method: GET, path: /health, sources: ["10.244.0.0/16"] }
     rateLimit: { rps: 5 }

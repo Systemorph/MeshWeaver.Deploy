@@ -301,7 +301,7 @@ class Modes(tg.ProxyFixture):
         self.proxy_rows(3)
         a = gate_status(self)["proxy"]["control"]["githubOidc"]
         self.assertEqual(a["mode"], "log")
-        self.assertEqual(a["byRoute"]["GET /api/version"], {"verified": 1, "missing": 1, "invalid": 1})
+        self.assertEqual(a["byRoute"]["GET /api/version"], {"verified": 1, "allowed": 0, "missing": 1, "invalid": 1})
         self.assertEqual(len(a["callers"]), 3)
 
     def test_the_gate_header_carries_the_token_beside_another_authorization_and_is_never_forwarded(self):
@@ -366,6 +366,154 @@ class ModeConfig(tg.Fixture):
     def test_a_policy(self):
         p = self.proxy(requireGitHubOidc="enforce", oidcAudiences=[AUD], oidcOwners=["Acme"], oidcOwnerIds=[4242]).oidc
         self.assertEqual((p.mode, p.audiences, p.owners, p.owner_ids), ("enforce", (AUD,), ("acme",), ("4242",)))
+
+
+# ── oidcAllow: callers admitted by their own credential ────────────────────────────────────────────────────
+
+
+HOOK = "/control/api/hooks/Hosting/PlatformBuilds"
+
+
+class Allow(tg.ProxyFixture):
+    """`oidcAllow` on a real proxy target: a caller with no token is admitted by its X-Hub-Signature-256 over the raw
+    body (or its client address) on the rule's route only; under `log` the same verdict is recorded, nothing refused."""
+
+    def setUp(self):
+        self.stub = StubKeys(jwk("k1", N1))
+        self.t = [NOW]
+        self.verifier = github_oidc.Verifier(github_oidc.KeySet(fetch=self.stub, clock=lambda: self.t[0]), clock=lambda: self.t[0])
+        super().setUp()
+
+    def mode(self, m, allow=None):
+        self.start(requireGitHubOidc=m, oidcAudiences=[AUD], oidcOwners=["Acme"],
+                   oidcAllow=allow if allow is not None else
+                   [{"name": "platform-signed", "method": "POST", "path": "/api/hooks/Hosting/PlatformBuilds",
+                     "secretFiles": [self.files["org"], self.files["repo"]]}])
+
+    def post(self, body, secret=tg.ORG_SECRET, headers=None, path=HOOK):
+        h = {"Content-Type": "application/json", "User-Agent": "curl/8.5.0", **(headers or {})}
+        if secret is not None:
+            h["X-Hub-Signature-256"] = tg.sign(body, secret)
+        return self.call("POST", path, body, h)
+
+    def test_enforce_admits_a_signed_caller_and_forwards_the_body_and_signature_unchanged(self):
+        self.mode("enforce")
+        body = b'{"kind":"aks-ops-result","ok":true}'
+        code, _, answer = self.post(body)
+        self.assertEqual(code, 201)
+        self.assertEqual(answer, hashlib.sha256(body).hexdigest().encode())   # the receiver read the same bytes
+        m, path, hdrs, got = tg.Upstream.seen[0]
+        self.assertEqual((m, path, got), ("POST", "/api/hooks/Hosting/PlatformBuilds", body))
+        self.assertEqual({k.lower(): v for k, v in hdrs}["x-hub-signature-256"], tg.sign(body, tg.ORG_SECRET))
+        self.assertTrue(self.proxy_rows(1)[0]["auth"].startswith("allowed: platform-signed by signature; missing:"))
+        # every secret the rule names admits (the second file carries a trailing newline)
+        self.assertEqual(self.post(body, tg.REPO_SECRET)[0], 201)
+
+    def test_enforce_refuses_a_bad_or_missing_signature_and_nothing_reaches_the_upstream(self):
+        self.mode("enforce")
+        body = b'{"kind":"x"}'
+        for secret, hdrs in ((None, None), (b"another-secret", None), (None, {"X-Hub-Signature-256": "sha1=abc"})):
+            code, h, _ = self.post(body, secret, hdrs)
+            self.assertEqual(code, 401, (secret, hdrs))
+            self.assertIn("Bearer", h.get("www-authenticate", ""))
+        # a signature over OTHER bytes than those sent
+        h = {"Content-Type": "application/json", "X-Hub-Signature-256": tg.sign(b'{"kind":"y"}', tg.ORG_SECRET)}
+        self.assertEqual(self.call("POST", HOOK, body, h)[0], 401)
+        self.assertEqual(tg.Upstream.seen, [])
+        rows = self.proxy_rows(4)
+        self.assertTrue(all(r["lastStatus"] == 401 and "[allow platform-signed:" in r["auth"] for r in rows), rows)
+
+    def test_the_rule_admits_only_its_own_route(self):
+        self.mode("enforce")
+        body = b"{}"
+        h = {"X-Hub-Signature-256": tg.sign(body, tg.ORG_SECRET)}
+        self.assertEqual(self.call("PUT", "/control/api/builds/seeds/blobs/x", body, h)[0], 401)
+        self.assertEqual(self.call("GET", "/control/api/version", headers=h)[0], 401)
+        self.assertEqual(self.call("POST", "/control/api/hooks/Hosting/PlatformBuildsX", body, h)[0], 401)
+        self.assertEqual(tg.Upstream.seen, [])
+
+    def test_a_body_over_the_rule_limit_is_refused_unread_under_enforce(self):
+        self.mode("enforce", [{"name": "small", "method": "POST", "path": "/api/hooks/Hosting/PlatformBuilds",
+                               "secretFiles": [self.files["org"]], "maxBodyBytes": 64}])
+        body = b"z" * 65
+        self.assertEqual(self.post(body)[0], 401)
+        self.assertEqual(self.post(b"z" * 64)[0], 201)
+        self.assertIn("over 64, not verified", self.proxy_rows(2)[0]["auth"] + self.proxy_rows(2)[1]["auth"])
+
+    def test_a_verified_token_needs_no_signature(self):
+        self.mode("enforce")
+        code, _, _ = self.call("POST", HOOK, b"{}", {"Authorization": "Bearer " + token()})
+        self.assertEqual(code, 201)
+        self.assertTrue(self.proxy_rows(1)[0]["auth"].startswith("verified "))
+
+    def test_log_forwards_everything_and_counts_allowed_apart_from_missing(self):
+        self.mode("log")
+        self.assertEqual(self.post(b'{"a":1}')[0], 201)                    # signed → allowed
+        self.assertEqual(self.post(b'{"a":2}', b"wrong")[0], 201)          # badly signed → still forwarded, missing
+        self.assertEqual(self.post(b'{"a":3}', None)[0], 201)              # unsigned → still forwarded, missing
+        self.assertEqual([b for *_, b in tg.Upstream.seen], [b'{"a":1}', b'{"a":2}', b'{"a":3}'])
+        self.proxy_rows(3)
+        a = gate_status(self)["proxy"]["control"]["githubOidc"]
+        self.assertEqual(a["byRoute"]["POST /api/hooks/Hosting/PlatformBuilds"], {"verified": 0, "allowed": 1, "missing": 2, "invalid": 0})
+        self.assertEqual(a["allow"], [{"name": "platform-signed", "route": "POST /api/hooks/Hosting/PlatformBuilds", "by": "signature"}])
+        self.assertTrue(any("[allow platform-signed: signature does not match]" in c["auth"] for c in a["callers"]), a["callers"])
+        self.assertTrue(any("[allow platform-signed: no signature]" in c["auth"] for c in a["callers"]), a["callers"])
+
+    def test_a_source_rule_admits_the_listed_client_address_only(self):
+        self.mode("enforce", [{"name": "loopback", "method": "GET", "path": "/api/version", "sources": ["127.0.0.0/8"]}])
+        self.assertEqual(self.call("GET", "/control/api/version")[0], 200)
+        self.assertTrue(self.proxy_rows(1)[0]["auth"].startswith("allowed: loopback by source; missing:"))
+        self.mode("enforce", [{"name": "elsewhere", "method": "GET", "path": "/api/version", "sources": ["10.9.0.0/16"]}])
+        self.assertEqual(self.call("GET", "/control/api/version")[0], 401)
+        self.assertEqual(self.call("GET", "/control/health")[0], 401)        # the rule's route only
+
+    def test_a_signature_is_never_recorded(self):
+        self.mode("log")
+        body = b'{"k":1}'
+        self.post(body)
+        self.proxy_rows(1)
+        db = sqlite3.connect(self.db)
+        dump = "\n".join(str(r) for r in db.execute("SELECT * FROM deliveries").fetchall())
+        db.close()
+        self.assertNotIn(tg.sign(body, tg.ORG_SECRET)[7:30], dump)
+
+
+class AllowConfig(tg.Fixture):
+    def proxy(self, allow, **kv):
+        kv = dict({"requireGitHubOidc": "log", "oidcAudiences": [AUD], "oidcOwners": ["Acme"]}, **kv)
+        return self.load(targets=[tg.proxy_target(oidcAllow=allow, **kv)], publicHost="hooks.example.com").targets["control"]
+
+    def rule(self, **kv):
+        return dict({"name": "signed", "method": "POST", "path": "/api/hooks/Hosting/PlatformBuilds",
+                     "secretFiles": [self.files["org"]]}, **kv)
+
+    def test_a_rule_loads(self):
+        r = self.proxy([self.rule()]).oidc_allow[0]
+        self.assertEqual((r.name, str(r.route), r.secret_files, r.sources), ("signed", "POST /api/hooks/Hosting/PlatformBuilds", (self.files["org"],), ()))
+        self.assertEqual(self.proxy(None).oidc_allow, ())
+
+    def test_refusals(self):
+        import gate
+        org = self.files["org"]
+        for allow, kv, msg in (
+                ([self.rule()], {"requireGitHubOidc": "off"}, "needs requireGitHubOidc log or enforce"),
+                ({"name": "x"}, {}, "must be a list"),
+                ([self.rule(name="Bad Name")], {}, "not a lower-case DNS label"),
+                ([self.rule(), self.rule()], {}, "declared twice"),
+                ([self.rule(method="TRACE")], {}, "is not one of"),
+                ([self.rule(path="/api/../admin")], {}, "not a normalised path"),
+                ([self.rule(path="/api/hooks/Other")], {}, "not inside the target's routes"),
+                ([self.rule(path="/api/builds/")], {}, "not inside the target's routes"),
+                ([self.rule(method="GET")], {}, "not inside the target's routes"),
+                ([self.rule(sources=["10.0.0.0/8"])], {}, "exactly one of"),
+                ([self.rule(secretFiles=[])], {}, "exactly one of"),
+                ([self.rule(secretFiles=[org + ".missing"])], {}, "does not exist"),
+                ([self.rule(secretFiles=[], sources=["10.0.0.1/8"])], {}, "not a CIDR"),
+                ([self.rule(secretFiles=[], sources=["0.0.0.0/0"])], {}, "admits every address"),
+                ([self.rule(maxBodyBytes=0)], {}, "maxBodyBytes"),
+                ([self.rule(maxBodyBytes=64 * 1024 * 1024)], {}, "maxBodyBytes")):
+            with self.assertRaisesRegex(gate.ConfigError, msg, msg=msg):
+                self.proxy(allow, **kv)
 
 
 if __name__ == "__main__":
