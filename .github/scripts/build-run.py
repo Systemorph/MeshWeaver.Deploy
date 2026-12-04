@@ -3527,11 +3527,35 @@ def extract_module_bundle(zip_path: str, out: str) -> Optional[str]:
     return name
 
 
+# The bundle a landed module was extracted from, KEPT inside its module folder (`<module>/.bundle/<package>@<version>.zip`):
+# its manifest is what attests the module's RELEASED version (a container-built assembly carries the image's version, never
+# the package's), so a stage that composes the installed module instead of building it — MeshWeaver.Plugins'
+# `builds: 0` path, Hosting/CiAffectedClosure.md "The build host builds nothing" — can still hold it to every floor.
+# Inside the module folder because that is the one path a stage's `needs: ["modules"]` binds.
+MODULE_BUNDLE_DIR = ".bundle"
+
+
+def kept_bundle(final: str, name: str, line: str) -> str:
+    return os.path.join(final, name, MODULE_BUNDLE_DIR, line.replace("/", "_") + ".zip")
+
+
+def module_landed(final: str, line: str) -> bool:
+    """A cached module entry is complete: its marker, and — when it carries a module — the bundle it came from."""
+    marker = os.path.join(final, ".module")
+    try:
+        with open(marker) as fh:
+            name = fh.read().strip()
+    except OSError:
+        return False
+    return not name or os.path.isfile(kept_bundle(final, name, line))
+
+
 def stage_module_set(lines: list[str], cache: str, download: Callable[[str, str], int]) -> str:
     """The module assemblies of every bundle the index names, as the SET `<cache>/module-sets/<key-hex>/<module>` (links to
     the content-addressed `<cache>/module-bundles/<h>/<module>/`, h = the line's digest, so an unchanged bundle is never
     fetched again). `download(package_at_version, dest_zip)` returns an HTTP-style status (200 = fetched). A bundle
-    that carries no module assembly is skipped. Anything else that fails is a Refusal naming the bundle."""
+    that carries no module assembly is skipped. Each landed module keeps its bundle (`MODULE_BUNDLE_DIR`); an entry
+    landed before that rule is fetched again once. Anything else that fails is a Refusal naming the bundle."""
     root = os.path.join(cache, "module-bundles")
     os.makedirs(root, exist_ok=True)
     places = {}
@@ -3539,7 +3563,7 @@ def stage_module_set(lines: list[str], cache: str, download: Callable[[str, str]
         pkg, ver = line.split("@")[0], line.split("@")[1]
         final = os.path.join(root, hashlib.sha256(line.encode()).hexdigest()[:32])
         marker = os.path.join(final, ".module")
-        if not os.path.isfile(marker):
+        if not module_landed(final, line):
             tmp = tempfile.mkdtemp(prefix=".mod-", dir=root)
             try:
                 zpath = os.path.join(tmp, ".bundle.zip")
@@ -3550,10 +3574,15 @@ def stage_module_set(lines: list[str], cache: str, download: Callable[[str, str]
                     name = extract_module_bundle(zpath, tmp)
                 except zipfile.BadZipFile:
                     raise Refusal(f"module bundle {pkg}@{ver} is not a zip")
-                os.unlink(zpath)
+                if name:
+                    keep = kept_bundle(tmp, name, line)
+                    os.makedirs(os.path.dirname(keep), exist_ok=True)
+                    os.replace(zpath, keep)
+                else:
+                    os.unlink(zpath)
                 with open(os.path.join(tmp, ".module"), "w") as fh:
                     fh.write((name or "") + "\n")
-                _swap_into_place(tmp, final, lambda f: os.path.isfile(os.path.join(f, ".module")))
+                _swap_into_place(tmp, final, lambda f, ln=line: module_landed(f, ln))
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
         with open(marker) as fh:
@@ -10442,10 +10471,21 @@ def self_test() -> int:
         mset = stage_module_set(mlines, mcache, dl)
         check("modules/the set links exactly the modules the bundles carry (a content-only bundle adds none)",
               sorted(os.listdir(mset)) == ["MeshWeaver.AI"] and os.path.isfile(os.path.join(mset, "MeshWeaver.AI", "MeshWeaver.AI.dll")), os.listdir(mset))
+        kept = os.path.join(mset, "MeshWeaver.AI", MODULE_BUNDLE_DIR, "AI@1.40.1.zip")
+        check("modules/each landed module KEEPS the bundle it came from (its manifest attests the released version)",
+              os.path.isfile(kept) and zipfile.ZipFile(kept).read("meshweaver/modules/MeshWeaver.AI.dll") == b"dll-MeshWeaver.AI"
+              and sorted(os.listdir(os.path.join(mset, "MeshWeaver.AI", MODULE_BUNDLE_DIR))) == ["AI@1.40.1.zip"], kept)
+        check("modules/a content-only bundle keeps nothing",
+              not any(f.endswith(".zip") for _d, _s, fs in os.walk(os.path.join(mcache, "module-bundles")) for f in fs if "Store" in f))
         check("modules/every bundle downloaded once", sorted(downloads) == ["AI@1.40.1", "Store@1.36.20"], downloads)
         downloads.clear()
         stage_module_set(mlines, mcache, dl)
         check("modules/an unchanged layer downloads nothing", downloads == [], downloads)
+        os.unlink(kept)                                           # an entry landed before the bundle was kept
+        stage_module_set(mlines, mcache, dl)
+        check("modules/an entry without its kept bundle is fetched again ONCE (and only that one)",
+              downloads == ["AI@1.40.1"] and os.path.isfile(kept), downloads)
+        downloads.clear()
         try:
             stage_module_set(["AI@9.9.9"], mcache, lambda pv, dest: 503)
             check("modules/a failed download is a Refusal naming the bundle", False, "staged")
