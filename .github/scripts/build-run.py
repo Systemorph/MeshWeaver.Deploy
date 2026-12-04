@@ -3568,8 +3568,21 @@ def stage_module_set(lines: list[str], cache: str, download: Callable[[str, str]
             try:
                 zpath = os.path.join(tmp, ".bundle.zip")
                 status = download(f"{pkg}@{ver}", zpath)
-                if status != 200:
+                legacy = status != 200 and os.path.isfile(marker)
+                if legacy:
+                    # A LEGACY entry (landed before bundles were kept) whose re-fetch fails keeps serving its module
+                    # exactly as before; it only lacks the kept bundle, so a consumer that needs one builds instead, said.
+                    print(f"::warning::module bundle {pkg}@{ver}: re-fetching it to keep its bundle failed (HTTP "
+                          f"{status or 'no answer'}) — the module already installed is kept, without its bundle", flush=True)
+                elif status != 200:
                     raise Refusal(f"downloading module bundle {pkg}@{ver} failed (HTTP {status or 'no answer'})")
+            except BaseException:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise
+            if legacy:
+                shutil.rmtree(tmp, ignore_errors=True)
+            else:
+              try:
                 try:
                     name = extract_module_bundle(zpath, tmp)
                 except zipfile.BadZipFile:
@@ -3583,7 +3596,7 @@ def stage_module_set(lines: list[str], cache: str, download: Callable[[str, str]
                 with open(os.path.join(tmp, ".module"), "w") as fh:
                     fh.write((name or "") + "\n")
                 _swap_into_place(tmp, final, lambda f, ln=line: module_landed(f, ln))
-            finally:
+              finally:
                 shutil.rmtree(tmp, ignore_errors=True)
         with open(marker) as fh:
             name = fh.read().strip()
@@ -10475,8 +10488,9 @@ def self_test() -> int:
         check("modules/each landed module KEEPS the bundle it came from (its manifest attests the released version)",
               os.path.isfile(kept) and zipfile.ZipFile(kept).read("meshweaver/modules/MeshWeaver.AI.dll") == b"dll-MeshWeaver.AI"
               and sorted(os.listdir(os.path.join(mset, "MeshWeaver.AI", MODULE_BUNDLE_DIR))) == ["AI@1.40.1.zip"], kept)
-        check("modules/a content-only bundle keeps nothing",
-              not any(f.endswith(".zip") for _d, _s, fs in os.walk(os.path.join(mcache, "module-bundles")) for f in fs if "Store" in f))
+        store_entry = os.path.join(mcache, "module-bundles", hashlib.sha256(b"Store@1.36.20").hexdigest()[:32])
+        check("modules/a content-only bundle keeps nothing (its entry holds only the marker)",
+              sorted(os.listdir(store_entry)) == [".module"], os.listdir(store_entry))
         check("modules/every bundle downloaded once", sorted(downloads) == ["AI@1.40.1", "Store@1.36.20"], downloads)
         downloads.clear()
         stage_module_set(mlines, mcache, dl)
@@ -10485,6 +10499,14 @@ def self_test() -> int:
         stage_module_set(mlines, mcache, dl)
         check("modules/an entry without its kept bundle is fetched again ONCE (and only that one)",
               downloads == ["AI@1.40.1"] and os.path.isfile(kept), downloads)
+        downloads.clear()
+        os.unlink(kept)                                           # legacy entry, and the feed no longer serves it
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            legacy_set = stage_module_set(mlines, mcache, lambda pv, dest: 404 if pv.startswith("AI@") else dl(pv, dest))
+        check("modules/a LEGACY entry whose re-fetch fails keeps serving its module, said — never a Refusal",
+              os.path.isfile(os.path.join(legacy_set, "MeshWeaver.AI", "MeshWeaver.AI.dll")) and not os.path.isfile(kept)
+              and "already installed is kept" in said.getvalue(), said.getvalue())
+        stage_module_set(mlines, mcache, dl)                      # the feed serves it again: the bundle is kept
         downloads.clear()
         try:
             stage_module_set(["AI@9.9.9"], mcache, lambda pv, dest: 503)
