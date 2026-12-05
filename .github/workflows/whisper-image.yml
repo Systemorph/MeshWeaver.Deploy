@@ -41,6 +41,11 @@ on:
       - deploy/whisper/Dockerfile
       - .github/workflows/whisper-image.yml
   workflow_dispatch:
+    inputs:
+      also_mirror:
+        description: "An already-published immutable tag to mirror to the fleet registry as well (e.g. 1.7.4-flix-large-v3-q8-ff52ca4, the tag estates already pin)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -53,6 +58,13 @@ concurrency:
 
 env:
   ACR: meshweaver.azurecr.io
+  # The fleet's own registry (Doc/Architecture/ContainerRegistryInMemex). An estate mirrors every
+  # image from HERE with its instance key; an image that is only in ACR answers that key 404 on the
+  # manifest. Measured 2026-12-04 on PartnerRe's CD (PartnerRe.Memex docs/speech.md): the speech
+  # release was skipped because whisper-swiss-german was never mirrored here.
+  REGISTRY: cr.meshweaver.cloud
+  REGISTRY_PUBLISHER: publisher
+  PLATFORM_REPO: Systemorph/MeshWeaver
   REPO: whisper-swiss-german
   LINE: 1.7.4-flix-large-v3-q8
 
@@ -186,3 +198,32 @@ jobs:
           echo "$REPO:${LINE}-${short} = ${immutable} (built: ${{ steps.published.outputs.exists == 'false' }}); :${LINE} -> ${newest::7} ${line_digest}"
           echo "### whisper published" >> "$GITHUB_STEP_SUMMARY"
           echo "\`$ACR/$REPO:${LINE}-${short}\` — \`${immutable}\`. An estate overlay names this immutable tag." >> "$GITHUB_STEP_SUMMARY"
+      # The same manifests to the fleet registry, digests verified (the contract every image an estate
+      # pulls keeps, as build-host.yml does for mw-build-host): this run's immutable tag, the moving line
+      # and, on a dispatch, one already-published tag an estate pins. mirror-image-to-registry.sh reads
+      # every target back and is RED on a digest mismatch.
+      - name: Platform scripts (registry login + image mirror)
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.PLATFORM_REPO }}
+          path: platform
+          sparse-checkout: .github/scripts
+      - name: Log in to the fleet registry (publisher)
+        env:
+          REGISTRY_PASSWORD: ${{ secrets.MW_REGISTRY_PUBLISHER_PASSWORD }}
+        run: bash platform/.github/scripts/registry-login.sh "$REGISTRY" "$REGISTRY_PUBLISHER"
+      - name: Mirror whisper-swiss-german to the fleet registry — same manifests, digests verified
+        env:
+          ALSO_MIRROR: ${{ github.event.inputs.also_mirror }}
+        run: |
+          set -euo pipefail
+          tags=("${LINE}-${GITHUB_SHA::7}" "${LINE}")
+          if [ -n "${ALSO_MIRROR:-}" ]; then
+            case "$ALSO_MIRROR" in "$LINE"-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+              *) echo "::error::also_mirror '$ALSO_MIRROR' is not an immutable tag of line $LINE"; exit 1 ;; esac
+            tags+=("$ALSO_MIRROR")
+          fi
+          for tag in "${tags[@]}"; do
+            bash platform/.github/scripts/mirror-image-to-registry.sh "$ACR/$REPO:$tag" "$REGISTRY/$REPO:$tag"
+            echo "- mirrored \`$REGISTRY/$REPO:$tag\`" >> "$GITHUB_STEP_SUMMARY"
+          done
