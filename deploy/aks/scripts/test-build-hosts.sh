@@ -659,7 +659,7 @@ fi
 #       two Macs serving one queue by host prefix (MeshWeaver.Plugins Hosting/BuildQueue §2a); a non-DNS-label is refused.
 if helm template build-host-mac "$CHART" -f "$CHART/values.yaml" -f "$TD/values.build-host-mac.yaml" --set-string buildHosts.machine=studio-1 \
      --namespace memex > "$WORK/mac-machine.yaml" 2> "$WORK/mac-machine.err"; then
-  python3 - "$WORK/mac.yaml" "$WORK/mac-machine.yaml" <<'PYM' && ok "buildHosts.machine names the claimed host <machine>-<pod> (pod defined first); unset, the host stays its pod" || report "the machine host-name render is wrong (above)"
+  python3 - "$WORK/mac.yaml" "$WORK/mac-machine.yaml" <<'PYM' && ok "buildHosts.machine names the claimed host <machine>-<pod> (pod defined first) and renders MW_BUILD_MACHINE; unset, the host stays its pod and names no machine" || report "the machine host-name render is wrong (above)"
 import sys, yaml
 def env(path):
     docs = [d for d in yaml.safe_load_all(open(path)) if d]
@@ -677,6 +677,9 @@ if by.get("MW_BUILD_HOST", {}).get("value") != "studio-1-$(MW_BUILD_POD)": probl
 if by.get("MW_BUILD_POD", {}).get("valueFrom", {}).get("fieldRef", {}).get("fieldPath") != "metadata.name": problems.append("set: MW_BUILD_POD is not the pod name")
 if "MW_BUILD_POD" in names and "MW_BUILD_HOST" in names and names.index("MW_BUILD_POD") > names.index("MW_BUILD_HOST"):
     problems.append("MW_BUILD_POD must be defined before MW_BUILD_HOST, or the kubelet does not expand it")
+# every claim NAMES the machine (Plugins Hosting/BackLease §13.2): set, MW_BUILD_MACHINE is the machine; unset, it is absent
+if by.get("MW_BUILD_MACHINE", {}).get("value") != "studio-1": problems.append(f"set: MW_BUILD_MACHINE={by.get('MW_BUILD_MACHINE')}")
+if "MW_BUILD_MACHINE" in plain: problems.append(f"unset: MW_BUILD_MACHINE must be absent, got {plain['MW_BUILD_MACHINE']}")
 for p in problems: print("   ", p)
 sys.exit(1 if problems else 0)
 PYM
