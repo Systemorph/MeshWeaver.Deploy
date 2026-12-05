@@ -210,11 +210,15 @@ jobs:
           # platform's main must not reach this job unreviewed. Bump the pin deliberately.
           ref: ef7f6535e459ebeb0704b53f72c9525073aaa136
           path: platform
-          # .github, not only .github/scripts: the mirror's publish admission reads the registry record
+          # The scripts AND the registry record: the mirror's publish admission reads the registry record
           # (.github/acr-retention/instances.json, .github/control-instance.json) beside the scripts, and
           # refuses to write when it cannot (measured: run 47487506293, "the registry record could not
           # be read … refusing to write").
-          sparse-checkout: .github
+          sparse-checkout: |
+            .github/scripts
+            .github/acr-retention/instances.json
+            .github/control-instance.json
+          sparse-checkout-cone-mode: false
       - name: Log in to the fleet registry (publisher)
         env:
           REGISTRY_PASSWORD: ${{ secrets.MW_REGISTRY_PUBLISHER_PASSWORD }}
