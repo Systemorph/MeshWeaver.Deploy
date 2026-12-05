@@ -286,6 +286,9 @@ spec:
             - name: MW_BUILD_POD
               valueFrom: { fieldRef: { fieldPath: metadata.name } }
             - { name: MW_BUILD_HOST, value: {{ printf "%s-$(MW_BUILD_POD)" $b.machine | quote }} }
+            # and every claim NAMES the machine, so control hands it work only under its owner's jobs opt-in and ceilings
+            # (MeshWeaver.Plugins Hosting/BackLease §13.2) — control refuses an unnamed claim on a leased channel (`mac`)
+            - { name: MW_BUILD_MACHINE, value: {{ $b.machine | quote }} }
             {{- else }}
             - name: MW_BUILD_HOST
               valueFrom: { fieldRef: { fieldPath: metadata.name } }

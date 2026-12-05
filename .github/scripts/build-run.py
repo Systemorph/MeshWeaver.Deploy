@@ -161,6 +161,11 @@ Environment (rendered by the chart from `buildHosts.*`):
   MW_BUILD_PLATFORM_VERSION    the set this host runs (3.x.y-ci.N / 3.x.N)            required
   MW_BUILD_FRAMEWORK_IDENTITY  or MW_BUILD_IDENTITY_FILE (first token of the file)    required
   MW_BUILD_HOST                the claiming host's name (default: hostname)
+  MW_BUILD_MACHINE             the leased MACHINE the host runs on (its Deployments/<id> on control, `buildHosts.machine`),
+                               sent as `machine` on EVERY claim so control admits it only under that machine owner's
+                               jobs opt-in and ceilings (MeshWeaver.Plugins Hosting/BackLease §13.2) — control refuses an
+                               unnamed claim on a leased channel (`mac`). Unset = the claim names no machine; a value that
+                               is not a lower-case DNS label of at most 32 characters is REFUSED at start-up, never dropped
   MW_BUILD_CACHE               the shared cache volume                    default /cache
   MW_BUILD_WORK                the per-run work root                       default /work
   MW_BUILD_READY_FILE          written once the host is staged (readiness) default /tmp/build-host-ready
@@ -237,6 +242,8 @@ from typing import Callable, Iterable, Optional, Sequence
 
 STAGE_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 CHANNEL = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+# a leased machine's id (its Deployments/<id>): the chart's buildHosts.machine rule, which control's claim parser also requires
+MACHINE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$")
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -5704,6 +5711,10 @@ class Host:
                 if DIGEST.match(value):
                     self.set_identity[key] = value
         self.lane = self.version or self.channel
+        # THE MACHINE (Hosting/BackLease §13.2): named on every claim, so a leased Mac is handed work only under its owner's
+        # switch. Read verbatim — a malformed value is a start-up refusal (missing_config), never silently left out, because
+        # a claim without it on a leased channel takes nothing.
+        self.machine = env.get("MW_BUILD_MACHINE", "").strip()
         self.identity = env.get("MW_BUILD_FRAMEWORK_IDENTITY", "").strip()
         if not self.identity and env.get("MW_BUILD_IDENTITY_FILE"):
             try:
@@ -6125,6 +6136,9 @@ class Host:
             missing.append("MW_BUILD_CHANNEL (latest | stable) or MW_BUILD_VERSION")
         if not self.platform_version:
             missing.append("MW_BUILD_PLATFORM_VERSION (the set this host runs)")
+        if self.machine and not MACHINE.match(self.machine):
+            missing.append(f"MW_BUILD_MACHINE as a lower-case DNS label of at most 32 characters, the machine's Deployments/<id> "
+                           f"(got {self.machine!r}) — control refuses a claim whose machine is malformed")
         if self.stage_network not in STAGE_NETWORKS:
             missing.append(f"{STAGE_NETWORK_ENV} as open or offline (got {self.stage_network!r})")
         if not self.identity:
@@ -6336,6 +6350,8 @@ class Host:
             body = {"host": self.host, **self.scope, **self.set_identity, "platformVersion": self.platform_version,
                     "frameworkIdentity": self.identity, "pluginsDigest": self.plugins_digest,
                     "pluginsKey": self.plugins_key, "claimId": str(uuid.uuid4())}
+            if self.machine:
+                body["machine"] = self.machine
             self.claim_id = body["claimId"]
             delay = 2.0
             status, answer = 0, None
@@ -13110,6 +13126,30 @@ def self_test() -> int:
         hc.claim()
         check("claim/a new claim attempt carries a fresh claimId", len(ids) == 4 and ids[3] != ids[0], ids)
         check("claim/the claimId is a uuid", all(len(i) == 36 and i.count("-") == 4 for i in ids), ids)
+        # MACHINE: a host that knows its leased machine names it on EVERY claim (Plugins Hosting/BackLease §13.2) — control
+        # refuses an unnamed claim on a leased channel; a host that does not know one sends no machine key at all
+        bodies: list[dict] = []
+        hmach = host(_FakeApi({("POST", "/claim"): lambda p_, b: (bodies.append(dict(b)), (204, None))[1]}),
+                     env=dict(env, MW_BUILD_MACHINE="studio-1"))
+        hmach.claim()
+        hmach.claim()
+        check("claim/MW_BUILD_MACHINE is sent as `machine` on every claim",
+              len(bodies) == 2 and all(b.get("machine") == "studio-1" for b in bodies), bodies)
+        bodies.clear()
+        host(_FakeApi({("POST", "/claim"): lambda p_, b: (bodies.append(dict(b)), (204, None))[1]})).claim()
+        check("claim/no MW_BUILD_MACHINE → the claim carries no machine key", len(bodies) == 1 and "machine" not in bodies[0], bodies)
+        for bad in ("Studio_1", "studio-", "-studio", "a" * 33, "../x"):
+            hb = host(_FakeApi({}), env=dict(env, MW_BUILD_MACHINE=bad))
+            try:
+                hb.preflight()
+                check(f"claim/a malformed MW_BUILD_MACHINE {bad!r} is refused at start-up", False, "accepted")
+            except Refusal as e:
+                check(f"claim/a malformed MW_BUILD_MACHINE {bad!r} is refused at start-up, by name", "MW_BUILD_MACHINE" in str(e), str(e))
+        try:
+            host(_FakeApi({}), env=dict(env, MW_BUILD_MACHINE="studio-1")).preflight()
+            check("claim/a well-formed MW_BUILD_MACHINE passes the start-up check", True)
+        except Refusal as e:
+            check("claim/a well-formed MW_BUILD_MACHINE passes the start-up check", "MW_BUILD_MACHINE" not in str(e), str(e))
         # ONE merged tree per attempt: null → main's tip resolved ONCE and reused; non-null → verbatim;
         # trunk → no merge
         def merge_host(gitlog, tip="e" * 40, merge_rc=0, merge_out="", command="true"):

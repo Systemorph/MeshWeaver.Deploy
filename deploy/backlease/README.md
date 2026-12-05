@@ -53,7 +53,10 @@ exactly the four set values (`--reuse-values`, the profile's own kube context).
   names its `Hosting__Deployment`) and the chart reads `buildHosts.machine`, every pass sets it, so each runner claims as
   `<machine>-<pod>` instead of `build-host-mac-<rs>-<pod>`. Two Macs serving one queue are then told apart, and the
   fleet's price list credits a run to the machine by host prefix (`hosts: ["<machine>-"]`; MeshWeaver.Plugins
-  `Hosting/BuildQueue.md` §2a). A release that does not carry it yet is applied once, even on an unchanged set.
+  `Hosting/BuildQueue.md` §2a). A release that does not carry it yet is applied once, even on an unchanged set. A chart
+  that renders `MW_BUILD_MACHINE` also makes every claim NAME the machine (`machine`), so control hands the Mac work only
+  under its owner's jobs opt-in and ceilings (MeshWeaver.Plugins `Hosting/BackLease.md` §13.2); that chart reaches a Mac
+  with its next re-attach.
 - **Pin a host** by attaching with `--follow off`.
 - **A chart change** still needs a re-attach, which re-copies the chart.
 
