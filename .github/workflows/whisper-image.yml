@@ -206,6 +206,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: ${{ env.PLATFORM_REPO }}
+          # Pinned: these scripts run with the publisher's push credential, so a change to them on the
+          # platform's main must not reach this job unreviewed. Bump the pin deliberately.
+          ref: ef7f6535e459ebeb0704b53f72c9525073aaa136
           path: platform
           sparse-checkout: .github/scripts
       - name: Log in to the fleet registry (publisher)
@@ -221,7 +224,7 @@ jobs:
           if [ -n "${ALSO_MIRROR:-}" ]; then
             case "$ALSO_MIRROR" in "$LINE"-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
               *) echo "::error::also_mirror '$ALSO_MIRROR' is not an immutable tag of line $LINE"; exit 1 ;; esac
-            tags+=("$ALSO_MIRROR")
+            [ "$ALSO_MIRROR" = "${LINE}-${GITHUB_SHA::7}" ] || tags+=("$ALSO_MIRROR")
           fi
           for tag in "${tags[@]}"; do
             bash platform/.github/scripts/mirror-image-to-registry.sh "$ACR/$REPO:$tag" "$REGISTRY/$REPO:$tag"
