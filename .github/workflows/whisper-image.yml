@@ -226,6 +226,9 @@ jobs:
       - name: Mirror whisper-swiss-german to the fleet registry — same manifests, digests verified
         env:
           ALSO_MIRROR: ${{ github.event.inputs.also_mirror }}
+          # cr.meshweaver.cloud is lease-governed: registry-publish-admission.sh signs its admit/complete
+          # calls to control with this secret, and refuses the write without it (run 47492538101).
+          CONTROL_WEBHOOK_SECRET: ${{ secrets.CONTROL_WEBHOOK_SECRET }}
         run: |
           set -euo pipefail
           tags=("${LINE}-${GITHUB_SHA::7}" "${LINE}")
