@@ -138,6 +138,30 @@ promtail:
     limits:
       memory: 512Mi
 
+  # "Every node" needs the TAINTED pools named: a DaemonSet pod is scheduled only where it tolerates
+  # the node's taints. The chart's default list tolerates the control-plane taints alone, so the
+  # network pool (`network=headscale:NoSchedule`, infra/estate.bicep `networkPool` — Headscale and the
+  # incoming gate) had NO Promtail and shipped nothing. Measured 2026-12-06: DaemonSet loki-promtail
+  # 9 pods on 17 nodes, none on aks-network-*; Loki held 0 lines from any incoming-gate pod in 6 days
+  # while `kubectl logs` showed its WARNING/ALERT lines (Memex#1239). Setting the list REPLACES the
+  # chart default, so the two control-plane entries are carried over.
+  #
+  # The CI pools (`ci=build`, spot `scalesetpriority`, `kernel-userns`) stay untolerated on purpose:
+  # they host ephemeral build runners whose logs belong to their GitHub runs, and shipping them would
+  # multiply the store's ingestion for nothing an instance reads. Tolerate a pool by its taint, never
+  # with a blanket `operator: Exists`, so the next tainted pool is a decision rather than an accident.
+  tolerations:
+    - key: node-role.kubernetes.io/master
+      operator: Exists
+      effect: NoSchedule
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+    - key: network
+      operator: Equal
+      value: headscale
+      effect: NoSchedule
+
   # 🚨 NOT DONE HERE — Promtail's WAL, which is what would stop a Loki outage from DROPPING the
   # batches Promtail is holding (it retried `connect: connection refused` for minutes on 2026-08-12
   # and then discarded them). The binary supports it (3.5.1; WAL landed in 2.8) and `/run/promtail`
