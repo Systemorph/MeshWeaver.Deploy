@@ -420,6 +420,48 @@ class Durability(Fixture):
             q2.close()
         self.queue = gate.Queue(self.db, clock=self.clock)
 
+    def test_the_probe_answers_while_the_queue_lock_is_held(self):
+        # 2026-12-06: the probe asked through the shared lock, which the start-up maintenance pass held while it
+        # scanned a ~2 GB queue; every probe timed out and the kubelet killed a healthy gate. The probe has its
+        # own connection now, so a long holder of the queue lock cannot starve it.
+        server = ThreadingHTTPServer(("127.0.0.1", 0), gate.make_admin_handler(self.cfg, self.queue, gate.Hold(self.cfg, self.queue)))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with self.queue._lock:                       # what a long maintenance pass or /status holds
+                c = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=2)
+                c.request("GET", "/healthz")
+                r = c.getresponse()
+                self.assertEqual((r.status, json.loads(r.read())), (200, {"ok": True}))
+                c.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_the_probe_reports_a_queue_that_cannot_be_read(self):
+        self.queue.ping()                                # an open queue answers
+        q = gate.Queue(os.path.join(self.dir, "q2", "queue.db"), clock=self.clock)
+        q._probe.close()                                 # a connection that cannot read raises, so /healthz is 503
+        with self.assertRaises(sqlite3.ProgrammingError):
+            q.ping()
+        q._probe = sqlite3.connect(":memory:")
+        q.close()
+
+    def test_alerts_never_scan_the_table(self):
+        # The monitor runs every minute (and once at start). Its reads must be the indexed ones; the proxy
+        # counts scan the whole table and belong to /status alone.
+        def scan(*_a, **_k):
+            raise AssertionError("the alert pass scanned the table")
+        self.queue.proxy_counts = scan
+        self.queue.proxy_auth = scan
+        self.queue.counts = scan
+        gate.check_alerts(self.cfg, self.queue, gate.Hold(self.cfg, self.queue))
+
+    def test_the_alert_reads_use_an_index(self):
+        sql = ("SELECT target, event, delivery_id, attempts, last_error FROM deliveries WHERE state=? AND received_at<=?"
+               " ORDER BY received_at LIMIT ?")
+        plan = " ".join(r[-1] for r in self.queue._x("EXPLAIN QUERY PLAN " + sql, ("queued", 0, 20)).fetchall())
+        self.assertIn("USING INDEX deliveries_due", plan)
+
     def test_wal_and_full_sync(self):
         self.assertEqual(self.queue._x("PRAGMA journal_mode").fetchone()[0], "wal")
         self.assertEqual(self.queue._x("PRAGMA synchronous").fetchone()[0], 2)   # FULL
