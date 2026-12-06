@@ -293,6 +293,24 @@ Ingress name `<fullname>-<target>` is over 63 characters; or an annotation overr
 or names a cert-manager issuer (`ingress.annotations` reaches every Ingress, and a second issuer on the shared
 TLS secret would fight over its Certificate — the issuer is `ingress.clusterIssuer`, on the main Ingress only). Each refusal is tested (`test/chart/test-chart.sh`).
 
+## The probes
+
+`/healthz` on the admin port answers whether the queue file can be read, on a connection of its own: no
+maintenance pass and no `/status` read can make it wait (WAL readers never wait for a writer). The start-up probe
+allows five minutes (60 × 5 s, each answer within 5 s), because opening a queue that holds a week of bodies after an
+unclean stop replays its write-ahead log first. The servers listen before the first maintenance pass runs; that pass
+(expire, then the alerts) runs on the monitor thread, and the alerts read only indexed columns — the full-table
+counts are computed for `/status` alone. Measured 2026-12-06 on a 1.9 GB queue: the old probe (1 s, 30 × 2 s,
+answered behind the queue lock while start-up ran the alert pass with the full-table counts) killed a healthy gate
+after 60 s; its restart listened 30 s after start.
+
+The queue file is not compacted, on purpose. Its size is the retention window: every accepted delivery keeps its
+body for `queue.retentionDays` (re-delivery needs it), and the pages a body leaves when the window passes are reused
+by new deliveries, so the file settles at about one window of traffic instead of growing. A `VACUUM` would rewrite
+the whole file while holding the only writer, refusing deliveries for its duration; shortening the window for
+delivered rows would remove the operator's re-delivery for them. Size the volume to the window instead
+(`persistence.size`).
+
 ## Operator runbook
 
 Operations on a running instance go through the control instance's Hosting API (`Hosting/InstanceAction`,

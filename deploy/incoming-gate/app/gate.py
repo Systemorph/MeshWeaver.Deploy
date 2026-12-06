@@ -593,10 +593,24 @@ class Queue:
         # a proxied request's caller verdict (requireGitHubOidc): '' when the target does not check
         if "auth" not in cols:
             self._db.execute("ALTER TABLE deliveries ADD COLUMN auth TEXT NOT NULL DEFAULT ''")
+        # The probe's OWN connection and lock. Every other read and write shares `_lock`, and the monitor's
+        # maintenance (expire) and an operator's /status scan the whole table under it; on a queue that holds a
+        # week of bodies (~2 GB) one such pass outlasted the probe's timeout, so the kubelet killed a healthy gate
+        # during start-up (2026-12-06). In WAL mode a reader never waits for a writer, so this answers at once.
+        self._probe_lock = threading.Lock()
+        self._probe = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=5)
 
     def close(self) -> None:
+        with self._probe_lock:
+            self._probe.close()
         with self._lock:
             self._db.close()
+
+    def ping(self) -> None:
+        """The liveness question — does the queue file answer? — on the probe's own connection, never behind
+        `_lock`. Raises when the database cannot be read."""
+        with self._probe_lock:
+            self._probe.execute("SELECT 1 FROM deliveries LIMIT 1").fetchall()
 
     def _x(self, sql: str, args=()):
         with self._lock:
@@ -933,25 +947,36 @@ def queue_volume(db_path: str) -> dict | None:
     return {"totalBytes": u.total, "freeBytes": u.free, "usedPercent": round(100.0 * (u.total - u.free) / u.total, 1) if u.total else 0.0}
 
 
-def status(cfg: Config, queue: Queue, hold: Hold, in_flight=None, keys: "github_oidc.KeySet | None" = None) -> dict:
+def alerts(cfg: Config, queue: Queue, hold: Hold, volume: dict | None = None) -> list[dict]:
+    """The alerts alone: indexed reads only (the due index, the hold, the volume). The monitor asks this every
+    minute, so it must never scan the table — the proxy counts of `status` do, and on a queue holding a week of
+    bodies that scan ran for longer than the probe waits."""
     now = queue.clock()
     on = hold.on()
     since = hold.since()
-    oldest = queue.oldest_undelivered()
-    alerts = []
+    found = []
     stale = queue.stale_undelivered(cfg.alert_undelivered_seconds)
     if stale:
-        alerts.append({
+        found.append({
             "kind": "undelivered",
             "message": f"{len(stale)}+ deliveries undelivered for more than {cfg.alert_undelivered_seconds / 60:.0f} min",
             "deliveries": [{"target": t, "event": e, "deliveryId": d, "attempts": a, "lastError": err} for t, e, d, a, err in stale],
         })
     if on and since is not None and now - since > cfg.alert_hold_seconds:
-        alerts.append({"kind": "hold", "message": f"hold on for {(now - since) / 60:.0f} min (more than {cfg.alert_hold_seconds / 60:.0f})"})
-    volume = queue_volume(cfg.db_path)
+        found.append({"kind": "hold", "message": f"hold on for {(now - since) / 60:.0f} min (more than {cfg.alert_hold_seconds / 60:.0f})"})
+    volume = volume if volume is not None else queue_volume(cfg.db_path)
     if volume is not None and volume["usedPercent"] >= cfg.alert_volume_percent:
-        alerts.append({"kind": "volume", "message": f"queue volume {volume['usedPercent']:.0f}% used (alert at {cfg.alert_volume_percent:.0f}%):"
+        found.append({"kind": "volume", "message": f"queue volume {volume['usedPercent']:.0f}% used (alert at {cfg.alert_volume_percent:.0f}%):"
                        " a full volume refuses every delivery"})
+    return found
+
+
+def status(cfg: Config, queue: Queue, hold: Hold, in_flight=None, keys: "github_oidc.KeySet | None" = None) -> dict:
+    now = queue.clock()
+    on = hold.on()
+    since = hold.since()
+    oldest = queue.oldest_undelivered()
+    volume = queue_volume(cfg.db_path)
     return {
         "counts": queue.counts(),
         "oldestUndeliveredAgeSeconds": round(now - oldest, 1) if oldest is not None else None,
@@ -961,7 +986,7 @@ def status(cfg: Config, queue: Queue, hold: Hold, in_flight=None, keys: "github_
         "proxy": _proxy_status(cfg, queue, in_flight or {}),
         "volume": volume,
         **({"githubOidc": {"keySet": keys.status()}} if keys is not None else {}),
-        "alerts": alerts,
+        "alerts": alerts(cfg, queue, hold, volume),
     }
 
 
@@ -996,11 +1021,11 @@ def check_alerts(cfg: Config, queue: Queue, hold: Hold) -> list[dict]:
     for rid, target, event, delivery_id in queue.expire(cfg.retention_seconds, cfg.record_retention_seconds):
         LOG.error("LOST target=%s event=%s delivery=%s row=%d — undelivered for the whole retention window", target, event,
                   delivery_id, rid)
-    alerts = status(cfg, queue, hold)["alerts"]
-    for a in alerts:
+    found = alerts(cfg, queue, hold)
+    for a in found:
         ids = ",".join(d["deliveryId"] for d in a.get("deliveries", [])[:10])
         LOG.warning("ALERT %s: %s%s", a["kind"], a["message"], f" deliveries={ids}" if ids else "")
-    return alerts
+    return found
 
 
 # ── HTTP ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1494,7 +1519,7 @@ def make_admin_handler(cfg: Config, queue: Queue, hold: Hold, in_flight=lambda: 
             p = urllib.parse.urlsplit(self.path).path
             if p == "/healthz":
                 try:
-                    queue.counts()
+                    queue.ping()
                     self._json(200, {"ok": True})
                 except Exception as e:
                     self._json(503, {"ok": False, "error": type(e).__name__})
@@ -1518,13 +1543,16 @@ def serve(cfg: Config) -> None:
             Worker(cfg, queue, gate.hold, t, fwd, stop).start()
 
     def monitor():
-        while not stop.wait(60):
+        # The first pass runs at once, but on this thread — never before the servers listen: on a full queue it
+        # is the slowest thing the gate does, and the probe and the senders must not wait for it.
+        while True:
             try:
                 check_alerts(cfg, queue, gate.hold)
             except Exception:
                 LOG.exception("monitor: unexpected error")
+            if stop.wait(60):
+                return
 
-    threading.Thread(target=monitor, name="monitor", daemon=True).start()
     public = ThreadingHTTPServer(("0.0.0.0", cfg.public_port), make_public_handler(gate))
     checks = any(t.oidc.mode != "off" for t in cfg.targets.values())
     admin = ThreadingHTTPServer((cfg.admin_bind, cfg.admin_port),
@@ -1533,10 +1561,10 @@ def serve(cfg: Config) -> None:
         threading.Thread(target=lambda: gate.verifier.keys.key(""), name="jwks", daemon=True).start()
     public.daemon_threads = admin.daemon_threads = True
     threading.Thread(target=admin.serve_forever, name="admin", daemon=True).start()
-    check_alerts(cfg, queue, gate.hold)
     LOG.info("listening: deliveries :%d, status :%d; targets: %s; hold: %s", cfg.public_port, cfg.admin_port,
              ", ".join(f"{t.source}/{t.name}" + (f" (oidc {t.oidc.mode})" if t.oidc.mode != "off" else "")
                        for t in cfg.targets.values()), gate.hold.on())
+    threading.Thread(target=monitor, name="monitor", daemon=True).start()
     try:
         public.serve_forever()
     finally:
