@@ -851,7 +851,9 @@ class Worker(threading.Thread):
     is sent again: the row is still `queued` and due on disk, so without this a delivered notification was sent
     again on the next pass, and a retry ignored its backoff — measured 2026-12-06, a full volume turned one
     undeliverable Graph notification into a forward every ~31 s (388 in 3.5 h) instead of every 15 min. A worker
-    whose step keeps failing pauses with the same exponential backoff, never a fixed second."""
+    whose step keeps failing pauses with the same exponential backoff, never a fixed second. The kept outcome is in
+    memory only: a restart while the volume is still full forwards that row once more (at-least-once, as before) — an
+    on-disk in-flight mark cannot help, since the volume that refuses the outcome refuses the mark too."""
 
     def __init__(self, cfg: Config, queue: Queue, hold: Hold, target: Target, forwarder: Forwarder, stop: threading.Event):
         super().__init__(name=f"worker-{target.name}", daemon=True)
