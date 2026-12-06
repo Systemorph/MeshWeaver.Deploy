@@ -1642,14 +1642,14 @@ mp_env "$CLI" backlease enroll --control https://control.example.test --deployme
 has 'Hosting__BackLease__Accept__Jobs__Enabled: "false"' && has 'Hosting__BackLease__Accept__Tokens__Enabled: "false"' && ! has 'Accept__Jobs__From__0' && ! has 'Accept__Tokens__From__0' \
   && ok "headless enrolment with no answer declares both switches OFF — the offered defaults are never applied" || bad "no answer = off" "$(cat "$BLF")"
 # the flags opt in, with exactly the sources named
-OUT="$(mp_env "$CLI" backlease enroll --control https://control.example.test --deployment mac-a --accept-jobs=control.systemorph.com --job-channels mac --job-repos Systemorph/MeshWeaver.Plugins \
+OUT="$(mp_env "$CLI" backlease enroll --control https://control.example.test --deployment mac-a --accept-jobs=control.net.meshweaver.cloud --job-channels mac --job-repos Systemorph/MeshWeaver.Plugins \
   --accept-tokens='*.meshweaver.cloud' --token-models qwen3.8:27b-mlx --token-max-concurrency 1 --residency CH </dev/null 2>&1)"; RC=$?
-[ "$RC" = 0 ] && has 'Hosting__BackLease__Accept__Jobs__Enabled: "true"' && has 'Hosting__BackLease__Accept__Jobs__From__0: "control.systemorph.com"' \
+[ "$RC" = 0 ] && has 'Hosting__BackLease__Accept__Jobs__Enabled: "true"' && has 'Hosting__BackLease__Accept__Jobs__From__0: "control.net.meshweaver.cloud"' \
   && has 'Hosting__BackLease__Accept__Jobs__Channels__0: "mac"' && has 'Hosting__BackLease__Accept__Jobs__Repos__0: "Systemorph/MeshWeaver.Plugins"' \
   && has 'Hosting__BackLease__Accept__Tokens__Enabled: "true"' && has 'Hosting__BackLease__Accept__Tokens__From__0: "*.meshweaver.cloud"' \
   && has 'Hosting__BackLease__Accept__Tokens__Models__0: "qwen3.8:27b-mlx"' && has 'Hosting__BackLease__Accept__Tokens__MaxConcurrency: "1"' && has 'Hosting__BackLease__Accept__Tokens__Residency: "CH"' \
   && ok "the opt-in flags write every Accept key, sources and models as given" || bad "opt-in flags" "rc=$RC $OUT $(cat "$BLF")"
-case "$OUT" in *"accepts JOBS from: control.systemorph.com"*"accepts TOKEN requests from: *.meshweaver.cloud"*) ok "enrolment prints what the Mac accepts and from whom" ;; *) bad "enroll prints the opt-in" "$OUT" ;; esac
+case "$OUT" in *"accepts JOBS from: control.net.meshweaver.cloud"*"accepts TOKEN requests from: *.meshweaver.cloud"*) ok "enrolment prints what the Mac accepts and from whom" ;; *) bad "enroll prints the opt-in" "$OUT" ;; esac
 # re-running without answers keeps them (idempotent: the current answers are the defaults)
 mp_env "$CLI" backlease enroll --control https://control.example.test --deployment mac-a </dev/null >/dev/null 2>&1
 has 'Hosting__BackLease__Accept__Tokens__From__0: "*.meshweaver.cloud"' && has 'Hosting__BackLease__Accept__Jobs__Enabled: "true"' \

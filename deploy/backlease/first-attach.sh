@@ -24,7 +24,7 @@
 # with no owner recorded is REFUSED before anything changes.
 #
 # THE OWNER'S OPT-IN (MeshWeaver.Plugins Hosting/BackLease §13). Before anything is changed it ASKS — in a terminal —
-# whether this Mac accepts fleet jobs and from which instances (offered: control.systemorph.com), and whether it serves
+# whether this Mac accepts fleet jobs and from which instances (offered: control.net.meshweaver.cloud, control's host), and whether it serves
 # token requests and from which instances (offered: *.meshweaver.cloud). An enrolled Mac's SAVED answers are the defaults
 # and a class left unanswered keeps its saved answer; a fresh Mac with no answer stays OFF. A headless run takes the flags.
 # Both answers are validated by the CLI's rules (`backlease accept … --dry-run`) before anything is changed. The answers are written with `memex-local backlease accept` into the Mac's back-lease layer (the
@@ -165,7 +165,7 @@ yn_default() { [ "$1" = true ] && printf 'Y/n' || printf 'y/N'; }
 if [ -t 0 ] && [ "${MEMEX_HEADLESS:-0}" != 1 ]; then
   if [ -z "$acc_jobs" ]; then
     case "$(ask "Accept fleet jobs (builds and other queue work) on this Mac?" "$(yn_default "$(saved ${P}__Jobs__Enabled)")")" in
-      [Yy]|[Yy][Ee][Ss]|Y/n) f="$(saved_list ${P}__Jobs__From)"; acc_jobs="$(ask "  From which instances?" "${f:-control.systemorph.com}")" ;;
+      [Yy]|[Yy][Ee][Ss]|Y/n) f="$(saved_list ${P}__Jobs__From)"; acc_jobs="$(ask "  From which instances?" "${f:-control.net.meshweaver.cloud}")" ;;
       *) acc_jobs=off ;;
     esac
   fi

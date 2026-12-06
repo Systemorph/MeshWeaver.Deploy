@@ -840,7 +840,7 @@ percent_arg() {
 # below; a headless run needs the explicit flags; a missing answer is never the default. Written as
 # Hosting__BackLease__Accept__* into the back-lease layer; the heartbeat carries them to control, which re-checks
 # them and can never switch them on. `memex-local backlease accept …` changes them later.
-readonly ACCEPT_DEFAULT_JOBS_FROM="control.systemorph.com"
+readonly ACCEPT_DEFAULT_JOBS_FROM="control.net.meshweaver.cloud"
 readonly ACCEPT_DEFAULT_TOKENS_FROM="*.meshweaver.cloud"
 readonly ACCEPT_DEFAULT_TOKEN_MODELS="qwen3.8:27b-mlx qwen3.6"
 ACC_JOBS_ENABLED=false; ACC_JOBS_FROM=""; ACC_JOBS_CHANNELS=""; ACC_JOBS_REPOS=""
@@ -910,7 +910,7 @@ accept_check_patterns() {
   set -f
   for x in $1; do
     printf '%s' "$x" | grep -Eq '^(\*|(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+)$' \
-      || { set +f; die "$2: '$x' is not an instance pattern (a host such as control.systemorph.com, *.meshweaver.cloud, or *)"; }
+      || { set +f; die "$2: '$x' is not an instance pattern (a host such as control.net.meshweaver.cloud, *.meshweaver.cloud, or *)"; }
   done
   set +f
 }
@@ -8687,7 +8687,7 @@ COMMANDS:
             | status | off
                        OPT-IN (Hosting/BackLease §13): the Mac takes NO jobs and serves NO tokens until its owner says
                        which instances it takes each from. Enrolment asks (defaults offered: jobs from
-                       control.systemorph.com, tokens from *.meshweaver.cloud); headless runs need the flags;
+                       control.net.meshweaver.cloud, tokens from *.meshweaver.cloud); headless runs need the flags;
                        with no answer both stay OFF.
   internal on --tenant <id> --client-id <id> < secret | status | off
                   INTERNAL ONLY — the fleet default: the portal answers at this Mac's private-network
