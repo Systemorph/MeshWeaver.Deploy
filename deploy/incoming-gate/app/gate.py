@@ -844,14 +844,29 @@ class Forwarder:
 
 
 class Worker(threading.Thread):
-    """One per target, so a slow or unreachable receiver delays only its own deliveries."""
+    """One per target, so a slow or unreachable receiver delays only its own deliveries.
+
+    A forward's OUTCOME is written to the queue after the receiver answered. When that write fails (a full volume:
+    SQLite "database or disk is full"), the outcome is KEPT in memory and the next step writes it before anything
+    is sent again: the row is still `queued` and due on disk, so without this a delivered notification was sent
+    again on the next pass, and a retry ignored its backoff — measured 2026-12-06, a full volume turned one
+    undeliverable Graph notification into a forward every ~31 s (388 in 3.5 h) instead of every 15 min. A worker
+    whose step keeps failing pauses with the same exponential backoff, never a fixed second. The kept outcome is in
+    memory only: a restart while the volume is still full forwards that row once more (at-least-once, as before) — an
+    on-disk in-flight mark cannot help, since the volume that refuses the outcome refuses the mark too."""
 
     def __init__(self, cfg: Config, queue: Queue, hold: Hold, target: Target, forwarder: Forwarder, stop: threading.Event):
         super().__init__(name=f"worker-{target.name}", daemon=True)
         self.cfg, self.queue, self.hold, self.target, self.forwarder, self.stop = cfg, queue, hold, target, forwarder, stop
+        self.unrecorded: tuple | None = None   # (rid, attempts, event, delivery_id, Outcome) the queue did not take yet
+        self.errors = 0                        # consecutive failed steps: the pause before the next one
 
     def step(self) -> bool:
-        """Forward at most one due delivery; True if one was attempted."""
+        """Forward at most one due delivery; True if one was attempted (or an unrecorded outcome was written)."""
+        if self.unrecorded is not None:
+            self._record(*self.unrecorded)     # raises again while the queue still refuses it; nothing is re-sent
+            self.unrecorded = None
+            return True
         if self.hold.on():
             return False
         row = self.queue.next_due(self.target.name)
@@ -862,6 +877,16 @@ class Worker(threading.Thread):
             self.queue.mark_failed(rid, None, "body no longer held")
             return True
         out = self.forwarder.send(self.target, json.loads(headers_json or "[]"), bytes(body))
+        try:
+            self._record(rid, attempts, event, delivery_id, out)
+        except Exception:
+            self.unrecorded = (rid, attempts, event, delivery_id, out)
+            LOG.error("outcome NOT recorded %s/%s %s delivery=%s (%s): kept, written before anything is sent again",
+                      self.target.source, self.target.name, event, delivery_id, out.kind)
+            raise
+        return True
+
+    def _record(self, rid: int, attempts: int, event: str, delivery_id: str, out: Outcome) -> None:
         if out.kind == "delivered":
             self.queue.mark_delivered(rid, out.status or 0)
             LOG.info("delivered %s/%s %s delivery=%s status=%s attempts=%d", self.target.source, self.target.name, event,
@@ -875,17 +900,24 @@ class Worker(threading.Thread):
             self.queue.mark_retry(rid, out.status, out.error, self.queue.clock() + delay)
             LOG.warning("retry %s/%s %s delivery=%s attempt=%d in %.0fs: %s", self.target.source, self.target.name, event,
                         delivery_id, attempts + 1, delay, out.error)
-        return True
+
+    def pause(self, worked: bool, failed: bool) -> float:
+        """Seconds to wait before the next step: none after work, 1 s when idle, backoff after consecutive failures."""
+        if failed:
+            self.errors += 1
+            return backoff(self.errors, self.cfg.backoff_base, self.cfg.backoff_max)
+        self.errors = 0
+        return 0.0 if worked else 1.0
 
     def run(self) -> None:
         while not self.stop.is_set():
             try:
-                worked = self.step()
+                wait = self.pause(self.step(), failed=False)
             except Exception:  # a worker that dies silently is a queue that holds silently
-                LOG.exception("worker %s: unexpected error", self.target.name)
-                worked = False
-            if not worked:
-                self.stop.wait(1.0)
+                wait = self.pause(False, failed=True)
+                LOG.exception("worker %s: unexpected error — next step in %.0fs", self.target.name, wait)
+            if wait:
+                self.stop.wait(wait)
 
 
 # ── Status and the loud hold ──────────────────────────────────────────────────────────────────────────────
