@@ -26,6 +26,7 @@ import logging
 import os
 import random
 import re
+import shutil
 import sqlite3
 import ssl
 import sys
@@ -197,6 +198,7 @@ class Config:
     record_retention_seconds: float = 30 * 86400
     alert_undelivered_seconds: float = 15 * 60
     alert_hold_seconds: float = 60 * 60
+    alert_volume_percent: float = 80.0
     backoff_base: float = 5.0
     backoff_max: float = 15 * 60
     forward_timeout: float = 30.0
@@ -269,6 +271,7 @@ def load_config(path: str) -> Config:
         record_retention_seconds=float(q.get("recordRetentionDays", 30)) * 86400,
         alert_undelivered_seconds=float(a.get("undeliveredMinutes", 15)) * 60,
         alert_hold_seconds=float(a.get("holdMinutes", 60)) * 60,
+        alert_volume_percent=float(a.get("volumePercent", 80)),
         backoff_base=float(q.get("backoffBaseSeconds", 5)),
         backoff_max=float(q.get("backoffMaxSeconds", 900)),
         forward_timeout=float(q.get("forwardTimeoutSeconds", 30)),
@@ -888,6 +891,16 @@ class Worker(threading.Thread):
 # ── Status and the loud hold ──────────────────────────────────────────────────────────────────────────────
 
 
+def queue_volume(db_path: str) -> dict | None:
+    """The queue volume's usage: a full volume makes every queue write fail (SQLite "database or disk is full"),
+    so it is an alert well before it is full. None when it cannot be read."""
+    try:
+        u = shutil.disk_usage(os.path.dirname(os.path.abspath(db_path)))
+    except OSError:
+        return None
+    return {"totalBytes": u.total, "freeBytes": u.free, "usedPercent": round(100.0 * (u.total - u.free) / u.total, 1) if u.total else 0.0}
+
+
 def status(cfg: Config, queue: Queue, hold: Hold, in_flight=None, keys: "github_oidc.KeySet | None" = None) -> dict:
     now = queue.clock()
     on = hold.on()
@@ -903,6 +916,10 @@ def status(cfg: Config, queue: Queue, hold: Hold, in_flight=None, keys: "github_
         })
     if on and since is not None and now - since > cfg.alert_hold_seconds:
         alerts.append({"kind": "hold", "message": f"hold on for {(now - since) / 60:.0f} min (more than {cfg.alert_hold_seconds / 60:.0f})"})
+    volume = queue_volume(cfg.db_path)
+    if volume is not None and volume["usedPercent"] >= cfg.alert_volume_percent:
+        alerts.append({"kind": "volume", "message": f"queue volume {volume['usedPercent']:.0f}% used (alert at {cfg.alert_volume_percent:.0f}%):"
+                       " a full volume refuses every delivery"})
     return {
         "counts": queue.counts(),
         "oldestUndeliveredAgeSeconds": round(now - oldest, 1) if oldest is not None else None,
@@ -910,6 +927,7 @@ def status(cfg: Config, queue: Queue, hold: Hold, in_flight=None, keys: "github_
         "targets": {n: {"source": t.source, "url": t.url, **({"connectVia": t.connect_via} if t.connect_via else {})}
                     for n, t in cfg.targets.items()},
         "proxy": _proxy_status(cfg, queue, in_flight or {}),
+        "volume": volume,
         **({"githubOidc": {"keySet": keys.status()}} if keys is not None else {}),
         "alerts": alerts,
     }
@@ -1052,8 +1070,13 @@ class Gate:
 
         def record(verdict: str, state: str, code: int, reason: str = "") -> None:
             ms = (time.monotonic() - t0) * 1000
-            self.queue.record_proxied(target=target.name, route=label, verdict=verdict, state=state, status=code,
-                                      duration_ms=ms, reason=reason, auth=auth)
+            # The record follows the answer: a queue that cannot be written (a full volume) loses the record, never
+            # the request — the caller already has its answer, and a second answer would corrupt the connection.
+            try:
+                self.queue.record_proxied(target=target.name, route=label, verdict=verdict, state=state, status=code,
+                                          duration_ms=ms, reason=reason, auth=auth)
+            except sqlite3.Error as e:
+                LOG.error("proxy %s %s: record not written (%s: %s)", target.name, label, type(e).__name__, e)
             log = LOG.info if state == PROXIED else LOG.warning
             log("proxy %s %s → %s %s %.0fms%s%s", target.name, label, code, state, ms, f": {reason}" if reason else "",
                 f" [oidc {auth}]" if auth else "")
@@ -1369,18 +1392,24 @@ def make_public_handler(gate: Gate):
             self.wfile.write(body)
             self.close_connection = True
 
+        def send_response(self, code, message=None):
+            self.answered = True   # from here on the caller has (the start of) an answer: never write a second one
+            super().send_response(code, message)
+
         def _proxied(self, method: str) -> bool:
             target = gate.proxy_target_for(self.path)
             if target is None:
                 return False
+            self.answered = False
             try:
                 gate.proxy(self, method, target)
             except Exception:
                 LOG.exception("unexpected error proxying a request to %s", target.name)
-                try:
-                    self._answer(500, "text/plain", b"error\n")
-                except OSError:
-                    pass
+                if not self.answered:
+                    try:
+                        self._answer(500, "text/plain", b"error\n")
+                    except OSError:
+                        pass
             self.close_connection = True
             return True
 
@@ -1390,6 +1419,9 @@ def make_public_handler(gate: Gate):
             u = urllib.parse.urlsplit(self.path)
             try:
                 code, ctype, body = gate.handle_post(u.path, u.query, self.headers, _reader(self.rfile, self.headers))
+            except sqlite3.Error as e:   # the queue cannot take the delivery: the sender must see a failure
+                LOG.error("delivery NOT accepted: the queue is not writable (%s: %s)", type(e).__name__, e)
+                code, ctype, body = 503, "text/plain", b"queue unavailable\n"
             except Exception:
                 LOG.exception("unexpected error answering a delivery")
                 code, ctype, body = 500, "text/plain", b"error\n"

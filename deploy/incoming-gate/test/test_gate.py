@@ -1078,6 +1078,71 @@ class Proxying(ProxyFixture):
         self.assertEqual(self.call("GET", "/github/builds")[0], 404)
         self.assertEqual(Upstream.seen, [])
 
+    def _raw_get(self, path: str) -> bytes:
+        """Everything the gate writes on the connection, byte for byte, until it closes."""
+        s = socket.create_connection(("127.0.0.1", self.front.server_port), timeout=10)
+        try:
+            s.sendall(f"GET {path} HTTP/1.1\r\nHost: hooks.example.com\r\n\r\n".encode())
+            data = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    return data
+                data += chunk
+        finally:
+            s.close()
+
+    def test_a_record_that_cannot_be_written_never_fails_the_answered_request(self):
+        # the volume full: the record after the answer raises — the caller keeps the receiver's answer, and ONLY it
+        def full(**_):
+            raise sqlite3.OperationalError("database or disk is full")
+        self.queue.record_proxied = full
+        with self.assertLogs(gate.LOG, "ERROR") as logs:
+            data = self._raw_get("/control/api/version")
+        self.assertTrue(data.startswith(b"HTTP/1.0 200 ") or data.startswith(b"HTTP/1.1 200 "), data[:40])
+        self.assertTrue(data.endswith(b'{"version":"1.2.3"}'), data[-80:])
+        self.assertEqual(data.count(b"HTTP/1."), 1, data)
+        self.assertTrue(any("record not written" in m and "disk is full" in m for m in logs.output), logs.output)
+        # and a refusal (answered by the gate itself) is not turned into a 500 either
+        self.assertEqual(self.call("GET", "/control/admin")[0], 404)
+
+    def test_an_error_after_the_answer_started_writes_no_second_response(self):
+        def boom(*a, **k):
+            raise RuntimeError("after the answer")
+        self.gate.proxy = lambda h, method, target: (h.send_response(200), h.end_headers(), h.wfile.write(b"partial"), boom())
+        with self.assertLogs(gate.LOG, "ERROR"):
+            data = self._raw_get("/control/api/version")
+        self.assertEqual(data.count(b"HTTP/1."), 1, data)
+        self.assertNotIn(b"error\n", data)
+        self.assertTrue(data.endswith(b"partial"), data)
+
+    def test_an_error_before_any_answer_is_still_a_500(self):
+        def boom(h, method, target):
+            raise RuntimeError("before the answer")
+        self.gate.proxy = boom
+        with self.assertLogs(gate.LOG, "ERROR"):
+            code, _, body = self.call("GET", "/control/api/version")
+        self.assertEqual((code, body), (500, b"error\n"))
+
+    def test_a_queue_that_cannot_take_a_delivery_answers_503_and_says_so(self):
+        def full(**_):
+            raise sqlite3.OperationalError("database or disk is full")
+        self.queue.record = full
+        body = b'{"ref":"x"}'
+        with self.assertLogs(gate.LOG, "ERROR") as logs:
+            code, _, answer = self.call("POST", "/github/builds", body,
+                                        {"X-GitHub-Event": "push", "X-Hub-Signature-256": sign(body, ORG_SECRET)})
+        self.assertEqual((code, answer), (503, b"queue unavailable\n"))
+        self.assertTrue(any("NOT accepted" in m and "disk is full" in m for m in logs.output), logs.output)
+
+    def test_a_nearly_full_queue_volume_is_an_alert(self):
+        cfg = dataclasses.replace(self.cfg, alert_volume_percent=0.0)
+        st = gate.status(cfg, self.queue, self.gate.hold)
+        self.assertGreater(st["volume"]["totalBytes"], 0)
+        self.assertIn("volume", [a["kind"] for a in st["alerts"]])
+        self.assertNotIn("volume", [a["kind"] for a in gate.status(dataclasses.replace(self.cfg, alert_volume_percent=101.0),
+                                                                    self.queue, self.gate.hold)["alerts"]])
+
     def test_a_queue_from_the_webhook_only_gate_gains_the_duration_column(self):
         self.queue.close()
         db = os.path.join(self.dir, "old.db")

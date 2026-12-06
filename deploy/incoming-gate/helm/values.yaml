@@ -136,9 +136,13 @@ queue:
 alerts:
   undeliveredMinutes: 15    # a delivery undelivered longer → WARNING log + /status alert
   holdMinutes: 60           # a hold longer → WARNING log + /status alert
+  volumePercent: 80         # the queue volume this full → WARNING log + /status alert (full = every delivery refused)
 
 persistence:
-  size: 2Gi
+  # Sized for the retention window: every ACCEPTED delivery keeps its body for `queue.retentionDays`, delivered or
+  # not. Measured 2026-12: ~16 000 deliveries ≈ 350 MB a day (workflow_run is 95 % of it), peak 550 MB, so 7 days
+  # ≈ 2.5-3.8 GB. 2Gi filled in five days and refused every delivery (SQLite "database or disk is full").
+  size: 8Gi
   storageClass: ""
   keepOnUninstall: true     # the queue: an uninstall must not delete undelivered deliveries
 
