@@ -248,7 +248,7 @@ triage.
 
 **The owner's opt-in** (MeshWeaver.Plugins `Hosting/BackLease` §13). An enrolled Mac takes NO fleet jobs and serves
 NO token requests until its owner says yes and names the instances it takes each from. `fleet join` and
-`backlease enroll` ask both questions. The defaults are offered, not applied: jobs from `control.systemorph.com`,
+`backlease enroll` ask both questions. The defaults are offered, not applied: jobs from `control.net.meshweaver.cloud` (control's host, which a job's source is matched against),
 tokens from `*.meshweaver.cloud`, and the models `qwen3.8:27b-mlx qwen3.6`. The residency defaults to the
 install's declaration (`memex-local residency`, above); with none declared, type where the machine is. A headless run passes `--accept-jobs=<patterns>` / `--no-accept-jobs` and
 `--accept-tokens=<patterns>` / `--no-accept-tokens` (with `--token-models`, `--residency`), and with no answer
