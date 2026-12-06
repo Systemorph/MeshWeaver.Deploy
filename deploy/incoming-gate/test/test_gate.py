@@ -344,6 +344,63 @@ class HoldAndWorker(Fixture):
         self.assertEqual(self.queue.requeue(state="failed"), 1)
         self.assertEqual(self.rows()[0]["state"], "queued")
 
+    def _refuse_writes(self, name):
+        """The queue refuses one outcome write the way a full volume does; returns the switch that lifts it."""
+        real = getattr(self.queue, name)
+        full = {"on": True}
+
+        def write(*a, **k):
+            if full["on"]:
+                raise sqlite3.OperationalError("database or disk is full")
+            return real(*a, **k)
+        setattr(self.queue, name, write)
+        return full
+
+    def test_a_delivered_outcome_the_queue_refused_is_never_sent_again(self):
+        self._queue_one()
+        full = self._refuse_writes("mark_delivered")
+        w, f = self._worker()
+        with self.assertLogs("incoming-gate", "ERROR"), self.assertRaises(sqlite3.OperationalError):
+            w.step()
+        self.assertEqual(len(f.calls), 1)
+        self.assertEqual(self.rows()[0]["state"], "queued")          # still due on disk
+        with self.assertRaises(sqlite3.OperationalError):
+            w.step()                                                 # the volume is still full: write again, send nothing
+        self.assertEqual(len(f.calls), 1)
+        full["on"] = False
+        self.assertTrue(w.step())                                    # the kept outcome is written…
+        self.assertEqual(len(f.calls), 1)                            # …and the receiver saw the delivery ONCE
+        r = self.rows()[0]
+        self.assertEqual((r["state"], r["attempts"]), ("delivered", 1))
+        self.assertFalse(w.step())
+
+    def test_a_retry_outcome_the_queue_refused_keeps_its_backoff(self):
+        self._queue_one()
+        full = self._refuse_writes("mark_retry")
+        w, f = self._worker(outcomes=[gate.Outcome("retry", None, "TimeoutError: timed out")])
+        with self.assertLogs("incoming-gate", "ERROR"), self.assertRaises(sqlite3.OperationalError):
+            w.step()
+        for _ in range(3):
+            with self.assertRaises(sqlite3.OperationalError):
+                w.step()
+        self.assertEqual(len(f.calls), 1)                            # never re-sent while the outcome is unrecorded
+        full["on"] = False
+        self.assertTrue(w.step())
+        r = self.rows()[0]
+        self.assertEqual((r["state"], r["attempts"]), ("queued", 1))
+        self.assertFalse(w.step())                                   # not due: the backoff was written
+        self.assertEqual(len(f.calls), 1)
+
+    def test_consecutive_failures_back_off_instead_of_a_fixed_second(self):
+        w, _ = self._worker(cfg=self.load(queue={"backoffBaseSeconds": 5, "backoffMaxSeconds": 900}))
+        pauses = [w.pause(False, failed=True) for _ in range(12)]
+        self.assertGreaterEqual(pauses[0], 5)
+        self.assertGreater(pauses[3], pauses[0])
+        self.assertTrue(all(900 <= p <= 990 for p in pauses[-3:]), pauses)
+        self.assertEqual(w.pause(True, failed=False), 0.0)          # work resets it
+        self.assertEqual(w.pause(False, failed=False), 1.0)
+        self.assertLess(w.pause(False, failed=True), 6)
+
 
 # ── Durability ────────────────────────────────────────────────────────────────────────────────────────────
 
