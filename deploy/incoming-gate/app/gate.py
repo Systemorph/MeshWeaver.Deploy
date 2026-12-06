@@ -947,7 +947,7 @@ def queue_volume(db_path: str) -> dict | None:
     return {"totalBytes": u.total, "freeBytes": u.free, "usedPercent": round(100.0 * (u.total - u.free) / u.total, 1) if u.total else 0.0}
 
 
-def alerts(cfg: Config, queue: Queue, hold: Hold) -> list[dict]:
+def alerts(cfg: Config, queue: Queue, hold: Hold, volume: dict | None = None) -> list[dict]:
     """The alerts alone: indexed reads only (the due index, the hold, the volume). The monitor asks this every
     minute, so it must never scan the table — the proxy counts of `status` do, and on a queue holding a week of
     bodies that scan ran for longer than the probe waits."""
@@ -964,7 +964,7 @@ def alerts(cfg: Config, queue: Queue, hold: Hold) -> list[dict]:
         })
     if on and since is not None and now - since > cfg.alert_hold_seconds:
         found.append({"kind": "hold", "message": f"hold on for {(now - since) / 60:.0f} min (more than {cfg.alert_hold_seconds / 60:.0f})"})
-    volume = queue_volume(cfg.db_path)
+    volume = volume if volume is not None else queue_volume(cfg.db_path)
     if volume is not None and volume["usedPercent"] >= cfg.alert_volume_percent:
         found.append({"kind": "volume", "message": f"queue volume {volume['usedPercent']:.0f}% used (alert at {cfg.alert_volume_percent:.0f}%):"
                        " a full volume refuses every delivery"})
@@ -976,6 +976,7 @@ def status(cfg: Config, queue: Queue, hold: Hold, in_flight=None, keys: "github_
     on = hold.on()
     since = hold.since()
     oldest = queue.oldest_undelivered()
+    volume = queue_volume(cfg.db_path)
     return {
         "counts": queue.counts(),
         "oldestUndeliveredAgeSeconds": round(now - oldest, 1) if oldest is not None else None,
@@ -983,9 +984,9 @@ def status(cfg: Config, queue: Queue, hold: Hold, in_flight=None, keys: "github_
         "targets": {n: {"source": t.source, "url": t.url, **({"connectVia": t.connect_via} if t.connect_via else {})}
                     for n, t in cfg.targets.items()},
         "proxy": _proxy_status(cfg, queue, in_flight or {}),
-        "volume": queue_volume(cfg.db_path),
+        "volume": volume,
         **({"githubOidc": {"keySet": keys.status()}} if keys is not None else {}),
-        "alerts": alerts(cfg, queue, hold),
+        "alerts": alerts(cfg, queue, hold, volume),
     }
 
 

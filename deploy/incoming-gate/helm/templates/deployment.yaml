@@ -64,7 +64,7 @@ spec:
             - { name: status, containerPort: 8081, protocol: TCP }
           # Ready when the queue answers — NOT when the network is joined: deliveries are accepted and queued
           # while the network is down, and forwarded when it is back.
-          # Start-up gets up to 5 minutes and every probe 5 s to answer: opening a queue that holds a week of
+          # Start-up gets up to 5 minutes (each start-up probe 5 s to answer, as readiness and liveness already have): opening a queue that holds a week of
           # bodies (~2 GB) after an unclean stop replays its write-ahead log first, and the kubelet's default 1 s
           # timeout with 30 × 2 s killed a healthy gate mid-start on 2026-12-06 (README → The probes).
           startupProbe:

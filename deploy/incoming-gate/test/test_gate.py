@@ -443,7 +443,7 @@ class Durability(Fixture):
         q._probe.close()                                 # a connection that cannot read raises, so /healthz is 503
         with self.assertRaises(sqlite3.ProgrammingError):
             q.ping()
-        q._probe = sqlite3.connect(":memory:")
+        q._probe = sqlite3.connect(":memory:")           # not part of the scenario: lets close() release it
         q.close()
 
     def test_alerts_never_scan_the_table(self):
