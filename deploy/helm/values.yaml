@@ -1116,9 +1116,12 @@ registry:
     registry:
       requests: {cpu: "50m", memory: "128Mi"}
       limits: {memory: "512Mi"}
+    # docker_auth 1.14.0's working set grows linearly with its OS-thread count (measured 2026-12:
+    # ~115 threads/h, ~15 KiB each, RSS flat at ~14 MiB), so 128Mi OOM-killed each replica every
+    # ~3 days. 512Mi is headroom while the thread growth is chased, not a fix for it.
     auth:
-      requests: {cpu: "20m", memory: "32Mi"}
-      limits: {memory: "128Mi"}
+      requests: {cpu: "20m", memory: "64Mi"}
+      limits: {memory: "512Mi"}
 secrets:
   # ---- Database connection strings -------------------------------------------
   # Leave EMPTY to use the chart's in-cluster Postgres (memex-postgres-service) — the self-host /

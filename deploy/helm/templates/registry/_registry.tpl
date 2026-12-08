@@ -132,7 +132,7 @@ start. The one exception is deliberate and safe: `publisher.passwordBcrypt` is a
       "clusterIssuer" ($ingress.clusterIssuer | default "")
       "tlsSecret" ($ingress.tlsSecret | default "memex-registry-tls")
       "registryResources" ($resources.registry | default (dict "requests" (dict "cpu" "50m" "memory" "128Mi") "limits" (dict "memory" "512Mi")))
-      "authResources" ($resources.auth | default (dict "requests" (dict "cpu" "20m" "memory" "32Mi") "limits" (dict "memory" "128Mi")))
+      "authResources" ($resources.auth | default (dict "requests" (dict "cpu" "20m" "memory" "64Mi") "limits" (dict "memory" "512Mi")))
 -}}
 {{- toYaml $out -}}
 {{- end -}}
