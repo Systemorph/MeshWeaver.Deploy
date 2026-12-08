@@ -1766,6 +1766,50 @@ grep -q '/Hosting/Heartbeats/Enrol/' "$FJ/home/.memex-local/enrol/studio-3.link"
 [ -f "$FJ/home/.memex-local/enrol/studio-3.key.pem" ] && ok "unattended: the throw-away key is kept for the run that brings the code" || bad "key kept while waiting" "gone"
 grep -q 'mode_args+=(-f "$FLEET_FILE")' "$CLI" && ok "helm_deploy layers the fleet file" || bad "helm_deploy layers the fleet file" "no -f \$FLEET_FILE"
 
+# Systemorph/Memex#1325 - the overlay outranks the fleet layer. helm_deploy lists "-f $FLEET_FILE" inside mode_args
+# and "-f $OVERLAY" AFTER it, so a Hosting__ModuleReportSecret left in values.local.yaml (the manual pairing an earlier
+# fleet doctor asked for) is the key the portal actually signs its heartbeat with, while the key fleet join has just
+# written to fleet.yaml is shadowed (control answers the old key with HTTP 401). A join that writes a new key must
+# therefore not leave a differing overlay key behind: it removes the line, keeps a copy, and says which key it removed
+# (by fingerprint, never by value).
+FJ7="$FJ/home7"; mkdir -p "$FJ7/.memex-local/enrol"
+KEY7="$FJ7/.memex-local/enrol/studio-7.key.pem"
+( umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$KEY7" 2>/dev/null )
+STALE="$(printf 's%.0s' $(seq 64))"
+OV7="$FJ7/.memex-local/values.local.yaml"
+printf 'secrets:\n  memex_portal:\n    Hosting__ModuleReportSecret: "%s"\nconfig:\n  memex_portal:\n    Portal__InstanceName: "Local"\ningress:\n  host: "memex.localhost"\n' "$STALE" > "$OV7"
+P7='{"v":1,"d":"studio-7","m":"'"$M"'","c":"'"$C"'"}'
+sealed="$(seal "$P7" "$KEY7")"; printf 'mwenrol1.%s\n' "$sealed" > "$FJ/code7.txt"
+OUT="$(env PATH="$STUBS:$PATH" HOME="$FJ7" MEMEX_LOCAL_HOME="$FJ7/.memex-local" "$CLI" fleet join --control https://control.example.test --id studio-7 --no-open --no-update --no-accept-jobs --no-accept-tokens --code-file "$FJ/code7.txt" --owner owner1 --owner-email owner1@example.com 2>&1)"; RC=$?
+case "$RC:$OUT" in 0:*"joined as 'studio-7'"*) ok "an overlay carrying an older report key: fleet join still joins" ;; *) bad "an overlay carrying an older report key: fleet join still joins" "rc=$RC: $OUT" ;; esac
+grep -q "Hosting__ModuleReportSecret: \"$M\"" "$FJ7/.memex-local/fleet.yaml" 2>/dev/null \
+  && ok "...and the fleet layer carries the key the code brought" || bad "...and the fleet layer carries the key the code brought" "$(sed 's/"[a-z0-9]\{64\}/<value>/' "$FJ7/.memex-local/fleet.yaml" 2>/dev/null)"
+if grep -q 'Hosting__ModuleReportSecret' "$OV7"; then
+  bad "fleet join removes an overlay Hosting__ModuleReportSecret that differs from the key it wrote (the overlay would outrank fleet.yaml)" \
+      "$(grep -c 'Hosting__ModuleReportSecret' "$OV7") line(s) of the overlay still name a report key (sha256:$(printf '%s' "$STALE" | shasum -a 256 | cut -c1-12)); helm layers the overlay after fleet.yaml, so the portal keeps signing its heartbeat with it"
+else ok "fleet join removes an overlay Hosting__ModuleReportSecret that differs from the key it wrote"; fi
+if [ -f "$OV7.bak-fleet-key" ] && grep -q "Hosting__ModuleReportSecret: \"$STALE\"" "$OV7.bak-fleet-key"; then
+  ok "...keeping a copy of the overlay as it was (values.local.yaml.bak-fleet-key)"
+else bad "...keeping a copy of the overlay as it was (values.local.yaml.bak-fleet-key)" "$(ls "$FJ7/.memex-local" 2>&1 | tr '\n' ' ')"; fi
+grep -qx '    Portal__InstanceName: "Local"' "$OV7" && grep -qx '  host: "memex.localhost"' "$OV7" && grep -qx '    Auth__GlobalAdmins__0: "owner1"' "$OV7" \
+  && ok "...and nothing else in the overlay is touched (the owner the join just recorded stays)" || bad "...and nothing else in the overlay is touched" "$(grep -v 'Hosting__ModuleReportSecret' "$OV7")"
+case "$OUT" in
+  *"$STALE"*|*"$M"*|*"$C"*) bad "fleet join prints no key value while it removes the overlay key" "a key value is in the output" ;;
+  *"Hosting__ModuleReportSecret"*"sha256:"*) ok "fleet join says which overlay key it removed, by fingerprint only" ;;
+  *) bad "fleet join says which overlay key it removed, by fingerprint only" "the output never names Hosting__ModuleReportSecret with a sha256: fingerprint: $OUT" ;;
+esac
+# The negative control for the removal: an overlay with no report key is left alone, and no copy is written.
+FJ8="$FJ/home8"; mkdir -p "$FJ8/.memex-local/enrol"
+KEY8="$FJ8/.memex-local/enrol/studio-8.key.pem"
+( umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$KEY8" 2>/dev/null )
+OV8="$FJ8/.memex-local/values.local.yaml"
+printf 'config:\n  memex_portal:\n    Portal__InstanceName: "Local"\ningress:\n  host: "memex.localhost"\n' > "$OV8"
+P8='{"v":1,"d":"studio-8","m":"'"$M"'","c":"'"$C"'"}'
+sealed="$(seal "$P8" "$KEY8")"; printf 'mwenrol1.%s\n' "$sealed" > "$FJ/code8.txt"
+OUT="$(env PATH="$STUBS:$PATH" HOME="$FJ8" MEMEX_LOCAL_HOME="$FJ8/.memex-local" "$CLI" fleet join --control https://control.example.test --id studio-8 --no-open --no-update --no-accept-jobs --no-accept-tokens --code-file "$FJ/code8.txt" --owner owner1 --owner-email owner1@example.com 2>&1)"; RC=$?
+[ "$RC" = 0 ] && [ ! -e "$OV8.bak-fleet-key" ] && ok "an overlay with no report key is left alone: no copy is written" || bad "an overlay with no report key is left alone: no copy is written" "rc=$RC $(ls "$FJ8/.memex-local" 2>&1 | tr '\n' ' ')"
+
+
 echo "── fleet join v2: both answers up front, the signed poll, the itemised code (enrolment v2) ──"
 # The v2 request: owner and both answers, base64url of the JSON MachineEnrolment.Parse reads.
 req="$(fj_lib 'FLEET_HW_MODEL="Mac mini"; FLEET_HW_ID="Mac17,16"; FLEET_HW_CHIP="Apple M5 Pro"; FLEET_HW_CPU=18; FLEET_HW_GPU=20; FLEET_HW_MEM_BYTES=68719476736; ACC_JOBS_ENABLED=true; ACC_JOBS_FROM="control.example.test"; ACC_JOBS_CHANNELS="mac"; ACC_TOK_ENABLED=false; ACC_TOK_RES=CH; fleet_request_v2 studio-5 host-a jroe C02X AAAA jroe jane.roe@example.com')"
