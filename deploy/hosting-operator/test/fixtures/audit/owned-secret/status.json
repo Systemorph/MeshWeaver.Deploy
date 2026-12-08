@@ -1,0 +1,15 @@
+{
+  "name": "control",
+  "namespace": "control",
+  "version": 1743,
+  "info": {
+    "status": "deployed"
+  },
+  "chart": {
+    "metadata": {
+      "name": "memex",
+      "version": "1.4.0"
+    }
+  },
+  "config": {}
+}

@@ -2866,6 +2866,57 @@ refuses "a declared manifest that is not a file fails the audit (never silently 
   env PATH="$STUBS:$PATH" HOSTING_AUDIT_FIXTURE="$NOISE" HOSTING_AUDIT_OWNED_MANIFESTS="$NOISE/committed/absent.json" \
   hosting-audit --namespace memex --release memex
 
+# -- a Secret a DECLARED committed manifest names is owned elsewhere, also when the pod reads it ------
+# Systemorph/Memex#1319: the control instance's Secret hosting-jobrunner-token is declared in a committed
+# manifest and mounted by the portal, yet it stayed a finding at every Reconcile: `unmanagedSecrets` never
+# consulted the declaration that `unmanagedObjects` honours, so declaring the manifest could not clear it.
+# The fixture is that shape. The pod reads the declared token Secret AND one nobody declares; only the
+# declared one may leave the findings, and it must stay visible under ownedElsewhere.
+OSEC="$FIXTURES/owned-secret"
+out="$(env PATH="$STUBS:$PATH" HOSTING_AUDIT_FIXTURE="$OSEC" HOSTING_AUDIT_OWNED_MANIFESTS="$OSEC/committed/secret-writer.json" \
+  hosting-audit --namespace control --release control 2>&1)"; rc=$?
+[ "$rc" -eq 0 ] && ok "the owned-secret audit exits 0" || bad "the owned-secret audit exits 0" "exited ${rc}: ${out}"
+report="$(printf '%s\n' "$out" | sed -n 's/^::hosting:: audit=//p' | tail -1 | base64 -d 2>/dev/null)"
+if [ -z "$report" ]; then
+  bad "the owned-secret report rides an ::hosting:: audit= line" "no decodable audit= line in: ${out}"
+else
+  osec_report() {  # osec_report <what> <jq predicate over the report>
+    if printf '%s' "$report" | jq -e "$2" >/dev/null 2>&1; then ok "$1"; else
+      bad "$1" "predicate '$2' false for: $(printf '%s' "$report" | jq -c . 2>/dev/null)"; fi
+  }
+  osec_report "a Secret the pod reads and a declared committed manifest names is not an unmanaged secret" \
+    '(.unmanagedSecrets | index("hosting-jobrunner-token")) == null'
+  osec_report "...it is reported as owned elsewhere, by name, with the declaring file" \
+    '.ownedElsewhere | index({"kind":"Secret","name":"hosting-jobrunner-token","owner":"committed manifest secret-writer.json"})'
+  osec_report "...and so is the ServiceAccount the token belongs to" \
+    '.ownedElsewhere | index({"kind":"ServiceAccount","name":"hosting-secret-jobrunner","owner":"committed manifest secret-writer.json"})'
+  osec_report "...while a Secret the pod reads that NO declared file names is still an unmanaged secret" \
+    '.unmanagedSecrets == ["memex-undeclared-secret"]'
+  osec_report "...and that one is the only finding left (owned elsewhere is never counted)" \
+    '.findingCount == 1 and .verdict == "drift"'
+fi
+case "$out" in *"Secret/hosting-jobrunner-token"*"committed manifest secret-writer.json"*) ok "the human summary names the owned Secret and who answers for it" ;;
+  *) bad "the human summary names the owned Secret and who answers for it" "said: ${out}" ;; esac
+# Without the declaration the same objects are findings again: ownership is DECLARED, never inferred.
+out="$(env PATH="$STUBS:$PATH" HOSTING_AUDIT_FIXTURE="$OSEC" hosting-audit --namespace control --release control 2>&1)"
+report="$(printf '%s\n' "$out" | sed -n 's/^::hosting:: audit=//p' | tail -1 | base64 -d 2>/dev/null)"
+if printf '%s' "$report" | jq -e '(.unmanagedSecrets == ["hosting-jobrunner-token","memex-undeclared-secret"]) and ([.unmanagedObjects[].names[]] | index("hosting-secret-jobrunner") != null) and (.ownedElsewhere == [])' >/dev/null 2>&1; then
+  ok "with no declared manifest, the token Secret and its ServiceAccount are findings (nothing is guessed)"
+else
+  bad "with no declared manifest, the token Secret and its ServiceAccount are findings" "report: $(printf '%s' "$report" | jq -c '{unmanagedSecrets,unmanagedObjects,ownedElsewhere}' 2>/dev/null)"
+fi
+# The verdict line names no issue. Systemorph/Memex#148 was closed on 2026-11-25 and the line kept sending
+# every reader to it: a tracker that closes must not leave the message pointing at it (Systemorph/Memex#1319).
+out="$(env PATH="$STUBS:$PATH" HOSTING_AUDIT_FIXTURE="$FIXTURES/drift" hosting-audit --namespace memex --release memex 2>&1)"
+vline="$(grep_in "$out" -m1 'VERDICT: drift')"
+if [ -n "$vline" ] && ! grep_in "$vline" -Eq '#[0-9]+'; then
+  ok "the drift verdict line carries no issue reference"
+else
+  bad "the drift verdict line carries no issue reference" "line: ${vline}"
+fi
+case "$vline" in *"HOSTING_AUDIT_OWNED_MANIFESTS"*) ok "...and names the declaration the audit honours for an object committed elsewhere" ;;
+  *) bad "the drift verdict line names the declaration the audit honours" "line: ${vline}" ;; esac
+
 # Read-only: a dry run audits for real — same report, same verdict.
 emits "a dry run still audits (read-only)" "::hosting:: audit_verdict=clean" \
   env HOSTING_DRY_RUN=true PATH="$STUBS:$PATH" HOSTING_AUDIT_FIXTURE="$FIXTURES/clean" \
