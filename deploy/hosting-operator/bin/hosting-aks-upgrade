@@ -199,9 +199,11 @@ nodes_json() {
 # address no pod can route (control.net.*, measured 2026-12-01 — a plain curl timed out while the
 # controller answered 200), so the pre-flight called a healthy fleet dead and refused every upgrade.
 # The published address is what a pod reaches (kube-proxy serves a LoadBalancer IP inside the cluster).
+valid_address() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.:-]*[A-Za-z0-9])?$ ]]; }
 health_of() {
   local code resolve=()
-  [ -n "${2:-}" ] && resolve=(--resolve "$1:443:$2")
+  # The invariant holds for every caller: only a plain hostname or IP ever reaches --resolve.
+  if [ -n "${2:-}" ] && valid_address "$2"; then resolve=(--resolve "$1:443:$2"); fi
   code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "${resolve[@]}" "https://$1/health" 2>/dev/null)" || true
   [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
   printf '%s' "$code"
@@ -225,9 +227,9 @@ portals_json() {
       hosting::safe_host host "$h"
       # The first address the controller published for an Ingress that serves this host; none → DNS.
       via="$(printf '%s' "$ingress" | jq -r --arg h "$h" '[.items[] | select([.spec.rules[]?.host] | index($h))
-        | .status.loadBalancer.ingress[]? | (.ip // .hostname // empty)] | first // empty')"
+        | .status.loadBalancer.ingress[]? | (.ip, .hostname) | select(. != null and . != "")] | first // empty')"
       # Only a plain hostname or IP is passed to curl; anything else is SAID and the host is probed by name.
-      if [ -n "$via" ] && ! [[ "$via" =~ ^[A-Za-z0-9]([A-Za-z0-9.:-]*[A-Za-z0-9])?$ ]]; then
+      if [ -n "$via" ] && ! valid_address "$via"; then
         hosting::log "health    ${h}: the Ingress publishes '${via}', which is not a hostname or IP — probing by name" >&2
         via=""
       fi

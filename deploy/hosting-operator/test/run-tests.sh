@@ -4752,6 +4752,15 @@ if grep -q -- '--resolve memex.example.test:443:10.224.0.42 https://memex.exampl
 else
   bad "the /health probe connects to the Ingress's published address" "curl: $(cat "$_au_state/curl.log" 2>/dev/null) / ${_au_out}"
 fi
+# a blank ip must not shadow a published hostname
+_au_new
+jq '.items[0].status.loadBalancer.ingress = [{ip: "", hostname: "lb.internal.example.test"}]' "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+_au gate --strict >/dev/null
+if grep -q -- '--resolve memex.example.test:443:lb.internal.example.test ' "$_au_state/curl.log" 2>/dev/null; then
+  ok "a blank published ip does not shadow the published hostname"
+else
+  bad "a blank published ip does not shadow the published hostname" "curl: $(cat "$_au_state/curl.log" 2>/dev/null)"
+fi
 # negative control: an Ingress with no published address is probed by name, as before
 _au_new
 _au gate --strict >/dev/null
