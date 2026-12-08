@@ -4381,6 +4381,28 @@ fdj() { local port; rm -f "$FD/port"; python3 "$FD/srv.py" ok "$FD/port" 2>"$FD/
   printf 'config:\n  memex_portal:\n    Hosting__ReportTo: "http://127.0.0.1:%s"\n    Hosting__Deployment: "mini-1"\n    Hosting__BackLease__Accept__Jobs__Enabled: "true"\n    Hosting__BackLease__Accept__Tokens__Enabled: "false"\n' "$port" > "$FD/home/.memex-local/backlease.yaml"
   env PATH="$FD/stubs:$STUBS:$PATH" HOME="$FD/home" MEMEX_LOCAL_HOME="$FD/home/.memex-local" MEMEX_OLLAMA_MODEL=qwen3:8b MEMEX_FLEET_STATE_DIR="$FD/state" "$CLI" fleet doctor 2>&1; local rc=$?
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; return "$rc"; }
+# THE KEY THE PORTAL USES (Systemorph/Memex#1325, eiger 2026-12-08): helm layers the overlay AFTER fleet.yaml, so an overlay
+# Hosting__ModuleReportSecret outranks the one the join wrote. Doctor must fingerprint THAT key (never only fleet.yaml's) and go
+# red when the two differ, naming both fingerprints and the remedy. The fake control above accepts the fleet.yaml key only.
+FKV='s3cr3t-heartbeat-key-value'; OKV='older-overlay-key-NEVER-PRINTED'
+FFP="sha256:$(printf '%s' "$FKV" | shasum -a 256 | cut -c1-12)"; OFP="sha256:$(printf '%s' "$OKV" | shasum -a 256 | cut -c1-12)"
+printf 'secrets:\n  memex_portal:\n    Hosting__ModuleReportSecret: "%s"\n' "$OKV" > "$FD/home/.memex-local/values.local.yaml"
+OUT="$(fd ok)"; RC=$?
+[ "$RC" = 1 ] && grep -qF "$OFP" <<<"$OUT" && grep -qF "$FFP" <<<"$OUT" && grep -q 'Hosting__ModuleReportSecret' <<<"$OUT" && grep -q 'values.local.yaml' <<<"$OUT" \
+  && [ "$(grep -F "$FFP" <<<"$OUT" | grep -vcF "$OFP")" = 0 ] \
+  && ok "fleet doctor: an overlay heartbeat key that differs from fleet.yaml's is RED and names BOTH fingerprints; no green line vouches for the key the portal does not use" || bad "doctor overlay key shadows fleet.yaml" "rc=$RC $OUT"
+grep -q 'remedy: .*values.local.yaml.bak-fleet-key.*Hosting__ModuleReportSecret.*memex-local update' <<<"$OUT" \
+  && ok "...and its remedy is exact: keep a copy (values.local.yaml.bak-fleet-key), delete the one overlay line, memex-local update" || bad "doctor overlay key remedy" "$OUT"
+case "$OUT" in *"$OKV"*|*"$FKV"*) bad "fleet doctor printed a heartbeat key" "" ;; *) ok "...and prints neither key (fingerprints only)" ;; esac
+printf 'secrets:\n  memex_portal:\n    Hosting__ModuleReportSecret: "%s"\n' "$FKV" > "$FD/home/.memex-local/values.local.yaml"
+OUT="$(fd ok)"; RC=$?
+[ "$RC" = 0 ] && grep -qF "$FFP" <<<"$OUT" && ! grep -q 'bak-fleet-key' <<<"$OUT" \
+  && ok "NEGATIVE CONTROL: an overlay holding the SAME key as fleet.yaml shadows nothing: green, the fingerprint named" || bad "doctor overlay with the same key" "rc=$RC $OUT"
+printf 'config:\n  memex_portal:\n    Portal__InstanceName: "mini-1"\n' > "$FD/home/.memex-local/values.local.yaml"
+OUT="$(fd ok)"; RC=$?
+[ "$RC" = 0 ] && grep -qF "$FFP" <<<"$OUT" \
+  && ok "NEGATIVE CONTROL: an overlay with no heartbeat key leaves fleet.yaml's key the effective one: green, the fingerprint named" || bad "doctor overlay without a key" "rc=$RC $OUT"
+rm -f "$FD/home/.memex-local/values.local.yaml"
 OUT="$(fdj)"; RC=$?
 [ "$RC" = 1 ] && grep -q 'no release follower installed' <<<"$OUT" && grep -q 'reading(s) red' <<<"$OUT" && grep -q 'runner: no claim line in the last 400 log lines' <<<"$OUT" && grep -q 'package seed: not installed yet' <<<"$OUT" && grep -q 'model qwen3:8b' <<<"$OUT" && grep -q 'fleet doctor:' <<<"$OUT" \
   && ok "fleet doctor on a jobs-YES Mac reads to the END when the runner logs carry no claim line (exit 1 for exactly its one red reading — no follower in the fixture — never a silent stop after the disk reading)" || bad "doctor jobs path" "rc=$RC $OUT"
