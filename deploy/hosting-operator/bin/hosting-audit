@@ -244,7 +244,7 @@ echo
 if [ "$verdict" = "clean" ]; then
   echo "  VERDICT: clean — the cluster runs what revision ${revision} renders, and nothing else."
 else
-  echo "  VERDICT: drift — ${count} finding(s) against revision ${revision}. Each one is configuration that lives only on the cluster; its home is a field on the Hosting/Deployment record (Systemorph/Memex#148 names them)."
+  echo "  VERDICT: drift — ${count} finding(s) against revision ${revision}. Each one is configuration that lives only on the cluster; its home is a field on the Hosting/Deployment record, a template of the chart, a committed manifest the instance declares in HOSTING_AUDIT_OWNED_MANIFESTS, or a sibling helm release."
 fi
 
 hosting::say audit_revision "$revision"
