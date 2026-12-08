@@ -4741,6 +4741,34 @@ refuses "gate --strict refuses a portal whose /health does not answer 200" "heal
   env PATH="$AU_STUBS:$PATH" HOSTING_AKS_FIXTURE="$_au_fix" HOSTING_AKS_STATE="$_au_state" HOSTING_UPGRADE_STATE="$_au_state" \
   hosting-aks-upgrade gate --strict --resource-group memex-aks-rg --cluster example-aks
 
+# 🚨 A private-class Ingress's DNS answer is a tailnet address no pod routes (2026-12-01): the probe must
+# CONNECT to the address the controller published for the Ingress, keeping the host for SNI/Host.
+_au_new
+jq '.items[0].status.loadBalancer.ingress = [{ip: "10.224.0.42"}]' "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+_au_out="$(_au gate --strict)"
+if grep -q -- '--resolve memex.example.test:443:10.224.0.42 https://memex.example.test/health' "$_au_state/curl.log" 2>/dev/null \
+   && grep_in "$_au_out" -q "::hosting:: aks_gate=healthy"; then
+  ok "the /health probe connects to the Ingress's published address, not the host's DNS answer"
+else
+  bad "the /health probe connects to the Ingress's published address" "curl: $(cat "$_au_state/curl.log" 2>/dev/null) / ${_au_out}"
+fi
+# negative control: an Ingress with no published address is probed by name, as before
+_au_new
+_au gate --strict >/dev/null
+if grep -q -- 'https://memex.example.test/health' "$_au_state/curl.log" 2>/dev/null && ! grep -q -- '--resolve' "$_au_state/curl.log"; then
+  ok "negative control: an Ingress with no published address is probed by its name"
+else
+  bad "no published address → probe by name" "curl: $(cat "$_au_state/curl.log" 2>/dev/null)"
+fi
+_au_new
+jq '.items[0].status.loadBalancer.ingress = [{ip: "10.0.0.1;id"}]' "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+_au_out="$(_au gate --strict)"
+if ! grep -q -- '--resolve' "$_au_state/curl.log" 2>/dev/null && grep_in "$_au_out" -q "which is not a hostname or IP"; then
+  ok "a published address that is not a host or IP never reaches curl, and is SAID"
+else
+  bad "a malformed published address never reaches curl" "curl: $(cat "$_au_state/curl.log" 2>/dev/null) / ${_au_out}"
+fi
+
 # the hops
 _au_new
 refuses_hard "control-plane refuses a --version that is not MAJOR.MINOR.PATCH" "is not a Kubernetes version" \

@@ -192,16 +192,24 @@ nodes_json() {
     ready: ([.status.conditions[]? | select(.type == "Ready") | .status == "True"] | any),
     unschedulable: (.spec.unschedulable // false)}] | sort_by(.name)'
 }
-health_of() { # host → HTTP status of https://host/health (000 when nothing answered)
-  local code
-  code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "https://$1/health" 2>/dev/null)" || true
+# host [address] → HTTP status of https://host/health (000 when nothing answered).
+# 🚨 With an address the probe CONNECTS to the address the Ingress's controller published for it
+# (`.status.loadBalancer.ingress`), keeping the host for SNI and the Host header. Resolving the name
+# from the operator pod is wrong for a private-class Ingress: its public DNS answer is a tailnet
+# address no pod can route (control.net.*, measured 2026-12-01 — a plain curl timed out while the
+# controller answered 200), so the pre-flight called a healthy fleet dead and refused every upgrade.
+# The published address is what a pod reaches (kube-proxy serves a LoadBalancer IP inside the cluster).
+health_of() {
+  local code resolve=()
+  [ -n "${2:-}" ] && resolve=(--resolve "$1:443:$2")
+  code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "${resolve[@]}" "https://$1/health" 2>/dev/null)" || true
   [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
   printf '%s' "$code"
 }
 # Every portal Deployment on the cluster (the chart names it memex-portal-deployment), its template
 # image against what its pods SERVE, and its hosts' /health.
 portals_json() {
-  local nodes="$1" deployments ns rows="[]" deployment selector pods ingress hosts health h code
+  local nodes="$1" deployments ns rows="[]" deployment selector pods ingress hosts health h code via
   deployments="$(kube_read "portal deployments" get deployments --all-namespaces -o json \
     | jq -c '[.items[] | select(.metadata.name == "memex-portal-deployment")]')"
   for ns in $(printf '%s' "$deployments" | jq -r '.[].metadata.namespace' | sort -u); do
@@ -215,8 +223,17 @@ portals_json() {
     health="[]"
     for h in $hosts; do
       hosting::safe_host host "$h"
-      code="$(health_of "$h")"
-      health="$(jq -c --arg h "$h" --arg c "$code" '. + [{host: $h, status: ($c | tonumber)}]' <<<"$health")"
+      # The first address the controller published for an Ingress that serves this host; none → DNS.
+      via="$(printf '%s' "$ingress" | jq -r --arg h "$h" '[.items[] | select([.spec.rules[]?.host] | index($h))
+        | .status.loadBalancer.ingress[]? | (.ip // .hostname // empty)] | first // empty')"
+      # Only a plain hostname or IP is passed to curl; anything else is SAID and the host is probed by name.
+      if [ -n "$via" ] && ! [[ "$via" =~ ^[A-Za-z0-9]([A-Za-z0-9.:-]*[A-Za-z0-9])?$ ]]; then
+        hosting::log "health    ${h}: the Ingress publishes '${via}', which is not a hostname or IP — probing by name" >&2
+        via=""
+      fi
+      code="$(health_of "$h" "$via")"
+      health="$(jq -c --arg h "$h" --arg c "$code" --arg v "$via" \
+        '. + [{host: $h, status: ($c | tonumber), via: (if $v == "" then "dns" else $v end)}]' <<<"$health")"
     done
     rows="$(jq -c --argjson d "$deployment" --argjson p "$pods" --argjson n "$nodes" --argjson hl "$health" '
       def portal(c): ([c[]? | select(.name == "memex-portal")][0] // c[0]);
