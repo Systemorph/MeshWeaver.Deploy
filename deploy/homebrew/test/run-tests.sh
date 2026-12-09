@@ -1808,6 +1808,22 @@ P8='{"v":1,"d":"studio-8","m":"'"$M"'","c":"'"$C"'"}'
 sealed="$(seal "$P8" "$KEY8")"; printf 'mwenrol1.%s\n' "$sealed" > "$FJ/code8.txt"
 OUT="$(env PATH="$STUBS:$PATH" HOME="$FJ8" MEMEX_LOCAL_HOME="$FJ8/.memex-local" "$CLI" fleet join --control https://control.example.test --id studio-8 --no-open --no-update --no-accept-jobs --no-accept-tokens --code-file "$FJ/code8.txt" --owner owner1 --owner-email owner1@example.com 2>&1)"; RC=$?
 [ "$RC" = 0 ] && [ ! -e "$OV8.bak-fleet-key" ] && ok "an overlay with no report key is left alone: no copy is written" || bad "an overlay with no report key is left alone: no copy is written" "rc=$RC $(ls "$FJ8/.memex-local" 2>&1 | tr '\n' ' ')"
+# The removal holds a map header at ANY indentation: an overlay whose secrets map is indented four spaces loses its only
+# key, and a header left bare is a YAML null that drops secrets.memex_portal from the render (fleet.yaml's announcement
+# key with it). It is written 'memex_portal: {}'.
+FJ9="$FJ/home9"; mkdir -p "$FJ9/.memex-local/enrol"
+KEY9="$FJ9/.memex-local/enrol/studio-9.key.pem"
+( umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$KEY9" 2>/dev/null )
+OV9="$FJ9/.memex-local/values.local.yaml"
+printf 'secrets:\n    memex_portal:\n        Hosting__ModuleReportSecret: "%s"\nconfig:\n  memex_portal:\n    Portal__InstanceName: "Local"\n' "$STALE" > "$OV9"
+P9='{"v":1,"d":"studio-9","m":"'"$M"'","c":"'"$C"'"}'
+sealed="$(seal "$P9" "$KEY9")"; printf 'mwenrol1.%s\n' "$sealed" > "$FJ/code9.txt"
+OUT="$(env PATH="$STUBS:$PATH" HOME="$FJ9" MEMEX_LOCAL_HOME="$FJ9/.memex-local" "$CLI" fleet join --control https://control.example.test --id studio-9 --no-open --no-update --no-accept-jobs --no-accept-tokens --code-file "$FJ/code9.txt" --owner owner1 --owner-email owner1@example.com 2>&1)"; RC=$?
+if [ "$RC" = 0 ] && ! grep -q 'Hosting__ModuleReportSecret' "$OV9" && grep -qx '    memex_portal: {}' "$OV9" && ! grep -qx '    memex_portal:' "$OV9"; then
+  ok "fleet join, a four-space-indented secrets map: the map its removed key leaves empty is written '{}', never a bare header (a YAML null)"
+else bad "fleet join, a four-space-indented secrets map: the map its removed key leaves empty is written '{}'" "rc=$RC $(sed 's/"[a-z0-9]\{64\}"/<value>/' "$OV9" 2>&1)"; fi
+[ -f "$OV9.bak-fleet-key" ] && [ "$(ls -l "$OV9.bak-fleet-key" | cut -c5-10)" = '------' ] \
+  && ok "...and the copy that holds the removed key is readable by its owner only" || bad "...and the copy that holds the removed key is readable by its owner only" "$(ls -l "$OV9.bak-fleet-key" 2>&1)"
 
 
 echo "── fleet join v2: both answers up front, the signed poll, the itemised code (enrolment v2) ──"
