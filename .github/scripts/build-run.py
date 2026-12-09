@@ -26,6 +26,12 @@ THE LOOP, and the order that matters:
      there is no signal, and whenever the staged layer is no longer intact on the cache
      (install-on-miss). The installed layer is recorded on the shared cache
      (`<cache>/plugin-sets/current-<identity digest>.json`), so the next host starts with it installed.
+     Without MW_REGISTRY_URL (the seal path, every AKS host) the COMPILED half — the module assemblies
+     `$MW_MODULES_DIR` holds — comes from the operations instance instead: `GET {api}/hosts/module-layer
+     ?identity=<this host's>` with the WORKER token (the instance reads the registry with its own
+     credential; no registry key is ever mounted into a host that runs pull-request code — owner,
+     2026-12-09), re-read when the hand-over signal moves. A refused, mismatched or unreadable layer
+     never stops the claim: `$MW_MODULES_DIR` stays empty, said, and a `builds: 0` run builds the floor.
   2. `POST {api}/claim` with the host's channel, platform set, framework identity, plugins digest
      or key, and a fresh `claimId` (the SAME one on a network-error retry). 204 = nothing
      claimable → sleep. 409 `stale-set` = this host's set is no longer its lane's → DRAINED: it
@@ -1762,6 +1768,13 @@ def load_stages(path: str) -> list[dict]:
 # modules, so a stage compiling content against one passes `--module $MW_MODULES_DIR/<module>/<module>.dll` to the tester,
 # exactly the composition the Actions lanes make (`registry-modules`).
 STAGE_NEEDS = {"plugins", "outputs", "nuget", "modules"}
+
+# The seal path's module layer, served by the operations instance (`Host.refresh_module_layer`): how long a staged layer is
+# trusted while `/hosts/inputs` carries no hand-over signal, how long after a failure it is asked again, and the budget of
+# one bundle download.
+MODULE_LAYER_REFRESH_SECONDS = 600.0
+MODULE_LAYER_RETRY_SECONDS = 300.0
+MODULE_LAYER_DOWNLOAD_SECONDS = 300.0
 
 
 # 🚨 A PREPARED SERVER, NEVER A PREPARED RUN (MeshWeaver.Plugins Hosting/StandingBuildHosts §H7 → "A prepared
@@ -5752,6 +5765,10 @@ class Host:
         self.modules_seen: Optional[str] = None
         self.layer_record_read = False
         self.modules_signal_said: Optional[str] = None
+        # The seal path's module layer (`refresh_module_layer`): the hand-over signal it was read at, when, and whether it staged.
+        self.layer_signal: Optional[str] = None
+        self.layer_read_at = 0.0
+        self.layer_ok = False
         self.heartbeat: Optional[Heartbeat] = None
         self.run_sinks: dict[str, EventSink] = {}
         self.claim_id = ""
@@ -6295,6 +6312,15 @@ class Host:
     def refresh_seal(self) -> bool:
         # The claim scope: a versioned server asks by its version (`?version=`), a channel host by its channel.
         status, body = self.api.call("GET", "/hosts/inputs", query=self.scope)
+        staged = self.stage_seal(status, body)
+        if staged:
+            modules = body.get("modules") if isinstance(body, dict) else None
+            key = modules.get("key") if isinstance(modules, dict) else None
+            self.refresh_module_layer(key if isinstance(key, str) and key.strip() else None)
+        return staged
+
+    def stage_seal(self, status: int, body: object) -> bool:
+        """The sealed plugins publication `/hosts/inputs` names, staged; False = NOT claiming this cycle."""
         if status != 200 or not isinstance(body, dict):
             self.log(f"hosts/inputs unreadable (HTTP {status}) — NOT claiming this cycle: a run must "
                      f"record the plugins layer that compiled it")
@@ -6319,6 +6345,59 @@ class Host:
                      f"{str(plugins.get('sha') or '')[:12]})")
         self.plugins_digest, self.plugins_dir, self.plugins_known = digest, d, True
         return True
+
+    def refresh_module_layer(self, signal: Optional[str]) -> None:
+        """The plugins layer's COMPILED half on the SEAL path (`needs: ["modules"]`): the module bundles the operations
+        instance serves for this host's framework identity (`GET /hosts/module-layer?identity=`, MeshWeaver.Plugins
+        `HostModuleLayerEndpoints`), read with the WORKER token — the instance reads the registry with its own credential,
+        so no registry key is ever mounted into this host (owner, 2026-12-09; MeshWeaver.Plugins Hosting/CiAffectedClosure.md).
+        Staged with the same `stage_module_set` as the H8 path, so `$MW_MODULES_DIR` has one shape whichever source fed it.
+
+        Read again when the module hand-over signal moves, when the staged set is gone, after a failure once
+        `MODULE_LAYER_RETRY_SECONDS` passed, and every `MODULE_LAYER_REFRESH_SECONDS` while there is no signal. NEVER a reason
+        not to claim: an unreadable, refused or mismatched layer leaves `$MW_MODULES_DIR` empty and says so — a `builds: 0`
+        run then builds the floor instead, exactly as before."""
+        now = self.clock()
+        intact = bool(self.modules_dir) and os.path.isdir(self.modules_dir or "")
+        if intact and self.layer_ok and signal == self.layer_signal and (
+                signal is not None or now - self.layer_read_at < MODULE_LAYER_REFRESH_SECONDS):
+            return
+        if not self.layer_ok and self.layer_read_at and now - self.layer_read_at < MODULE_LAYER_RETRY_SECONDS \
+                and signal == self.layer_signal:
+            return
+        self.layer_read_at, self.layer_signal = now, signal
+        ask = dict(self.scope, identity=self.identity)
+        status, index = self.api.call("GET", "/hosts/module-layer", query=ask)
+        try:
+            if status == 404 and not (isinstance(index, dict) and index.get("error")):
+                raise Refusal("the operations instance serves no module layer yet (HTTP 404 — the route predates it)")
+            if status != 200 or not isinstance(index, dict):
+                why = index.get("error") if isinstance(index, dict) else None
+                raise Refusal(f"the operations instance answered HTTP {status or 'no answer'} for the module layer"
+                              + (f": {why}" if why else ""))
+            served = index.get("frameworkMvid") or index.get("frameworkIdentity") or index.get("identity")
+            if served != self.identity:
+                raise Refusal(f"the module layer is for identity {served or '(none stated)'}, this host runs {self.identity}")
+            lines = bundle_lines(index)
+            if not lines:
+                raise Refusal("the module layer for this identity lists no module bundle")
+            query = urllib.parse.urlencode(ask)
+
+            def download(package_at_version: str, dest: str) -> int:
+                pkg, ver = package_at_version.split("@")[0], package_at_version.split("@")[1]
+                st, _why = self.api.download(f"/hosts/module-layer/{urllib.parse.quote(pkg)}/{urllib.parse.quote(ver)}?{query}",
+                                             dest, MODULE_LAYER_DOWNLOAD_SECONDS)
+                return st
+            before = self.modules_dir
+            self.modules_dir = stage_module_set(lines, self.cache, download)
+            self.layer_ok = True
+            if self.modules_dir != before:
+                self.log(f"module layer staged from the operations instance for identity {self.identity}: "
+                         f"{sorted(n for n in os.listdir(self.modules_dir) if not n.startswith('.'))} ({len(lines)} bundle(s))")
+        except (Refusal, OSError) as e:
+            self.modules_dir, self.layer_ok = None, False
+            self.log(f"module layer NOT staged ({e}) — $MW_MODULES_DIR stays empty, a builds: 0 run builds the floor "
+                     f"instead; claiming goes on")
 
     def mark_ready(self) -> None:
         # The endpoint answers 200 from here on; the marker file stays for a reader that still tests it.
@@ -10553,6 +10632,76 @@ def self_test() -> int:
                   registry_get=lambda u, k: (200, json.loads(json.dumps(midx))), registry_download=lambda u, k, d: 500, fetch_runner=fetch_runner)
         check("modules/an unreachable bundle download never stops the host claiming (the stage names what is missing)",
               hf.cycle() == "idle" and hf.modules_dir is None)
+
+        # ── 6b''. the SEAL path's module layer, from the operations instance with the WORKER token (no registry key) ─────
+        ml_ident = env.get("MW_BUILD_FRAMEWORK_IDENTITY") or "c4e1"
+        ml_index = {"frameworkMvid": ml_ident, "bundles": [{"plugin": "AI", "version": "4.0.7", "module": "MeshWeaver.AI"}]}
+        ml_state = {"index": (200, ml_index), "bytes": 200, "signal": "k1"}
+        ml_asks: list = []
+
+        def ml_layer(path, body):
+            return ml_state["index"]
+
+        def ml_bytes(path):
+            ml_asks.append(path)
+            if ml_state["bytes"] != 200:
+                return ml_state["bytes"], b""
+            with open(os.path.join(mb, "AI.zip"), "rb") as fh:
+                return 200, fh.read()
+        ml_t = [1000.0]
+        ml_said: list[str] = []
+        ml_api = _FakeApi({("GET", "/hosts/inputs"): lambda p_, b: (200, {"plugins": None, "modules": {"key": ml_state["signal"]}}),
+                           ("GET", "/hosts/module-layer"): ml_layer,
+                           ("GET-BYTES", "/hosts/module-layer/"): ml_bytes,
+                           ("POST", "/claim"): lambda p_, b: (204, None)})
+        mlh = host(ml_api, env=dict(env, MW_BUILD_CACHE=os.path.join(tmp, "mlcache")), clock=lambda: ml_t[0])
+        mlh.identity = ml_ident
+        mlh.log = ml_said.append
+        check("seal-layer/a cycle on the seal path stages the module layer and claims", mlh.cycle() == "idle"
+              and mlh.modules_dir and os.path.isfile(os.path.join(mlh.modules_dir, "MeshWeaver.AI", "MeshWeaver.AI.dll")), ml_said)
+        check("seal-layer/the layer is asked for THIS host's identity, with the worker token's API (no registry key)",
+              any(c[1] == "/hosts/module-layer" and c[3].get("identity") == ml_ident for c in ml_api.calls)
+              and not mlh.env.get("MW_REGISTRY_URL") and not mlh.env.get("MW_REGISTRY_KEY_FILE"), ml_api.calls)
+        check("seal-layer/the bundle is downloaded through the build API, by package@version and identity",
+              ml_asks and ml_asks[0].startswith("/hosts/module-layer/AI/4.0.7?") and f"identity={ml_ident}" in ml_asks[0], ml_asks)
+        check("seal-layer/the kept bundle is the shape installed_layer reads",
+              os.path.isfile(os.path.join(mlh.modules_dir, "MeshWeaver.AI", MODULE_BUNDLE_DIR, "AI@4.0.7.zip")))
+        n_layer = sum(1 for c in ml_api.calls if c[1] == "/hosts/module-layer")
+        mlh.cycle()
+        check("seal-layer/an unchanged hand-over signal reads the layer no more",
+              sum(1 for c in ml_api.calls if c[1] == "/hosts/module-layer") == n_layer)
+        ml_state["signal"] = "k2"
+        ml_index["bundles"] = [{"plugin": "AI", "version": "4.0.8", "module": "MeshWeaver.AI"}]
+        mlh.cycle()
+        check("seal-layer/a moved signal re-reads the layer and stages the new head",
+              os.path.isfile(os.path.join(mlh.modules_dir, "MeshWeaver.AI", MODULE_BUNDLE_DIR, "AI@4.0.8.zip")), ml_asks)
+        for label, answer in (("a 409 identity mismatch", (409, {"error": "identity-mismatch: the registry serves c4e9"})),
+                              ("an index for another identity", (200, dict(ml_index, frameworkMvid="c4e9"))),
+                              ("an index naming no identity", (200, {"bundles": ml_index["bundles"]})),
+                              ("a route the instance does not have yet", (404, None)),
+                              ("an unreachable instance", (0, "connection refused")),
+                              ("an empty layer", (200, {"frameworkMvid": ml_ident, "bundles": []}))):
+            ml_state["signal"] = "k-" + label
+            ml_state["index"] = answer
+            ml_said.clear()
+            outcome = mlh.cycle()
+            check(f"seal-layer/{label} never stalls the queue: the host still claims", outcome == "idle", outcome)
+            check(f"seal-layer/{label} leaves $MW_MODULES_DIR empty and SAYS the floor is built instead",
+                  mlh.modules_dir is None and any("module layer NOT staged" in m and "floor" in m for m in ml_said), ml_said)
+        ml_index["bundles"] = [{"plugin": "AI", "version": "4.0.9", "module": "MeshWeaver.AI"}]   # not on the cache yet
+        ml_state["index"], ml_state["signal"], ml_state["bytes"] = (200, ml_index), "k3", 503
+        ml_said.clear()
+        check("seal-layer/a failed bundle download never stalls the queue", mlh.cycle() == "idle" and mlh.modules_dir is None
+              and any("module layer NOT staged" in m for m in ml_said), ml_said)
+        n_layer = sum(1 for c in ml_api.calls if c[1] == "/hosts/module-layer")
+        ml_state["bytes"] = 200
+        mlh.cycle()
+        check("seal-layer/after a failure the layer is not asked again before the retry interval",
+              sum(1 for c in ml_api.calls if c[1] == "/hosts/module-layer") == n_layer)
+        ml_t[0] += MODULE_LAYER_RETRY_SECONDS + 1
+        mlh.cycle()
+        check("seal-layer/…and is staged once the retry interval passed", mlh.modules_dir is not None
+              and os.path.isfile(os.path.join(mlh.modules_dir, "MeshWeaver.AI", "MeshWeaver.AI.dll")))
 
         # ── 6c. the plugins layer follows the module HAND-OVER signal, and stays installed ─────
         sig = {"key": "sha256:" + "1" * 64}
