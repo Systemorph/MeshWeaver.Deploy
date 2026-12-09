@@ -6365,6 +6365,9 @@ class Host:
         if not self.layer_ok and self.layer_read_at and now - self.layer_read_at < MODULE_LAYER_RETRY_SECONDS \
                 and signal == self.layer_signal:
             return
+        # A layer staged at THIS signal (including "no signal") stays valid through a failed re-read — a blip on the periodic
+        # no-signal refresh, or after the staged set vanished — only a moved signal invalidates it.
+        keep = intact and self.layer_ok and signal == self.layer_signal
         self.layer_read_at, self.layer_signal = now, signal
         ask = dict(self.scope, identity=self.identity)
         status, index = self.api.call("GET", "/hosts/module-layer", query=ask)
@@ -6385,7 +6388,7 @@ class Host:
 
             def download(package_at_version: str, dest: str) -> int:
                 pkg, ver = package_at_version.split("@")[0], package_at_version.split("@")[1]
-                st, _why = self.api.download(f"/hosts/module-layer/{urllib.parse.quote(pkg)}/{urllib.parse.quote(ver)}?{query}",
+                st, _why = self.api.download(f"/hosts/module-layer/{urllib.parse.quote(pkg, safe='')}/{urllib.parse.quote(ver, safe='')}?{query}",
                                              dest, MODULE_LAYER_DOWNLOAD_SECONDS)
                 return st
             before = self.modules_dir
@@ -6395,6 +6398,9 @@ class Host:
                 self.log(f"module layer staged from the operations instance for identity {self.identity}: "
                          f"{sorted(n for n in os.listdir(self.modules_dir) if not n.startswith('.'))} ({len(lines)} bundle(s))")
         except (Refusal, OSError) as e:
+            if keep:
+                self.log(f"module layer NOT re-read ({e}) — the layer staged at the same hand-over signal is kept")
+                return
             self.modules_dir, self.layer_ok = None, False
             self.log(f"module layer NOT staged ({e}) — $MW_MODULES_DIR stays empty, a builds: 0 run builds the floor "
                      f"instead; claiming goes on")
@@ -10702,6 +10708,23 @@ def self_test() -> int:
         mlh.cycle()
         check("seal-layer/…and is staged once the retry interval passed", mlh.modules_dir is not None
               and os.path.isfile(os.path.join(mlh.modules_dir, "MeshWeaver.AI", "MeshWeaver.AI.dll")))
+
+        # a host whose /hosts/inputs carries NO signal re-reads every MODULE_LAYER_REFRESH_SECONDS; a failed re-read keeps the layer
+        ml_state.update(signal=None, index=(200, ml_index), bytes=200)
+        ml_t[0] += MODULE_LAYER_RETRY_SECONDS + 1
+        mlh.cycle()
+        kept_dir = mlh.modules_dir
+        n_layer = sum(1 for c in ml_api.calls if c[1] == "/hosts/module-layer")
+        mlh.cycle()
+        check("seal-layer/no signal: the layer is not re-read inside the refresh interval",
+              kept_dir and sum(1 for c in ml_api.calls if c[1] == "/hosts/module-layer") == n_layer)
+        ml_t[0] += MODULE_LAYER_REFRESH_SECONDS + 1
+        ml_state["index"] = (0, "connection reset")
+        ml_said.clear()
+        check("seal-layer/no signal: a failed periodic re-read KEEPS the layer staged at the same signal (said)",
+              mlh.cycle() == "idle" and mlh.modules_dir == kept_dir and sum(1 for c in ml_api.calls if c[1] == "/hosts/module-layer") == n_layer + 1
+              and any("is kept" in m for m in ml_said), ml_said)
+        ml_state["index"] = (200, ml_index)
 
         # ── 6c. the plugins layer follows the module HAND-OVER signal, and stays installed ─────
         sig = {"key": "sha256:" + "1" * 64}
