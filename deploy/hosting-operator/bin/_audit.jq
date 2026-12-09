@@ -207,7 +207,7 @@ def annotations: (.spec.template.metadata.annotations // {}) | keys | map(select
             | if $r != "" then {kind, name: .metadata.name, owner: ("helm release " + $r)}
               elif $ownedBy[$n] != null then {kind, name: .metadata.name, owner: ("committed manifest " + $ownedBy[$n])}
               else empty end)
-      | sort_by(.kind, .name)) as $ownedFromChart
+      | sort_by(.kind, .name)) as $ownedFromReleaseAndManifest
 | ($notChart
       | map(select(sibling_release == "" and $ownedBy[oname] == null))
       | group_by(.kind)
@@ -230,9 +230,9 @@ def annotations: (.spec.template.metadata.annotations // {}) | keys | map(select
 | ($podSecrets | map(select(. as $s | $ownedBy["Secret/" + $s] != null))) as $ownedPodSecrets
 | ($podSecrets | map(select(. as $s | $ownedBy["Secret/" + $s] == null))) as $unmanagedSecrets
 | ($ownedPodSecrets
-      | map(select(. as $s | ($ownedFromChart | map(select(.kind == "Secret" and .name == $s)) | length) == 0))
+      | map(select(. as $s | ($ownedFromReleaseAndManifest | map(select(.kind == "Secret" and .name == $s)) | length) == 0))
       | map({kind: "Secret", name: ., owner: ("committed manifest " + $ownedBy["Secret/" + .])})) as $ownedPodSecretsExtra
-| (($ownedFromChart + $ownedPodSecretsExtra) | sort_by(.kind, .name)) as $ownedElsewhere
+| (($ownedFromReleaseAndManifest + $ownedPodSecretsExtra) | sort_by(.kind, .name)) as $ownedElsewhere
 
 # ── secret-shaped names carried as plain values ────────────────────────────────────────────────
 | ([ ($ld.spec.template.spec.containers // [])[] | .name as $c
