@@ -1824,6 +1824,23 @@ if [ "$RC" = 0 ] && ! grep -q 'Hosting__ModuleReportSecret' "$OV9" && grep -qx '
 else bad "fleet join, a four-space-indented secrets map: the map its removed key leaves empty is written '{}'" "rc=$RC $(sed 's/"[a-z0-9]\{64\}"/<value>/' "$OV9" 2>&1)"; fi
 [ -f "$OV9.bak-fleet-key" ] && [ "$(ls -l "$OV9.bak-fleet-key" | cut -c5-10)" = '------' ] \
   && ok "...and the copy that holds the removed key is readable by its owner only" || bad "...and the copy that holds the removed key is readable by its owner only" "$(ls -l "$OV9.bak-fleet-key" 2>&1)"
+# A CRLF overlay (Windows line endings): YAML reads CR LF as one line break, but overlay_value keeps the CR on the value,
+# and the rewrite's map-header test does not see '  memex_portal:<CR>' as a header, so it would leave that header bare,
+# a YAML null, past every guard (review on #597). The rewrite REFUSES such an overlay as it refuses a tab: unchanged,
+# no copy, the remedy named. Run on the function itself, so no other step of the join can decide the result.
+FJ10="$(mktemp -d)"; OV10="$FJ10/values.local.yaml"
+drop10() { env MEMEX_LOCAL_LIB=1 HOME="$FJ10" MEMEX_LOCAL_HOME="$FJ10" bash -c '. "$0"; fleet_drop_overlay_report_key "$1"' "$CLI" "$1" 2>&1; }
+printf 'secrets:\r\n  memex_portal:\r\n    Hosting__ModuleReportSecret: "%s"\r\nconfig:\r\n  memex_portal:\r\n    Portal__InstanceName: "Local"\r\n' "$STALE" > "$OV10"; cp "$OV10" "$FJ10/before"
+OUT="$(drop10 "$M")"; RC=$?
+[ "$RC" != 0 ] && cmp -s "$OV10" "$FJ10/before" && [ ! -e "$OV10.bak-fleet-key" ] && case "$OUT" in *"CR LF"*"remedy:"*) true ;; *) false ;; esac \
+  && ok "fleet join refuses a CRLF overlay whose differing key it would remove: unchanged, no copy, the remedy named (never a bare header)" || bad "fleet join, a CRLF overlay with a differing key" "rc=$RC $OUT"
+case "$OUT" in *"$STALE"*|*"$M"*) bad "the CRLF refusal prints no key value" "a key value is in the output" ;; *) ok "...and the refusal prints no key value" ;; esac
+# NEGATIVE CONTROL: the same key as fleet.yaml's, in a CRLF overlay, shadows nothing (YAML reads it without the CR): left alone, no refusal.
+printf 'secrets:\r\n  memex_portal:\r\n    Hosting__ModuleReportSecret: "%s"\r\n' "$M" > "$OV10"; cp "$OV10" "$FJ10/before"
+OUT="$(drop10 "$M")"; RC=$?
+[ "$RC" = 0 ] && cmp -s "$OV10" "$FJ10/before" && [ ! -e "$OV10.bak-fleet-key" ] \
+  && ok "NEGATIVE CONTROL: a CRLF overlay holding the SAME key is left alone (its CR is a line break, not part of the key)" || bad "a CRLF overlay with the same key" "rc=$RC $OUT"
+rm -rf "$FJ10"
 
 
 echo "── fleet join v2: both answers up front, the signed poll, the itemised code (enrolment v2) ──"

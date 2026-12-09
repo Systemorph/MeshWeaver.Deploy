@@ -2659,7 +2659,9 @@ doc_info(){ printf '  · %s\n' "$*"; }
 # `backlease enroll` from before the one-command join — outranks the key the join wrote: the portal signs its heartbeat
 # with the overlay's key while fleet.yaml names another. Every reading that names "the" heartbeat key asks here.
 fleet_report_key_fleet()   { fleet_value Hosting__ModuleReportSecret; }
-fleet_report_key_overlay() { overlay_value Hosting__ModuleReportSecret; }
+# overlay_value keeps a CRLF line's CR on the value, where YAML reads CR LF as one line break: read with it, an equal
+# key would compare as a different one (a false shadow, and a rewrite of an overlay that shadows nothing).
+fleet_report_key_overlay() { overlay_value Hosting__ModuleReportSecret | tr -d '\r'; }
 # 0 when both carry a heartbeat key and they differ: the overlay's then shadows fleet.yaml's.
 fleet_report_key_shadowed() {
   local o f
@@ -2701,12 +2703,14 @@ fleet_drop_overlay_report_key() {
         s = line[i]
         sig[i] = !(s ~ /^[ ]*$/ || s ~ /^[ ]*#/)
         if (s ~ /^ *\t/) tab = 1
+        if (s ~ /\r/) cr = 1
         match(s, /^ */); ind[i] = RLENGTH
         item[i] = (substr(s, ind[i] + 1, 2) == "- ")
         split(s, f, " "); drop[i] = (sig[i] && f[1] == "Hosting__ModuleReportSecret:")
         hdr[i] = (s ~ /^ *[^ #-][^:]*:[ ]*$/); hdrc[i] = (s ~ /^ *[^ #-][^:]*:[ ]+#/)
       }
       if (tab) exit 3
+      if (cr) exit 6
       for (i = 1; i <= NR; i++) if (drop[i]) for (j = i + 1; j <= NR; j++) if (sig[j]) { if (ind[j] > ind[i]) exit 5; break }
       for (i = 1; i <= NR; i++) {
         if (drop[i]) continue
@@ -2727,6 +2731,7 @@ fleet_drop_overlay_report_key() {
       3) why="a tab in its indentation (YAML indents with spaces only)" ;;
       4) why="a map header with a comment on its line that the removal would leave without a key" ;;
       5) why="a Hosting__ModuleReportSecret whose value goes on below its line" ;;
+      6) why="Windows (CR LF) line endings" ;;
       *) why="a shape awk could not read (exit $rc)" ;;
     esac
     die "fleet join: $OVERLAY is left unchanged — it has ${why}, which this rewrite does not edit, and its Hosting__ModuleReportSecret outranks the key just written to fleet.yaml; remedy: $(fleet_report_key_remedy)"
