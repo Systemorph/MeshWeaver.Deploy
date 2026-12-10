@@ -126,6 +126,12 @@ spec:
       # The trade: when the least-loaded eligible node has no room and the pool cannot grow, a surge
       # pod waits Pending. Under the chart's surge-first roll (maxUnavailable 0) the old pod keeps
       # serving meanwhile.
+      # Rendered only on Kubernetes >= 1.26, where nodeAffinityPolicy / nodeTaintsPolicy are served
+      # (NodeInclusionPolicyInPodTopologySpread: beta and on by default since 1.26, GA 1.33). An older API
+      # server drops both fields, and the constraint would count tainted nodes of other pools as empty
+      # domains — every second pod per node Pending. There the chart keeps the preferred anti-affinity
+      # alone, as before (the chart's kubeVersion floor is lower than 1.26).
+{{- if semverCompare ">=1.26-0" .Capabilities.KubeVersion.Version }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -137,6 +143,7 @@ spec:
               app.kubernetes.io/name: "{{ .Chart.Name }}"
               app.kubernetes.io/component: "memex-portal"
               app.kubernetes.io/instance: "{{ .Release.Name }}"
+{{- end }}
 {{- /* The node labels the portal pods must land on (Systemorph/Memex#148). Declared on the record
        as `portalNodeSelector` (core DeploymentContent.PortalNodeSelector) and rendered by the Plugins
        HelmValues renderer as portal.nodeSelector. Empty (the default) renders no key at all, so a

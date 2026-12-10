@@ -10,7 +10,8 @@
 #      pool counts as an empty domain and every pod after the first per node stays Pending;
 #   3. its labelSelector SELECTS the portal's own pods (every matchLabel is on the pod template, with the
 #      same value) and names the release — a selector that matches nothing constrains nothing, silently;
-#   4. it holds for a second release name and with a declared portal.nodeSelector too.
+#   4. it holds for a second release name and with a declared portal.nodeSelector too;
+#   5. it renders only on Kubernetes >= 1.26 (NodeInclusionPolicy); on 1.25 there is none at all.
 #
 # NO SKIP-TRAPDOOR: helm, python3 and PyYAML are asserted; a render that yields no portal Deployment is RED.
 set -uo pipefail
@@ -71,6 +72,20 @@ check() {
 check "the defaults carry a hostname spread: maxSkew 1, DoNotSchedule, Honor/Honor, selecting the release's portal pods" t
 check "a second release name is selected by its own name" other-release
 check "a declared portal.nodeSelector keeps the spread" t --set portal.nodeSelector.workload=silos
+
+# The version gate: on an API server without NodeInclusionPolicy (< 1.26) both Honor fields would be dropped
+# and tainted nodes would count as empty domains, so the chart renders NO constraint there; from 1.26 on it does.
+NONE='
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin.read()) if isinstance(d, dict)]
+p = [d for d in docs if d.get("kind") == "Deployment" and (d.get("metadata") or {}).get("name") == "memex-portal-deployment"]
+print("NOPORTAL" if len(p) != 1 else ("ABSENT" if "topologySpreadConstraints" not in p[0]["spec"]["template"]["spec"] else "PRESENT"))
+'
+out="$(render t --kube-version 1.25.9)" || report "the chart does not render on 1.25"
+got="$(printf '%s' "$out" | python3 -c "$NONE")"
+[ "$got" = "ABSENT" ] && ok "Kubernetes 1.25: no topology spread rendered (the preferred anti-affinity alone)" || report "Kubernetes 1.25: expected no topologySpreadConstraints, got $got"
+check "Kubernetes 1.26: the spread renders" t --kube-version 1.26.0
+check "Kubernetes 1.34 (the AKS pools' orchestratorVersion): the spread renders" t --kube-version 1.34.0
 
 # NEGATIVE CONTROLS: the inspection must go red on a constraint that selects nothing, and on taints ignored.
 base="$(render t)" || report "the chart does not render for the negative controls"
