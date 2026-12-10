@@ -2846,9 +2846,11 @@ else
   noise_report "owned-elsewhere objects are not counted as findings" '.findingCount == ([.unmanagedObjects[].names | length] | add) + (.plainSecretEntries | length)'
   noise_report "config keys that only LOOK secret are not flagged (counts, ids, references, flags, operator plumbing, an empty value)" \
     '[.plainSecretEntries[] | select(test("ContextWindowTokens|MaxOutputTokens|Apple__KeyId|RequireInstanceKey|SecretConfigKey|Hosting__Operator__Secret|Hosting__Operator__TokenFile|AZ_POSTGRES_PASSWORD_SECRET|KeyClasses|Bootstrap__Secret"))] == []'
+  noise_report "a JDBC connection string with no user, query or properties carries no credential and is not flagged (Systemorph/Memex#1319)" \
+    '.plainSecretEntries | index("configmap:memex-portal-config/MEMEX_JDBCCONNECTIONSTRING") | not'
   # 🚨 THE NEGATIVE CONTROL: tightening the name check must not let a real credential through.
-  noise_report "…while every REAL credential name still is (api key, client secret, connection string, token, a password under Hosting__Operator__, a bare Secret, a verb-led credential like UseApiKey)" \
-    '.plainSecretEntries == ["configmap:memex-portal-config/Authentication__Microsoft__ClientSecret","configmap:memex-portal-config/ConnectionStrings__memex","configmap:memex-portal-config/Hosting__Operator__DatabasePassword","configmap:memex-portal-config/OpenAICompatible__ApiKey","configmap:memex-portal-config/PluginCatalog__RegistryToken","configmap:memex-portal-config/Provider__UseApiKey","configmap:memex-portal-config/Webhook__RequiredSecret","configmap:memex-portal-config/Webhook__Secret"]'
+  noise_report "…while every REAL credential name still is (api key, client secret, connection string, a JDBC string carrying a password, token, a password under Hosting__Operator__, a bare Secret, a verb-led credential like UseApiKey)" \
+    '.plainSecretEntries == ["configmap:memex-portal-config/Authentication__Microsoft__ClientSecret","configmap:memex-portal-config/ConnectionStrings__memex","configmap:memex-portal-config/Hosting__Operator__DatabasePassword","configmap:memex-portal-config/ORLEANS_JDBCCONNECTIONSTRING","configmap:memex-portal-config/OpenAICompatible__ApiKey","configmap:memex-portal-config/PluginCatalog__RegistryToken","configmap:memex-portal-config/Provider__UseApiKey","configmap:memex-portal-config/Webhook__RequiredSecret","configmap:memex-portal-config/Webhook__Secret"]'
 fi
 case "$out" in *"owned elsewhere         CronJob/assembly-cache-prune — committed manifest assembly-cache-prune.json"*) ok "the human summary names what is owned elsewhere and by whom" ;;
   *) bad "the human summary names what is owned elsewhere" "said: ${out}" ;; esac

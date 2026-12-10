@@ -28,6 +28,8 @@
         "OpenAICompatible__ApiKey": "must-never-print-1",
         "Authentication__Microsoft__ClientSecret": "must-never-print-2",
         "ConnectionStrings__memex": "must-never-print-3",
+        "MEMEX_JDBCCONNECTIONSTRING": "jdbc:postgresql://db.example.com:5432/memex",
+        "ORLEANS_JDBCCONNECTIONSTRING": "jdbc:postgresql://db.example.com:5432/orleans?user=memex&password=must-never-print-9",
         "PluginCatalog__RegistryToken": "must-never-print-4",
         "Hosting__Operator__DatabasePassword": "must-never-print-5",
         "Webhook__Secret": "must-never-print-6",

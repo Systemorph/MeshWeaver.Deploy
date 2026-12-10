@@ -96,6 +96,20 @@ def secretish:
       else ($leaf | test("(password|passwd|secret|token|key|credentials?|connectionstring)$"))
       end;
 
+# A JDBC URL that CANNOT carry a credential: `jdbc:<driver>://<host>[:<port>][/<database>]` and nothing
+# else — no user-info (`@`), no query (`?`), no `;` properties, which are the only places a JDBC URL
+# puts a user or a password. The record renders MEMEX_JDBCCONNECTIONSTRING in exactly this shape
+# (MeshWeaver.Plugins HelmValues.JdbcConnectionString: host, port and database, never a credential),
+# and its name ends in "connectionstring", so the name rule alone flagged it on every instance
+# (Systemorph/Memex#1319, items 6-7 — two entries per Reconcile of every namespace). The VALUE is
+# read here only to decide, exactly as the empty-value skip reads it, and is never emitted. A
+# JDBC-named entry whose value carries ANY parameter stays a finding (the negative control in
+# run-tests.sh).
+def credential_free_jdbc($name; $value):
+    ($name | leaf_of | ascii_downcase | gsub("[_.-]"; "") | endswith("jdbcconnectionstring"))
+    and (($value | type) == "string")
+    and ($value | test("^jdbc:[a-z0-9]+://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_.-]*)?$"));
+
 # a minus b, as sorted unique names
 def only(a; b): [a[] | select(. as $x | (b | index($x)) == null)] | unique;
 
@@ -236,10 +250,12 @@ def annotations: (.spec.template.metadata.annotations // {}) | keys | map(select
 
 # ── secret-shaped names carried as plain values ────────────────────────────────────────────────
 | ([ ($ld.spec.template.spec.containers // [])[] | .name as $c
-     | (.env // [])[] | select(.value != null and .value != "") | select(.name | secretish) | "env:\($c):\(.name)" ]
+     | (.env // [])[] | select(.value != null and .value != "") | select(.name | secretish)
+     | select(credential_free_jdbc(.name; .value) | not) | "env:\($c):\(.name)" ]
    + [ $l[] | select(.kind == "ConfigMap") | select(oname as $n | ($managed | index($n)) != null)
        | .metadata.name as $n | ((.data // {}) | to_entries[]) | select(.value != null and .value != "")
-       | .key | select(secretish) | "configmap:\($n)/\(.)" ]
+       | select(.key | secretish) | select(credential_free_jdbc(.key; .value) | not)
+       | .key | "configmap:\($n)/\(.)" ]
    | unique) as $plainSecretEntries
 
 # ── claims below the capacity the record declares ──────────────────────────────────────────────
