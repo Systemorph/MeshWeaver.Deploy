@@ -1280,7 +1280,10 @@ cmd_backlease() {
         # A JOINED Mac carries the pairing secret in fleet.yaml (the join writes it from its enrolment code, and
         # helm_deploy layers that file): reading only the overlay called a joined Mac's secret MISSING and printed
         # an operator procedure it does not need (2026-11-15, the first Mac mini). The overlay is the hand path.
-        if grep -q 'Hosting__ModuleReportSecret: "[^"]' "$FLEET_FILE" 2>/dev/null; then
+        if grep -q 'Hosting__ModuleReportSecret: "[^"]' "$FLEET_FILE" 2>/dev/null && fleet_report_key_shadowed; then
+          warn "pairing secret SHADOWED — $(fleet_report_key_shadow_sentence)"
+          info "  remedy: $(fleet_report_key_remedy)"
+        elif grep -q 'Hosting__ModuleReportSecret: "[^"]' "$FLEET_FILE" 2>/dev/null; then
           ok "pairing secret present — written by the fleet join ($FLEET_FILE, heartbeat key $(fleet_value_fingerprint "$(awk '$1 == "Hosting__ModuleReportSecret:" { gsub(/"/, "", $2); print $2; exit }' "$FLEET_FILE")"); never printed)"
         elif grep -q 'Hosting__ModuleReportSecret' "$OVERLAY" 2>/dev/null; then ok "pairing secret present in the overlay (never printed)"
         else
@@ -2668,6 +2671,12 @@ fleet_report_key_shadowed() {
   o="$(fleet_report_key_overlay)"; f="$(fleet_report_key_fleet)"
   [ -n "$o" ] && [ -n "$f" ] && [ "$o" != "$f" ]
 }
+# One sentence for every surface that names "the" heartbeat key while the overlay shadows fleet.yaml's: both
+# fingerprints, never a value (Systemorph/Memex#1325 — `fleet status`, `backlease status` and every deploy vouched for
+# fleet.yaml's key alone, so the shadow reached only `fleet doctor`).
+fleet_report_key_shadow_sentence() {
+  printf '%s' "the overlay's Hosting__ModuleReportSecret ($(fleet_value_fingerprint "$(fleet_report_key_overlay)")) outranks fleet.yaml's ($(fleet_value_fingerprint "$(fleet_report_key_fleet)")) — the portal signs its heartbeat with the overlay's, which control does not hold for this Mac"
+}
 fleet_report_key_remedy() {
   printf '%s' "copy $OVERLAY to ${OVERLAY}.bak-fleet-key, delete its one Hosting__ModuleReportSecret line (if it was the only key of its map, write that map as 'memex_portal: {}' — an empty one is a YAML null that drops the whole map from the render), then 'memex-local update'"
 }
@@ -3653,7 +3662,12 @@ cmd_fleet() {
         m="$(awk '$1 == "Hosting__ModuleReportSecret:" { gsub(/"/, "", $2); print $2; exit }' "$FLEET_FILE")"
         c="$(awk '$1 == "Hosting__ControlInbox__Secret:" { gsub(/"/, "", $2); print $2; exit }' "$FLEET_FILE")"
         ok "JOINED as '$(fleet_value Hosting__Deployment)' — control inbox $(fleet_value Hosting__ControlInbox__Url)"
-        info "heartbeat key:    $(fleet_value_fingerprint "$m")"
+        if fleet_report_key_shadowed; then
+          warn "heartbeat key:    $(fleet_report_key_shadow_sentence)"
+          info "  remedy: $(fleet_report_key_remedy)"
+        else
+          info "heartbeat key:    $(fleet_value_fingerprint "$m")"
+        fi
         info "announcement key: $(fleet_value_fingerprint "$c")"
         cmd_backlease status
       else
@@ -5344,6 +5358,12 @@ helm_deploy() {
   if [ -f "$FLEET_FILE" ]; then
     mode_args+=(-f "$FLEET_FILE")
     info "FLEET: joined as '$(fleet_value Hosting__Deployment)' — keys from the enrolment code (never printed)"
+    # An update deploys whatever the overlay says, so a shadowing key is deployed again on every run: say so here,
+    # where it happens, rather than only when someone runs the doctor (Systemorph/Memex#1325).
+    if fleet_report_key_shadowed; then
+      warn "FLEET: $(fleet_report_key_shadow_sentence)"
+      warn "  remedy: $(fleet_report_key_remedy)"
+    fi
   fi
   # INSTANCES BRIDGE layer (`memex-local instances`): the first instance's GUI reaches this Mac through a RW mount
   # of $INSTANCES_DIR and three Hosting__LocalInstances__* keys. FIRST INSTANCE ONLY — share/instances.py never
