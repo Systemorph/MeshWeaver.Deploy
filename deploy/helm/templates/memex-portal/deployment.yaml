@@ -107,6 +107,43 @@ spec:
                     app.kubernetes.io/name: "{{ .Chart.Name }}"
                     app.kubernetes.io/component: "memex-portal"
                     app.kubernetes.io/instance: "{{ .Release.Name }}"
+      # 🚨 BOUNDED co-location (Systemorph/Memex#1296). The anti-affinity above is only a score, so
+      # nothing capped how many pods of ONE release share a node — measured: two pods of one release
+      # on each of two nodes. A node drain must then wait for them ONE AT A TIME (the
+      # PodDisruptionBudget refuses the next eviction until the previous pod's replacement is Ready),
+      # so its time grows with that count: first drain + (n-1) x (startup budget + drain). Any fixed
+      # drain timeout on the node pool is a guess about n, and past it a pool upgrading with
+      # `undrainableNodeBehavior: Schedule` deletes the node with a busy portal still on it.
+      # maxSkew 1 on the hostname makes the count per node at most ceil(pods / eligible nodes), so a
+      # pool's drain timeout can be derived from the replica bounds.
+      #   * DoNotSchedule: a pod that would raise the skew past 1 waits for a node (the cluster
+      #     autoscaler's scale-up simulation honours the constraint), rather than co-locating.
+      #   * nodeAffinityPolicy / nodeTaintsPolicy Honor: only nodes the pod may actually run on count as
+      #     domains. Ignoring taints would count a tainted node (a CI or network pool) as an empty
+      #     domain and keep every pod after the first per node Pending forever. A cordoned node is
+      #     tainted unschedulable, so during a drain the survivors are the domains, and a replacement
+      #     still lands next to its twin when one node is all that is left.
+      # The trade: when the least-loaded eligible node has no room and the pool cannot grow, a surge
+      # pod waits Pending. Under the chart's surge-first roll (maxUnavailable 0) the old pod keeps
+      # serving meanwhile.
+      # Rendered only on Kubernetes >= 1.26, where nodeAffinityPolicy / nodeTaintsPolicy are served
+      # (NodeInclusionPolicyInPodTopologySpread: beta and on by default since 1.26, GA 1.33). An older API
+      # server drops both fields, and the constraint would count tainted nodes of other pools as empty
+      # domains — every second pod per node Pending. There the chart keeps the preferred anti-affinity
+      # alone, as before (the chart's kubeVersion floor is lower than 1.26).
+{{- if semverCompare ">=1.26-0" .Capabilities.KubeVersion.Version }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeAffinityPolicy: Honor
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: "{{ .Chart.Name }}"
+              app.kubernetes.io/component: "memex-portal"
+              app.kubernetes.io/instance: "{{ .Release.Name }}"
+{{- end }}
 {{- /* The node labels the portal pods must land on (Systemorph/Memex#148). Declared on the record
        as `portalNodeSelector` (core DeploymentContent.PortalNodeSelector) and rendered by the Plugins
        HelmValues renderer as portal.nodeSelector. Empty (the default) renders no key at all, so a
