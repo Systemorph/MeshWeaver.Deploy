@@ -207,7 +207,7 @@ def annotations: (.spec.template.metadata.annotations // {}) | keys | map(select
             | if $r != "" then {kind, name: .metadata.name, owner: ("helm release " + $r)}
               elif $ownedBy[$n] != null then {kind, name: .metadata.name, owner: ("committed manifest " + $ownedBy[$n])}
               else empty end)
-      | sort_by(.kind, .name)) as $ownedElsewhere
+      | sort_by(.kind, .name)) as $ownedFromReleaseAndManifest
 | ($notChart
       | map(select(sibling_release == "" and $ownedBy[oname] == null))
       | group_by(.kind)
@@ -220,7 +220,19 @@ def annotations: (.spec.template.metadata.annotations // {}) | keys | map(select
    + [ ($ld.spec.template.spec.volumes // [])[] | .secret.secretName // empty ]
    | unique
    | map(select(. as $s | ($managed | index("Secret/" + $s)) == null))
-   | map(select(. as $s | ($l | map(select(.kind == "Secret" and .metadata.name == $s and csi_synced)) | length) == 0))) as $unmanagedSecrets
+   | map(select(. as $s | ($l | map(select(.kind == "Secret" and .metadata.name == $s and csi_synced)) | length) == 0))) as $podSecrets
+# A Secret the pod reads that a DECLARED committed manifest names is owned elsewhere, like any other object
+# that manifest names: reported under `ownedElsewhere` with its file, never counted. It is settled HERE and not
+# by the `$notChart` list above, because `excluded` drops every kubernetes.io/service-account-token Secret
+# (the machinery) - a Secret like hosting-jobrunner-token, which the portal mounts, never reaches that list and
+# was reported through this one alone, as a finding no declaration could clear (Systemorph/Memex#1319). A
+# Secret the pod reads that NO declared manifest names stays a finding.
+| ($podSecrets | map(select(. as $s | $ownedBy["Secret/" + $s] != null))) as $ownedPodSecrets
+| ($podSecrets | map(select(. as $s | $ownedBy["Secret/" + $s] == null))) as $unmanagedSecrets
+| ($ownedPodSecrets
+      | map(select(. as $s | ($ownedFromReleaseAndManifest | map(select(.kind == "Secret" and .name == $s)) | length) == 0))
+      | map({kind: "Secret", name: ., owner: ("committed manifest " + $ownedBy["Secret/" + .])})) as $ownedPodSecretsExtra
+| (($ownedFromReleaseAndManifest + $ownedPodSecretsExtra) | sort_by(.kind, .name)) as $ownedElsewhere
 
 # ── secret-shaped names carried as plain values ────────────────────────────────────────────────
 | ([ ($ld.spec.template.spec.containers // [])[] | .name as $c

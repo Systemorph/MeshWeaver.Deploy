@@ -1,0 +1,54 @@
+{
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "metadata": {
+        "name": "memex-portal-deployment",
+        "namespace": "control"
+      },
+      "spec": {
+        "replicas": 1,
+        "template": {
+          "spec": {
+            "serviceAccountName": "memex-portal-sa",
+            "containers": [
+              {
+                "name": "memex-portal",
+                "image": "cr.example.test/memex-control:3.0.0-ci.1",
+                "volumeMounts": [
+                  {
+                    "name": "hosting-jobrunner-token",
+                    "mountPath": "/var/run/secrets/hosting-operator"
+                  },
+                  {
+                    "name": "undeclared-token",
+                    "mountPath": "/var/run/secrets/undeclared"
+                  }
+                ]
+              }
+            ],
+            "volumes": [
+              {
+                "name": "hosting-jobrunner-token",
+                "secret": {
+                  "secretName": "hosting-jobrunner-token"
+                }
+              },
+              {
+                "name": "undeclared-token",
+                "secret": {
+                  "secretName": "memex-undeclared-secret"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "status": {
+        "readyReplicas": 1
+      }
+    }
+  ]
+}
