@@ -1758,6 +1758,23 @@ case "$RC:$OUT" in 0:*) bad "a bad id is refused" "exited 0" ;; *"--id must be l
 OUT="$(env PATH="$STUBS:$PATH" HOME="$FJ/home" MEMEX_LOCAL_HOME="$FJ/home/.memex-local" "$CLI" fleet status 2>&1)"
 case "$OUT" in *"JOINED as 'studio-2'"*"sha256:"*) ok "fleet status shows the join and the key fingerprints" ;; *) bad "fleet status" "$OUT" ;; esac
 case "$OUT" in *"$M"*|*"$C"*) bad "fleet status never prints a key value" "a value is in the output" ;; *) ok "fleet status prints no key value" ;; esac
+# Systemorph/Memex#1325, the status half #597 left: an overlay Hosting__ModuleReportSecret that differs from fleet.yaml's is
+# the key the portal signs with, so `fleet status` must not vouch for fleet.yaml's alone. It names BOTH fingerprints and the
+# remedy, prints neither value, and an overlay with the SAME key (negative control) keeps the plain fingerprint line.
+SOV="$FJ/home/.memex-local/values.local.yaml"; [ ! -e "$SOV" ] || cp "$SOV" "$FJ/sov.before"
+SKV='an-older-overlay-key-NEVER-PRINTED'
+SMFP="sha256:$(printf '%s' "$M" | shasum -a 256 | cut -c1-12)"; SOFP="sha256:$(printf '%s' "$SKV" | shasum -a 256 | cut -c1-12)"
+printf 'secrets:\n  memex_portal:\n    Hosting__ModuleReportSecret: "%s"\n' "$SKV" > "$SOV"
+OUT="$(env PATH="$STUBS:$PATH" HOME="$FJ/home" MEMEX_LOCAL_HOME="$FJ/home/.memex-local" "$CLI" fleet status 2>&1)"
+grep -q "heartbeat key: .*outranks" <<<"$OUT" && grep -qF "$SOFP" <<<"$OUT" && grep -qF "$SMFP" <<<"$OUT" \
+  && grep -q 'remedy: .*values.local.yaml.bak-fleet-key.*memex-local update' <<<"$OUT" \
+  && ok "fleet status: a differing overlay heartbeat key is named as the one the portal uses, both fingerprints and the remedy" || bad "fleet status shadowed key" "$OUT"
+case "$OUT" in *"$M"*|*"$SKV"*) bad "fleet status never prints a key value (shadowed)" "a value is in the output" ;; *) ok "...and prints neither key value" ;; esac
+printf 'secrets:\n  memex_portal:\n    Hosting__ModuleReportSecret: "%s"\n' "$M" > "$SOV"
+OUT="$(env PATH="$STUBS:$PATH" HOME="$FJ/home" MEMEX_LOCAL_HOME="$FJ/home/.memex-local" "$CLI" fleet status 2>&1)"
+grep -qF "heartbeat key:    $SMFP" <<<"$OUT" && ! grep -q 'outranks' <<<"$OUT" \
+  && ok "NEGATIVE CONTROL: fleet status with an overlay holding the SAME key keeps the plain fingerprint line" || bad "fleet status same key" "$OUT"
+if [ -e "$FJ/sov.before" ]; then mv "$FJ/sov.before" "$SOV"; else rm -f "$SOV"; fi
 # Unattended (a device-management run): no code yet → the link is printed and kept, exit 3, nothing joined.
 ( umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$FJ/home/.memex-local/enrol/studio-3.key.pem" 2>/dev/null )
 OUT="$(env PATH="$STUBS:$PATH" HOME="$FJ/home" MEMEX_LOCAL_HOME="$FJ/home/.memex-local" MEMEX_OWNER=owner1 MEMEX_OWNER_EMAIL=owner1@example.com "$CLI" fleet join --control https://control.example.test --id studio-3 --no-open --no-update --no-accept-jobs --no-accept-tokens --wait 0 --code-file "$FJ/none.code" 2>&1)"; RC=$?
@@ -1765,6 +1782,10 @@ case "$RC:$OUT" in 3:*"WAITING for the approval on control"*) ok "unattended: no
 grep -q '/Hosting/Heartbeats/Enrol/' "$FJ/home/.memex-local/enrol/studio-3.link" 2>/dev/null && ok "unattended: the approval link is kept in enrol/<id>.link" || bad "link kept" "$(cat "$FJ/home/.memex-local/enrol/studio-3.link" 2>/dev/null)"
 [ -f "$FJ/home/.memex-local/enrol/studio-3.key.pem" ] && ok "unattended: the throw-away key is kept for the run that brings the code" || bad "key kept while waiting" "gone"
 grep -q 'mode_args+=(-f "$FLEET_FILE")' "$CLI" && ok "helm_deploy layers the fleet file" || bad "helm_deploy layers the fleet file" "no -f \$FLEET_FILE"
+# Systemorph/Memex#1325: every deploy re-deploys a shadowing overlay key, so helm_deploy says so where it layers fleet.yaml.
+fn_body helm_deploy | grep -A6 'mode_args+=(-f "$FLEET_FILE")' | grep -q 'fleet_report_key_shadowed' \
+  && fn_body helm_deploy | grep -q 'warn "  remedy: $(fleet_report_key_remedy)"' \
+  && ok "helm_deploy warns, with the remedy, when the overlay's heartbeat key shadows fleet.yaml's" || bad "helm_deploy shadow warning" "$(fn_body helm_deploy | grep -n FLEET)"
 
 # Systemorph/Memex#1325 - the overlay outranks the fleet layer. helm_deploy lists "-f $FLEET_FILE" inside mode_args
 # and "-f $OVERLAY" AFTER it, so a Hosting__ModuleReportSecret left in values.local.yaml (the manual pairing an earlier
