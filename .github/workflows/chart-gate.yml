@@ -254,6 +254,13 @@ jobs:
         if: ${{ !cancelled() }}
         run: deploy/aks/scripts/test-portal-node-selector.sh
 
+      # The portal's BOUNDED co-location (Memex#1296): one hostname topologySpreadConstraint, maxSkew 1,
+      # DoNotSchedule, node affinity and taints Honored, selecting the release's own portal pods — with
+      # negative controls for a selector that matches nothing and for taints ignored. No cluster.
+      - name: Assert the portal spreads one release's pods across nodes (bounded co-location)
+        if: ${{ !cancelled() }}
+        run: deploy/aks/scripts/test-portal-topology-spread.sh
+
       # The hosted registry's OWN workload identity (templates/registry/serviceaccount.yaml, Memex#922):
       # without a client id nothing new renders and both registry pods run as the portal's account (the
       # negative control); with one, ONE annotated, tokenless ServiceAccount renders and both pods run as
