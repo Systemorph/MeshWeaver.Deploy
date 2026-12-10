@@ -1783,8 +1783,9 @@ grep -q '/Hosting/Heartbeats/Enrol/' "$FJ/home/.memex-local/enrol/studio-3.link"
 [ -f "$FJ/home/.memex-local/enrol/studio-3.key.pem" ] && ok "unattended: the throw-away key is kept for the run that brings the code" || bad "key kept while waiting" "gone"
 grep -q 'mode_args+=(-f "$FLEET_FILE")' "$CLI" && ok "helm_deploy layers the fleet file" || bad "helm_deploy layers the fleet file" "no -f \$FLEET_FILE"
 # Systemorph/Memex#1325: every deploy re-deploys a shadowing overlay key, so helm_deploy says so where it layers fleet.yaml.
-fn_body helm_deploy | grep -A6 'mode_args+=(-f "$FLEET_FILE")' | grep -q 'fleet_report_key_shadowed' \
-  && fn_body helm_deploy | grep -q 'warn "  remedy: $(fleet_report_key_remedy)"' \
+# (fixed-string matching only: BSD and GNU grep read '$(' and '+=(' differently as regular expressions)
+HDF="$(fn_body helm_deploy | awk 'index($0, "mode_args+=(-f \"$FLEET_FILE\")") { on = 1 } on { print; n++ } n >= 8 { exit }')"
+grep -qF 'fleet_report_key_shadowed' <<<"$HDF" && grep -qF 'warn "  remedy: $(fleet_report_key_remedy)"' <<<"$HDF" \
   && ok "helm_deploy warns, with the remedy, when the overlay's heartbeat key shadows fleet.yaml's" || bad "helm_deploy shadow warning" "$(fn_body helm_deploy | grep -n FLEET)"
 
 # Systemorph/Memex#1325 - the overlay outranks the fleet layer. helm_deploy lists "-f $FLEET_FILE" inside mode_args
