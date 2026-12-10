@@ -29,6 +29,14 @@
                     "value": "Production"
                   },
                   {
+                    "name": "MIGRATION_JDBCCONNECTIONSTRING",
+                    "value": "jdbc:postgresql://db.example.com:5432/memex"
+                  },
+                  {
+                    "name": "ORLEANS_JDBCCONNECTIONSTRING",
+                    "value": "jdbc:postgresql://db.example.com:5432/orleans;password=must-never-print-10"
+                  },
+                  {
                     "name": "MEMEX_DATABASENAME",
                     "value": "memex"
                   },
