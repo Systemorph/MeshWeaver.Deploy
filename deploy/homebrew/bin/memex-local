@@ -2654,6 +2654,100 @@ doc_ok()  { printf '%s  ✓%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
 doc_red() { printf '%s  ✗%s %s\n' "$C_RED" "$C_RESET" "$1"; [ -z "${2:-}" ] || printf '      remedy: %s\n' "$2"; DOC_RED=$((DOC_RED + 1)); }
 doc_info(){ printf '  · %s\n' "$*"; }
 
+# THE HEARTBEAT KEY THE PORTAL USES (Systemorph/Memex#1325, eiger 2026-12-08). helm_deploy layers the user's overlay AFTER
+# fleet.yaml ("an overlay value still wins"), so an overlay Hosting__ModuleReportSecret — an older manual pairing, or a
+# `backlease enroll` from before the one-command join — outranks the key the join wrote: the portal signs its heartbeat
+# with the overlay's key while fleet.yaml names another. Every reading that names "the" heartbeat key asks here.
+fleet_report_key_fleet()   { fleet_value Hosting__ModuleReportSecret; }
+# overlay_value keeps a CRLF line's CR on the value, where YAML reads CR LF as one line break: read with it, an equal
+# key would compare as a different one (a false shadow, and a rewrite of an overlay that shadows nothing).
+fleet_report_key_overlay() { overlay_value Hosting__ModuleReportSecret | tr -d '\r'; }
+# 0 when both carry a heartbeat key and they differ: the overlay's then shadows fleet.yaml's.
+fleet_report_key_shadowed() {
+  local o f
+  o="$(fleet_report_key_overlay)"; f="$(fleet_report_key_fleet)"
+  [ -n "$o" ] && [ -n "$f" ] && [ "$o" != "$f" ]
+}
+fleet_report_key_remedy() {
+  printf '%s' "copy $OVERLAY to ${OVERLAY}.bak-fleet-key, delete its one Hosting__ModuleReportSecret line (if it was the only key of its map, write that map as 'memex_portal: {}' — an empty one is a YAML null that drops the whole map from the render), then 'memex-local update'"
+}
+
+# The number of map keys in values layer $1 that carry neither a value nor a child below them: each one is a YAML null,
+# and helm merges a null over a map by DELETING the map. A rewrite of the overlay must never add one.
+yaml_bare_headers() {
+  awk '
+    /^[ ]*$/ || /^[ ]*#/ { next }
+    { match($0, /^ */); ind = RLENGTH; item = (substr($0, ind + 1, 2) == "- ") }
+    held && !(ind > hind || (item && ind == hind)) { n++ }
+    { held = ($0 ~ /^ *[^ #-][^:]*:[ ]*$/); hind = ind }
+    END { if (held) n++; print n + 0 }
+  ' "$1"
+}
+
+# fleet join: a DIFFERING overlay Hosting__ModuleReportSecret is removed once the join wrote its key to fleet.yaml, a copy
+# kept beside the overlay; an equal one shadows nothing and stays. A map left without keys is written `{}`, never empty:
+# an empty `memex_portal:` is a YAML null in the layer applied LAST, and helm deletes the whole map by it (every secret
+# under it, fleet.yaml's announcement key included). Fingerprints only; a rewrite that cannot be made refuses the join.
+fleet_drop_overlay_report_key() {
+  local new="$1" old n tmp rc=0 why
+  old="$(fleet_report_key_overlay)"
+  [ -n "$old" ] && [ "$old" != "$new" ] || return 0
+  n="$(awk '$1 == "Hosting__ModuleReportSecret:" { n++ } END { print n + 0 }' "$OVERLAY")"
+  tmp="$(umask 077; mktemp "${OVERLAY}.XXXXXX")" \
+    || die "fleet join: cannot write beside $OVERLAY — its Hosting__ModuleReportSecret outranks the key just written to fleet.yaml; remedy: $(fleet_report_key_remedy)"
+  awk '
+    # every line is read first: whether a map header keeps a child is a question about the lines after it
+    { line[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        s = line[i]
+        sig[i] = !(s ~ /^[ ]*$/ || s ~ /^[ ]*#/)
+        if (s ~ /^ *\t/) tab = 1
+        if (s ~ /\r/) cr = 1
+        match(s, /^ */); ind[i] = RLENGTH
+        item[i] = (substr(s, ind[i] + 1, 2) == "- ")
+        split(s, f, " "); drop[i] = (sig[i] && f[1] == "Hosting__ModuleReportSecret:")
+        hdr[i] = (s ~ /^ *[^ #-][^:]*:[ ]*$/); hdrc[i] = (s ~ /^ *[^ #-][^:]*:[ ]+#/)
+      }
+      if (tab) exit 3
+      if (cr) exit 6
+      for (i = 1; i <= NR; i++) if (drop[i]) for (j = i + 1; j <= NR; j++) if (sig[j]) { if (ind[j] > ind[i]) exit 5; break }
+      for (i = 1; i <= NR; i++) {
+        if (drop[i]) continue
+        s = line[i]
+        if (hdr[i] || hdrc[i]) {
+          had = 0; has = 0
+          for (j = i + 1; j <= NR; j++) if (sig[j]) { had = (ind[j] > ind[i] || (item[j] && ind[j] == ind[i])); break }
+          for (j = i + 1; j <= NR; j++) if (sig[j] && !drop[j]) { has = (ind[j] > ind[i] || (item[j] && ind[j] == ind[i])); break }
+          if (had && !has) { if (hdrc[i]) exit 4; sub(/[ ]*$/, "", s); s = s " {}" }
+        }
+        print s
+      }
+    }
+  ' "$OVERLAY" > "$tmp" || rc=$?
+  if [ "$rc" != 0 ]; then
+    rm -f "$tmp"
+    case "$rc" in
+      3) why="a tab in its indentation (YAML indents with spaces only)" ;;
+      4) why="a map header with a comment on its line that the removal would leave without a key" ;;
+      5) why="a Hosting__ModuleReportSecret whose value goes on below its line" ;;
+      6) why="Windows (CR LF) line endings" ;;
+      *) why="a shape awk could not read (exit $rc)" ;;
+    esac
+    die "fleet join: $OVERLAY is left unchanged — it has ${why}, which this rewrite does not edit, and its Hosting__ModuleReportSecret outranks the key just written to fleet.yaml; remedy: $(fleet_report_key_remedy)"
+  fi
+  if [ ! -s "$tmp" ] || [ $(( $(wc -l < "$OVERLAY") - $(wc -l < "$tmp") )) -gt "$n" ] \
+      || awk '$1 == "Hosting__ModuleReportSecret:" { f = 1 } END { exit !f }' "$tmp" \
+      || [ "$(yaml_bare_headers "$tmp")" -gt "$(yaml_bare_headers "$OVERLAY")" ]; then
+    rm -f "$tmp"; die "fleet join: the rewrite of $OVERLAY came out wrong — left unchanged; remedy: $(fleet_report_key_remedy)"
+  fi
+  rm -f "${OVERLAY}.bak-fleet-key"
+  ( umask 077; cp "$OVERLAY" "${OVERLAY}.bak-fleet-key" ) && chmod 600 "${OVERLAY}.bak-fleet-key" \
+    || { rm -f "$tmp"; die "fleet join: could not keep a copy of $OVERLAY at ${OVERLAY}.bak-fleet-key — left unchanged; remedy: $(fleet_report_key_remedy)"; }
+  chmod 600 "$tmp"; mv -f "$tmp" "$OVERLAY"
+  ok "overlay: removed its Hosting__ModuleReportSecret ($(fleet_value_fingerprint "$old")) — it outranked the key this join wrote to fleet.yaml ($(fleet_value_fingerprint "$new")), and the portal would have signed its heartbeat with it; copy kept: ${OVERLAY}.bak-fleet-key"
+}
+
 # Ask control how it sees this Mac: POST <control>/api/fleet/self-status, HMAC-signed with this Mac's OWN heartbeat key
 # (read from fleet.yaml by python, never on an argv or in the output). Prints the JSON, or "HTTP <code>" / "ERR <why>".
 fleet_self_status() {
@@ -2702,7 +2796,15 @@ fleet_doctor() {
     [ -z "$fs_stage" ] || doc_red "the fleet bootstrap is stuck at: ${fs_stage}" "fix what it names — every step's reading is in $fs_dir"
     return 1
   fi
-  doc_ok "joined as '$id' (fleet.yaml, heartbeat key $(fleet_value_fingerprint "$(awk '$1 == "Hosting__ModuleReportSecret:" { gsub(/"/, "", $2); print $2; exit }' "$FLEET_FILE")"))"
+  # the key the portal USES (Systemorph/Memex#1325): an overlay key that differs from fleet.yaml's is red, naming both
+  local hb_fleet hb_overlay
+  hb_fleet="$(fleet_report_key_fleet)"; hb_overlay="$(fleet_report_key_overlay)"
+  if fleet_report_key_shadowed; then
+    doc_red "joined as '$id', but the heartbeat key the portal USES is the overlay's ($(fleet_value_fingerprint "$hb_overlay"), $OVERLAY), not fleet.yaml's ($(fleet_value_fingerprint "$hb_fleet")) — helm layers the overlay after fleet.yaml, so the portal signs its heartbeat with a key this join was not issued" \
+      "$(fleet_report_key_remedy)"
+  else
+    doc_ok "joined as '$id' (fleet.yaml, heartbeat key $(fleet_value_fingerprint "$hb_fleet"))"
+  fi
   [ -n "$control" ] || control="$(fleet_value Hosting__ControlInbox__Url | sed -E 's|^(https?://[^/]+).*|\1|')"
 
   # 1. control's view: heartbeat age, the Deployments record, the enrolment, the host status
@@ -3442,6 +3544,7 @@ cmd_fleet() {
       esac
       write_fleet_file "$control" "$id" "$m" "$c"
       ok "joined as '$id' — heartbeat key $(fleet_value_fingerprint "$m"), announcement key $(fleet_value_fingerprint "$c") (the control instance's enrolment record shows the same fingerprints)"
+      fleet_drop_overlay_report_key "$m"
       unset m c
 
       if [ -d "$items" ]; then
