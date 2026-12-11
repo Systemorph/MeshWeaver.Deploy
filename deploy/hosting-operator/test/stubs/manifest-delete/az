@@ -6,6 +6,7 @@
 #   MW_MD_SHARE_BYTES  the shareUsageBytes a present share reports (default 0)
 #   MW_MD_REFUSE_AZ    set → every share read answers an ARM AuthorizationFailed
 #   MW_MD_STUCK_SHARE  a share whose delete reports success but leaves it in place
+#   MW_MD_NO_ACCOUNT   set → the storage account is not found (ARM ResourceNotFound): a wrongly resolved share
 #
 #   az storage share-rm show --resource-group <rg> --storage-account <a> --name <s> --expand stats --output json
 #   az storage share-rm delete --resource-group <rg> --storage-account <a> --name <s> --yes --output none
@@ -30,6 +31,9 @@ case "$verb" in
   show)
     if [ -n "${MW_MD_REFUSE_AZ:-}" ]; then
       echo "ERROR: (AuthorizationFailed) The client 'x' does not have authorization to perform action 'Microsoft.Storage/storageAccounts/fileServices/shares/read'" >&2; exit 1
+    fi
+    if [ -n "${MW_MD_NO_ACCOUNT:-}" ]; then
+      echo "ERROR: (ResourceNotFound) The Resource 'Microsoft.Storage/storageAccounts/${account}' under resource group '${rg}' was not found." >&2; exit 3
     fi
     live || { echo "ERROR: (ShareNotFound) The specified share does not exist." >&2; exit 3; }
     printf '{"name":"%s","shareQuota":100,"shareUsageBytes":%s,"lastModifiedTime":"2026-10-26T15:08:14Z"}\n' "$name" "${MW_MD_SHARE_BYTES:-0}" ;;

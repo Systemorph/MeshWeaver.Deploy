@@ -51,7 +51,8 @@
 #
 # The other refusals: a kind outside Namespace, ServiceAccount, Secret, Role, RoleBinding, ClusterRole,
 # ClusterRoleBinding, ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding (the kinds the apply
-# lane applies) and PersistentVolumeClaim (below); a name or namespace that is not a DNS name; a
+# lane applies) and PersistentVolumeClaim (below; by --object only, never by a manifest); a name or
+# namespace that is not a DNS name; a
 # namespaced kind with no namespace; any `system:` object.
 #
 # 🗄️ A PERSISTENTVOLUMECLAIM TAKES ITS STORAGE WITH IT (Systemorph/Memex#1319). The fleet's Azure Files
@@ -224,6 +225,11 @@ while IFS='|' read -r k ns n src; do
   if [ -z "$info" ]; then problems="${problems}${id}: kind ${k:-?} is not one this lane deletes"$'\n'; continue; fi
   case "$k" in PersistentVolume|AzureFileShare)
     problems="${problems}${id}: a ${k} is deleted only as the storage of a PersistentVolumeClaim this plan deletes"$'\n'; continue ;; esac
+  # A claim is named by --object only, so its share's size acknowledgement (--share-bytes, checked against the
+  # --object list) can always name it: a manifest-borne claim with a share holding data could never be deleted.
+  if [ "$k" = PersistentVolumeClaim ] && [ "$src" != object ]; then
+    problems="${problems}${id}: a PersistentVolumeClaim is named by --object only, never by a manifest"$'\n'; continue
+  fi
   [[ "$n" =~ $DNS_NAME ]] || { problems="${problems}${id}: '${n}' is not a DNS name"$'\n'; continue; }
   case "$info" in
     *" namespaced "*)
@@ -366,8 +372,11 @@ share_present_of() {
   case $? in
     0) printf '%s\n' "$HOSTING_PROBE_OUT" > "$work/share-$2.json"; return 0 ;;
     2) hosting::die "REFUSED, not absent: this identity may not read Azure Files share ${account}/${2} — whether it exists is UNKNOWN, so nothing was decided. Refused: ${HOSTING_PROBE_ERR}" ;;
-    *) case "$HOSTING_PROBE_ERR" in
-         *ShareNotFound*|*ResourceNotFound*|*"does not exist"*|*"was not found"*) return 1 ;;
+    *) # ONLY the share-level answer is an absence. A not-found of the storage account or the resource group
+       # (ResourceNotFound, "… was not found") means the share was RESOLVED wrongly, which is UNKNOWN: reading
+       # it as absent would delete the claim and the volume while the real share survives unattributed.
+       case "$HOSTING_PROBE_ERR" in
+         *"(ShareNotFound)"*) return 1 ;;
        esac
        hosting::die "could not read Azure Files share ${account}/${2}: ${HOSTING_PROBE_ERR:-no answer} — whether it exists is UNKNOWN, so nothing was decided" ;;
   esac
