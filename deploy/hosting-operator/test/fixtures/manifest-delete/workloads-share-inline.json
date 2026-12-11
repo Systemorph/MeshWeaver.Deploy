@@ -1,0 +1,3 @@
+{"kind":"List","items":[
+ {"kind":"Pod","metadata":{"namespace":"memex","name":"reader-0"},"spec":{"volumes":[{"name":"files","azureFile":{"shareName":"pvc-1111","secretName":"files-creds"}}],"containers":[{"name":"c"}]},"status":{"phase":"Running"}}
+]}

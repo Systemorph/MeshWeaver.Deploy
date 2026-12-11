@@ -1,0 +1,1 @@
+{"kind":"PersistentVolume","metadata":{"name":"pvc-2223"},"spec":{"persistentVolumeReclaimPolicy":"Retain","claimRef":{"namespace":"memex","name":"shared-b"},"csi":{"driver":"file.csi.azure.com","volumeHandle":"MC_rg_cluster#acct0123456789#pvc-2222###memex","volumeAttributes":{"csi.storage.k8s.io/pvc/name":"shared-b"}}},"status":{"phase":"Bound"}}

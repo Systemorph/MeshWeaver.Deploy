@@ -3942,8 +3942,82 @@ md_fixture unscoped '{"kind":"Role","metadata":{"name":"r"}}'
 md "" -- check --manifest demo/unscoped.yaml
 [ "$_md_rc" -ne 0 ] && case "$_md_out" in *"a namespaced kind with no namespace"*) true ;; *) false ;; esac \
   && ok "a manifest object of a namespaced kind with no namespace is refused, never resolved against a default" || bad "unscoped" "${_md_out}"
+
+# ── a PersistentVolumeClaim takes its storage with it: the Retain volume and the Azure Files share (Memex#1319) ──
+MD_PVC="$MD_FIX/pvc"
+_md_pvc_live=$'persistentvolumeclaims control build-cache\npersistentvolumes - pvc-1111\nazurefileshares MC_rg_cluster/acct0123456789 pvc-1111\nsecrets control keep-me'
+_md_pvc_digest="$(md_sha_of "$(printf '%s\n' 'AzureFileShare|MC_rg_cluster/acct0123456789|pvc-1111' 'PersistentVolumeClaim|control|build-cache' 'PersistentVolume||pvc-1111')"$'\n')"
+md "$_md_pvc_live" MW_MD_OBJECTS="$MD_PVC" -- check --object PersistentVolumeClaim/control/build-cache
+if [ "$_md_rc" -eq 0 ] && [ "$_md_live" = "$_md_pvc_live" ] && case "$_md_out" in
+     *"derived   PersistentVolume pvc-1111 — the storage of claim control/build-cache, reclaimPolicy Retain"*"derived   AzureFileShare MC_rg_cluster/acct0123456789/pvc-1111"*"deletion_objects=3"*"deletion_digest=sha256:${_md_pvc_digest}"*) true ;; *) false ;; esac \
+   && case "$_md_out" in *"present   AzureFileShare MC_rg_cluster/acct0123456789/pvc-1111 — holds 0 byte(s) (quota 100 GiB"*"deletion_present=3"*"deletion_share_bytes=0"*"deletion_in_use=0"*"deletion_check=sha256:${_md_pvc_digest}"*) true ;; *) false ;; esac \
+   && ! grep_in "$(grep_in "$_md_log" -v -- '--dry-run')" -q ' delete '; then
+  ok "a claim's check derives its Retain volume and its Azure Files share into the digest-bound plan, reports the share's size, deletes nothing"
+else bad "claim check" "rc ${_md_rc}; live: ${_md_live}; ${_md_out}"; fi
+md "$_md_pvc_live" MW_MD_OBJECTS="$MD_PVC" -- delete --object PersistentVolumeClaim/control/build-cache --sha256 "$_md_pvc_digest"
+# (sed, never awk: the operator image has no awk.)
+_md_order="$(grep_in "$_md_log" -E -- '--wait=true|share-rm delete' | sed -E 's/^az .*/share/; s/^kubectl (-n [^ ]* )?delete ([^ ]*) .*/\2/' | tr '\n' ' ')"
+if [ "$_md_rc" -eq 0 ] && [ "$_md_live" = 'secrets control keep-me' ] && [ "$_md_order" = "persistentvolumeclaims persistentvolumes share " ] \
+   && case "$_md_out" in *"gone      PersistentVolumeClaim control/build-cache"*"gone      PersistentVolume pvc-1111"*"gone      AzureFileShare MC_rg_cluster/acct0123456789/pvc-1111"*"deletion_absent=3"*) true ;; *) false ;; esac; then
+  ok "…and the delete removes the claim, then the volume, then the share, and reads all three back gone"
+else bad "claim delete" "rc ${_md_rc}; order: ${_md_order}; live: ${_md_live}; ${_md_out}"; fi
+# A re-run after the claim went (a partial delete) finds the volume by its claimRef and composes the SAME plan.
+md $'persistentvolumes - pvc-1111\nazurefileshares MC_rg_cluster/acct0123456789 pvc-1111' MW_MD_OBJECTS="$MD_PVC" -- delete --object PersistentVolumeClaim/control/build-cache --sha256 "$_md_pvc_digest"
+[ "$_md_rc" -eq 0 ] && [ -z "$_md_live" ] && case "$_md_out" in *"is absent; PersistentVolume pvc-1111 still names it"*"deletion_absent=3"*) true ;; *) false ;; esac \
+  && ok "…a re-run after the claim is gone derives the same volume and share from the volume's claimRef and finishes them" || bad "claim re-run" "rc ${_md_rc}; live: ${_md_live}; ${_md_out}"
+md $'persistentvolumes - pvc-1111\nazurefileshares MC_rg_cluster/acct0123456789 pvc-1111' MW_MD_OBJECTS="$MD_PVC" MW_MD_STUCK_SHARE=pvc-1111 -- delete --object PersistentVolumeClaim/control/build-cache --sha256 "$_md_pvc_digest"
+[ "$_md_rc" -ne 0 ] && case "$_md_out" in *"deletion_absent"*) false ;; *"REMAINS   AzureFileShare MC_rg_cluster/acct0123456789/pvc-1111"*) true ;; *) false ;; esac \
+  && ok "…a share still there after its delete is RED and named" || bad "stuck share" "rc ${_md_rc}; ${_md_out}"
+# 🚨 IN USE: a live workload that mounts the claim — or reads the share INLINE from any namespace — refuses the plan.
+md "$_md_pvc_live" MW_MD_OBJECTS="$MD_PVC" MW_MD_WORKLOADS="$MD_FIX/workloads-pvc.json" -- delete --object PersistentVolumeClaim/control/build-cache --sha256 "$_md_pvc_digest"
+[ "$_md_rc" -ne 0 ] && [ "$_md_live" = "$_md_pvc_live" ] && ! grep_in "$_md_log" -q -- '--wait=true' \
+  && case "$_md_out" in *"IN USE    PersistentVolumeClaim control/build-cache — Deployment control/build-host mounts it as volume cache"*"Nothing was deleted"*) true ;; *) false ;; esac \
+  && ok "a claim a live workload template mounts is IN USE: refused, nothing deleted" || bad "claim in use" "rc ${_md_rc}; live: ${_md_live}; ${_md_out}"
+md "$_md_pvc_live" MW_MD_OBJECTS="$MD_PVC" MW_MD_WORKLOADS="$MD_FIX/workloads-share-inline.json" -- check --object PersistentVolumeClaim/control/build-cache
+[ "$_md_rc" -ne 0 ] && case "$_md_out" in *"IN USE    AzureFileShare MC_rg_cluster/acct0123456789/pvc-1111 — Pod memex/reader-0 mounts the share inline as volume files (azureFile)"*) true ;; *) false ;; esac \
+  && ok "…and so is a share a pod in ANOTHER namespace mounts inline, with no claim at all" || bad "share in use inline" "rc ${_md_rc}; ${_md_out}"
+# The share's size: empty needs nothing; data needs its exact size named; a size that changed is refused.
+md "$_md_pvc_live" MW_MD_OBJECTS="$MD_PVC" MW_MD_SHARE_BYTES=4096 -- delete --object PersistentVolumeClaim/control/build-cache --sha256 "$_md_pvc_digest"
+[ "$_md_rc" -ne 0 ] && [ "$_md_live" = "$_md_pvc_live" ] \
+  && case "$_md_out" in *"holds 4096 byte(s)"*"deletion_share_bytes=4096"*"HOLDS 4096 byte(s)"*"--share-bytes control/build-cache=4096"*"Nothing was deleted"*) true ;; *) false ;; esac \
+  && ok "a share that holds data is refused unless the request names its size — the dry run says the size and the flag" || bad "share holds data" "rc ${_md_rc}; live: ${_md_live}; ${_md_out}"
+md "$_md_pvc_live" MW_MD_OBJECTS="$MD_PVC" MW_MD_SHARE_BYTES=4096 -- delete --object PersistentVolumeClaim/control/build-cache --share-bytes control/build-cache=4096 --sha256 "$_md_pvc_digest"
+[ "$_md_rc" -eq 0 ] && [ "$_md_live" = 'secrets control keep-me' ] && case "$_md_out" in *"deletion_absent=3"*) true ;; *) false ;; esac \
+  && ok "…and deleted when the request names exactly that size" || bad "share size named" "rc ${_md_rc}; live: ${_md_live}; ${_md_out}"
+md "$_md_pvc_live" MW_MD_OBJECTS="$MD_PVC" MW_MD_SHARE_BYTES=8192 -- delete --object PersistentVolumeClaim/control/build-cache --share-bytes control/build-cache=4096 --sha256 "$_md_pvc_digest"
+[ "$_md_rc" -ne 0 ] && [ "$_md_live" = "$_md_pvc_live" ] && case "$_md_out" in *"names 4096 byte(s)"*"holds 8192 now"*) true ;; *) false ;; esac \
+  && ok "…and refused when the share grew since the size was named" || bad "share grew" "rc ${_md_rc}; live: ${_md_live}; ${_md_out}"
+md "$_md_pvc_live" MW_MD_OBJECTS="$MD_PVC" MW_MD_REFUSE_AZ=1 -- delete --object PersistentVolumeClaim/control/build-cache --sha256 "$_md_pvc_digest"
+[ "$_md_rc" -ne 0 ] && [ "$_md_live" = "$_md_pvc_live" ] && case "$_md_out" in *"REFUSED, not absent"*"share"*"UNKNOWN"*) true ;; *) false ;; esac \
+  && ok "a refused share read is UNKNOWN, never 'absent' — nothing deleted" || bad "share read refused" "rc ${_md_rc}; live: ${_md_live}; ${_md_out}"
+# The volume refusals — each before the digest, so nothing is ever deleted.
+md $'persistentvolumeclaims control shared-a\npersistentvolumes - pvc-2222\npersistentvolumes - pvc-2223' MW_MD_OBJECTS="$MD_PVC" -- check --object PersistentVolumeClaim/control/shared-a
+[ "$_md_rc" -ne 0 ] && case "$_md_out" in *"deletion_digest"*) false ;; *"is ALSO the storage of pvc-2223 (claim memex/shared-b)"*) true ;; *) false ;; esac \
+  && ok "a share another volume (another namespace's claim) is backed by is refused" || bad "shared share" "rc ${_md_rc}; ${_md_out}"
+md $'persistentvolumeclaims control deleting\npersistentvolumes - pvc-3333' MW_MD_OBJECTS="$MD_PVC" -- check --object PersistentVolumeClaim/control/deleting
+[ "$_md_rc" -ne 0 ] && case "$_md_out" in *"reclaimPolicy Delete, not Retain"*) true ;; *) false ;; esac \
+  && ok "a volume that is not Retain is refused (its provisioner owns its storage)" || bad "not retain" "rc ${_md_rc}; ${_md_out}"
+md $'persistentvolumeclaims control disk\npersistentvolumes - pvc-4444' MW_MD_OBJECTS="$MD_PVC" -- check --object PersistentVolumeClaim/control/disk
+[ "$_md_rc" -ne 0 ] && case "$_md_out" in *"disk.csi.azure.com, not Azure Files"*) true ;; *) false ;; esac \
+  && ok "a volume that is not Azure Files is refused (its storage cannot be verified)" || bad "not azure files" "rc ${_md_rc}; ${_md_out}"
+md $'persistentvolumeclaims control artifacts\npersistentvolumes - pvc-5555' MW_MD_OBJECTS="$MD_PVC" -- check --object PersistentVolumeClaim/control/artifacts
+[ "$_md_rc" -ne 0 ] && case "$_md_out" in *"SHARED artifact store"*) true ;; *) false ;; esac \
+  && ok "the shared artifact store's binding is refused" || bad "artifact store" "rc ${_md_rc}; ${_md_out}"
+md 'persistentvolumeclaims control pending' MW_MD_OBJECTS="$MD_PVC" -- check --object PersistentVolumeClaim/control/pending
+[ "$_md_rc" -eq 0 ] && case "$_md_out" in *"is Pending and bound to no volume"*"deletion_objects=1"*) true ;; *) false ;; esac \
+  && ok "negative control: a Pending claim bound to nothing is the claim alone" || bad "pending claim" "rc ${_md_rc}; ${_md_out}"
+md "$_md_pvc_live" MW_MD_OBJECTS="$MD_PVC" MW_MD_NO_ACCOUNT=1 -- delete --object PersistentVolumeClaim/control/build-cache --sha256 "$_md_pvc_digest"
+[ "$_md_rc" -ne 0 ] && [ "$_md_live" = "$_md_pvc_live" ] && case "$_md_out" in *"absent    AzureFileShare"*) false ;; *"could not read Azure Files share"*"ResourceNotFound"*"UNKNOWN"*) true ;; *) false ;; esac \
+  && ok "a storage account that is not found (a wrongly resolved share) is UNKNOWN, never an absent share — nothing deleted" || bad "account not found" "rc ${_md_rc}; live: ${_md_live}; ${_md_out}"
+md_fixture claimfile '{"kind":"PersistentVolumeClaim","metadata":{"namespace":"control","name":"build-cache"}}'
+md "$_md_pvc_live" MW_MD_OBJECTS="$MD_PVC" -- check --manifest demo/claimfile.yaml
+[ "$_md_rc" -ne 0 ] && ! grep_in "$_md_log" -q ' get ' && case "$_md_out" in *"named by --object only, never by a manifest"*) true ;; *) false ;; esac \
+  && ok "a claim is named by --object only (its share-size acknowledgement must be able to name it), never by a manifest" || bad "manifest claim" "rc ${_md_rc}; ${_md_out}"
+refuses_hard "a PersistentVolume is never named — only derived from its claim" "is never named" hosting-manifest-delete check --object PersistentVolume/pvc-1111
+refuses_hard "--share-bytes must name a claim the plan deletes" "which no --object PersistentVolumeClaim/control/other of this plan deletes" hosting-manifest-delete check --object PersistentVolumeClaim/control/build-cache --share-bytes control/other=0
+refuses_hard "--share-bytes is <namespace>/<claim>=<bytes>" "is not <namespace>/<claim>=<bytes>" hosting-manifest-delete check --object PersistentVolumeClaim/control/build-cache --share-bytes 'control/build-cache=1;id'
 rm -rf "$_md_root"
-unset _md_out _md_rc _md_log _md_live _md_root _md_digest _md_canon _md_live_all _md_order _md_kept _md_state
+unset _md_pvc_live _md_pvc_digest MD_PVC _md_out _md_rc _md_log _md_live _md_root _md_digest _md_canon _md_live_all _md_order _md_kept _md_state
 
 echo "── hosting-kv-status / hosting-kv-state: status and lifecycle from METADATA, never a value ──"
 # The write-only secret GUI's read side (policy secrets-write-only-entry): existence, enabled,

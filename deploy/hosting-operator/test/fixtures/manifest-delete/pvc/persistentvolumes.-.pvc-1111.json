@@ -1,0 +1,1 @@
+{"kind":"PersistentVolume","metadata":{"name":"pvc-1111"},"spec":{"persistentVolumeReclaimPolicy":"Retain","claimRef":{"namespace":"control","name":"build-cache"},"csi":{"driver":"file.csi.azure.com","volumeHandle":"MC_rg_cluster#acct0123456789#pvc-1111###control","volumeAttributes":{"csi.storage.k8s.io/pvc/name":"build-cache"}}},"status":{"phase":"Bound"}}

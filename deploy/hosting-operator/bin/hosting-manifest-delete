@@ -51,8 +51,32 @@
 #
 # The other refusals: a kind outside Namespace, ServiceAccount, Secret, Role, RoleBinding, ClusterRole,
 # ClusterRoleBinding, ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding (the kinds the apply
-# lane applies — nothing else was ever created this way); a name or namespace that is not a DNS name; a
+# lane applies) and PersistentVolumeClaim (below; by --object only, never by a manifest); a name or
+# namespace that is not a DNS name; a
 # namespaced kind with no namespace; any `system:` object.
+#
+# 🗄️ A PERSISTENTVOLUMECLAIM TAKES ITS STORAGE WITH IT (Systemorph/Memex#1319). The fleet's Azure Files
+# classes are `reclaimPolicy: Retain`, so deleting a claim alone leaves its PV `Released` and the share
+# behind it intact and billed — the orphan this lane exists to remove (a 100 GiB `build-cache` claim the
+# control release stopped rendering, kept by `helm.sh/resource-policy: keep`). So a claim in the plan
+# DERIVES two more objects, which the check lists and the digest binds like any other:
+#   PersistentVolume|        |<pv>                 the volume the claim is bound to (or, once the claim is
+#                                                  gone, the Released volume whose claimRef still names it,
+#                                                  so a re-run after a partial delete composes the same plan)
+#   AzureFileShare|<rg>/<account>|<share>          the Azure Files share behind that volume
+# Neither can be named directly (`--object PersistentVolume/…` is refused): a volume or a share is only
+# ever deleted as the storage of a claim this plan deletes. The delete runs claim → volume → share, then
+# reads all three back. The share is deleted with the az session the lane already holds (the operator
+# identity's share-delete grant on the cluster's storage account, the one hosting-pv-purge uses) — no
+# new credential. Refusals, all BEFORE anything is deleted and all shown by the dry run:
+#   * the claim, or a workload reading the share inline, is used by a live Pod or workload template in
+#     ANY namespace (the IN USE check below);
+#   * the volume is not Azure Files (`file.csi.azure.com`), not `Retain`, is the shared artifact store
+#     (`meshweaver.io/purpose: artifact-store`), or its claimRef names another claim;
+#   * another PersistentVolume, in any namespace, is backed by the same share;
+#   * the share HOLDS DATA (`shareUsageBytes` > 0) and the request did not name that exact size with
+#     `--share-bytes <namespace>/<claim>=<bytes>` — an empty share needs no acknowledgement, a full one
+#     is deleted only when someone read its size and said so, and a share that grew since is refused.
 # shellcheck source=_common.sh
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_common.sh"
 # shellcheck disable=SC2034  # read by hosting::die in _common.sh, which shellcheck does not follow here
@@ -64,12 +88,13 @@ case "$mode" in
   check|delete) ;;
   *) hosting::die "the first argument is check or delete, not '${mode}'" ;;
 esac
-manifest="" sha="" objects=()
+manifest="" sha="" objects=() share_acks=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --manifest) manifest="${2:-}"; shift 2 ;;
     --object)   objects+=("${2:-}"); shift 2 ;;
     --sha256)   sha="${2:-}";      shift 2 ;;
+    --share-bytes) share_acks+=("${2:-}"); shift 2 ;;
     *) hosting::die "unknown argument '$1'" ;;
   esac
 done
@@ -80,6 +105,12 @@ done
 sha="${sha#sha256:}"
 [ -z "$sha" ] || [[ "$sha" =~ ^[0-9a-f]{64}$ ]] \
   || hosting::die "--sha256 must be 64 lowercase hex characters (optionally prefixed sha256:)"
+for a in "${share_acks[@]+"${share_acks[@]}"}"; do
+  [[ "$a" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?/[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?=(0|[1-9][0-9]{0,17})$ ]] \
+    || hosting::die "--share-bytes '${a}' is not <namespace>/<claim>=<bytes> (the claim whose share holds that many bytes, as the dry run reported it)"
+  case " ${objects[*]-} " in *" PersistentVolumeClaim/${a%%=*} "*) ;; *)
+    hosting::die "--share-bytes '${a}' names claim ${a%%=*}, which no --object PersistentVolumeClaim/${a%%=*} of this plan deletes" ;; esac
+done
 [ "$mode" = check ] || [ -n "$sha" ] \
   || hosting::die "delete needs --sha256: the approval binds the plan's digest, and a delete that names none would delete whatever the checkout's manifest names today"
 
@@ -90,7 +121,11 @@ command -v kubectl >/dev/null 2>&1 || hosting::die "kubectl is not installed her
 # before the thing (a binding before its role and its subject), and a Namespace goes last.
 kind_info() {
   case "$1" in
-    RoleBinding)                      echo "rolebindings.rbac.authorization.k8s.io namespaced 1" ;;
+    # A claim goes first (nothing may still be bound when its volume goes), its volume and share last.
+    PersistentVolumeClaim)            echo "persistentvolumeclaims namespaced 0" ;;
+    PersistentVolume)                 echo "persistentvolumes cluster 10" ;;
+    AzureFileShare)                   echo "azurefileshares share 11" ;;
+    RoleBinding)                     echo "rolebindings.rbac.authorization.k8s.io namespaced 1" ;;
     Role)                             echo "roles.rbac.authorization.k8s.io namespaced 2" ;;
     Secret)                           echo "secrets namespaced 3" ;;
     ServiceAccount)                   echo "serviceaccounts namespaced 4" ;;
@@ -171,6 +206,8 @@ for o in "${objects[@]+"${objects[@]}"}"; do
   if [ -n "${b:-}" ]; then ns="$a"; n="$b"; else ns=""; n="${a:-}"; fi
   info="$(kind_info "$k")"
   [ -n "$info" ] || hosting::die "--object '${o}': kind ${k} is not one this lane deletes"
+  case "$k" in PersistentVolume|AzureFileShare)
+    hosting::die "--object '${o}': a ${k} is never named — it is deleted only as the storage of a PersistentVolumeClaim this plan deletes (name the claim)" ;; esac
   [ "$k" != Namespace ] \
     || hosting::die "--object '${o}': a Namespace is deleted only when a committed manifest names it (--manifest) — deleting a namespace deletes everything in it, and a typed name is one keystroke from a portal's"
   case "$info" in
@@ -186,6 +223,13 @@ while IFS='|' read -r k ns n src; do
   id="${k} ${ns:+${ns}/}${n:-<unnamed>}"
   info="$(kind_info "$k")"
   if [ -z "$info" ]; then problems="${problems}${id}: kind ${k:-?} is not one this lane deletes"$'\n'; continue; fi
+  case "$k" in PersistentVolume|AzureFileShare)
+    problems="${problems}${id}: a ${k} is deleted only as the storage of a PersistentVolumeClaim this plan deletes"$'\n'; continue ;; esac
+  # A claim is named by --object only, so its share's size acknowledgement (--share-bytes, checked against the
+  # --object list) can always name it: a manifest-borne claim with a share holding data could never be deleted.
+  if [ "$k" = PersistentVolumeClaim ] && [ "$src" != object ]; then
+    problems="${problems}${id}: a PersistentVolumeClaim is named by --object only, never by a manifest"$'\n'; continue
+  fi
   [[ "$n" =~ $DNS_NAME ]] || { problems="${problems}${id}: '${n}' is not a DNS name"$'\n'; continue; }
   case "$info" in
     *" namespaced "*)
@@ -199,6 +243,87 @@ if [ -n "$problems" ]; then
   printf '%s' "$problems" | while IFS= read -r p; do hosting::log "refused   ${p}"; done
   hosting::die "the plan names $(printf '%s' "$problems" | grep -c .) object(s) this lane does not delete (listed above). Nothing was sent to the API server."
 fi
+
+# ── a claim's storage: the volume it is bound to and the Azure Files share behind it (header) ────────
+# Read BEFORE the digest, because the digest binds them: the approval releases this volume and this share,
+# and a claim re-bound to anything else since the dry run composes a different plan and is refused.
+: > "$work/share-owner"   # <rg>/<account>|<share>|<namespace>/<claim>
+all_pvs_read=false
+read_all_pvs() {
+  $all_pvs_read && return 0
+  kubectl get persistentvolumes -o json > "$work/pvs.json" 2>"$work/err" \
+    || hosting::die "could not list the cluster's PersistentVolumes ($(head -1 "$work/err")) — which volume backs a claim of the plan, and who else reads its share, is UNKNOWN, so nothing was decided"
+  all_pvs_read=true
+}
+cp "$work/plan.tsv" "$work/plan.requested"
+while IFS='|' read -r k ns n _src; do
+  [ "$k" = PersistentVolumeClaim ] || continue
+  hosting::probe output kubectl -n "$ns" get persistentvolumeclaims "$n" --ignore-not-found -o json
+  case $? in
+    0) printf '%s\n' "$HOSTING_PROBE_OUT" > "$work/pvc.json"
+       phase="$(jq -r '.status.phase // ""' "$work/pvc.json")"; volume="$(jq -r '.spec.volumeName // ""' "$work/pvc.json")"
+       if [ -z "$volume" ]; then
+         [ "$phase" = Pending ] \
+           || hosting::die "claim ${ns}/${n} is ${phase:-in no phase} and names no volume — what storage it holds is UNKNOWN, so nothing was decided"
+         hosting::log "claim     ${ns}/${n} is Pending and bound to no volume — only the claim is deleted"
+         continue
+       fi
+       [ "$phase" = Bound ] \
+         || hosting::die "claim ${ns}/${n} is ${phase:-in no phase} (volume ${volume}) — only a Bound claim's volume can be verified as its own; nothing was decided" ;;
+    2) hosting::die "REFUSED, not absent: this identity may not read PersistentVolumeClaim ${ns}/${n} — whether it exists is UNKNOWN, so nothing was decided. Refused: ${HOSTING_PROBE_ERR}" ;;
+    *) [ -z "$HOSTING_PROBE_ERR" ] || hosting::die "could not read PersistentVolumeClaim ${ns}/${n}: ${HOSTING_PROBE_ERR} — whether it exists is UNKNOWN, so nothing was decided"
+       # The claim is gone (a re-run after a partial delete): the volume it left is the one whose claimRef
+       # still names it, so the re-run composes the same plan and finishes the volume and the share.
+       read_all_pvs
+       volume="$(jq -r --arg ns "$ns" --arg n "$n" '[.items[] | select(.spec.claimRef.namespace == $ns and .spec.claimRef.name == $n) | .metadata.name] | join(" ")' "$work/pvs.json")"
+       case "$volume" in
+         "") hosting::log "claim     ${ns}/${n} is absent and no PersistentVolume names it — nothing derived"; continue ;;
+         *" "*) hosting::die "claim ${ns}/${n} is absent and SEVERAL PersistentVolumes name it (${volume}) — which one was its storage is UNKNOWN, so nothing was decided" ;;
+       esac
+       hosting::log "claim     ${ns}/${n} is absent; PersistentVolume ${volume} still names it as its claim" ;;
+  esac
+  [[ "$volume" =~ $DNS_NAME ]] || hosting::die "claim ${ns}/${n} names volume '${volume}', which is not a DNS name"
+  hosting::probe output kubectl get persistentvolumes "$volume" --ignore-not-found -o json
+  case $? in
+    0) printf '%s\n' "$HOSTING_PROBE_OUT" > "$work/pv.json" ;;
+    2) hosting::die "REFUSED, not absent: this identity may not read PersistentVolume ${volume} — the claim's storage is UNKNOWN, so nothing was decided. Refused: ${HOSTING_PROBE_ERR}" ;;
+    *) hosting::die "claim ${ns}/${n} is bound to PersistentVolume ${volume}, which could not be read (${HOSTING_PROBE_ERR:-absent}) — its storage is UNKNOWN, so nothing was decided" ;;
+  esac
+  pv_ref="$(jq -r '"\(.spec.claimRef.namespace // "")/\(.spec.claimRef.name // "")"' "$work/pv.json")"
+  [ "$pv_ref" = "${ns}/${n}" ] \
+    || hosting::die "PersistentVolume ${volume} names claim ${pv_ref}, not ${ns}/${n} — refusing to delete a volume another claim owns"
+  pv_policy="$(jq -r '.spec.persistentVolumeReclaimPolicy // ""' "$work/pv.json")"
+  [ "$pv_policy" = Retain ] \
+    || hosting::die "PersistentVolume ${volume} (claim ${ns}/${n}) is reclaimPolicy ${pv_policy:-unset}, not Retain — its provisioner, not this lane, deletes its storage with the claim, so this lane does not; nothing was decided"
+  pv_driver="$(jq -r '.spec.csi.driver // ""' "$work/pv.json")"
+  [ "$pv_driver" = file.csi.azure.com ] \
+    || hosting::die "PersistentVolume ${volume} (claim ${ns}/${n}) is ${pv_driver:-not a CSI volume}, not Azure Files (file.csi.azure.com) — this lane can verify and delete only an Azure Files share; nothing was decided"
+  [ "$(jq -r '.metadata.labels["meshweaver.io/purpose"] // ""' "$work/pv.json")" != artifact-store ] \
+    || hosting::die "PersistentVolume ${volume} is a binding of the SHARED artifact store (meshweaver.io/purpose: artifact-store) — every portal reads that share; never deleted by this lane"
+  # The share: the explicit attributes first, then the volumeHandle, which the Azure Files CSI driver
+  # writes as <resourceGroup>#<storageAccount>#<shareName>#… (the same resolution as hosting-pv-purge).
+  handle="$(jq -r '.spec.csi.volumeHandle // ""' "$work/pv.json")"
+  IFS='#' read -r h_rg h_account h_share _ <<<"$handle"
+  account="$(jq -r '.spec.csi.volumeAttributes.storageAccount // ""' "$work/pv.json")"; [ -n "$account" ] || account="${h_account:-}"
+  share="$(jq -r '.spec.csi.volumeAttributes.shareName // ""' "$work/pv.json")";        [ -n "$share" ]   || share="${h_share:-}"
+  rg="$(jq -r '.spec.csi.volumeAttributes.resourceGroup // ""' "$work/pv.json")";        [ -n "$rg" ]      || rg="${h_rg:-}"
+  [[ "$rg" =~ ^[-A-Za-z0-9._()]{1,90}$ ]] && [[ "$account" =~ ^[a-z0-9]{3,24}$ ]] && [[ "$share" =~ ^[a-z0-9]([-a-z0-9]{1,61}[a-z0-9])?$ ]] \
+    || hosting::die "cannot resolve the Azure Files share behind PersistentVolume ${volume} (volumeHandle '${handle}': resource group '${rg}', account '${account}', share '${share}') — refusing to delete a volume whose share could not then be found"
+  read_all_pvs
+  readers="$(jq -r --arg pv "$volume" --arg a "$account" --arg s "$share" '
+    [ .items[] | select(.metadata.name != $pv)
+      | ((.spec.csi.volumeHandle // "") | split("#")) as $h
+      | select(((.spec.csi.volumeAttributes.storageAccount // $h[1] // "") == $a) and ((.spec.csi.volumeAttributes.shareName // $h[2] // "") == $s))
+      | "\(.metadata.name) (claim \(.spec.claimRef.namespace // "?")/\(.spec.claimRef.name // "?"))" ] | join(", ")' "$work/pvs.json")" \
+    || hosting::die "could not read the PersistentVolume listing for ${volume} — who else reads share ${share} is UNKNOWN, so nothing was decided"
+  [ -z "$readers" ] \
+    || hosting::die "share ${account}/${share} behind ${volume} is ALSO the storage of ${readers} — deleting it would delete their data; nothing was decided"
+  printf 'PersistentVolume||%s|derived\n' "$volume" >> "$work/plan.tsv"
+  printf 'AzureFileShare|%s/%s|%s|derived\n' "$rg" "$account" "$share" >> "$work/plan.tsv"
+  printf '%s/%s|%s|%s/%s\n' "$rg" "$account" "$share" "$ns" "$n" >> "$work/share-owner"
+  hosting::log "derived   PersistentVolume ${volume} — the storage of claim ${ns}/${n}, reclaimPolicy Retain: deleting the claim alone would leave it"
+  hosting::log "derived   AzureFileShare ${rg}/${account}/${share} — the Azure Files share behind ${volume}"
+done < "$work/plan.requested"
 
 # Canonical plan text → digest. Sorted, deduplicated, newline-terminated.
 cut -d'|' -f1-3 "$work/plan.tsv" | LC_ALL=C sort -u > "$work/canonical"
@@ -226,6 +351,7 @@ done < "$work/canonical" | LC_ALL=C sort -t'|' -k1,1n -k2,2 -k3,3 -k4,4 | cut -d
 # never "absent", or a refusal would let a check report a plan as already done.
 present_of() {
   local res ns_args=()
+  if [ "$1" = AzureFileShare ]; then share_present_of "$2" "$3" </dev/null; return; fi
   res="$(kind_info "$1" | cut -d' ' -f1)"
   [ -z "$2" ] || ns_args=(-n "$2")
   hosting::probe output kubectl "${ns_args[@]+"${ns_args[@]}"}" get "$res" "$3" --ignore-not-found -o name
@@ -237,14 +363,55 @@ present_of() {
   esac
 }
 
+# share_present_of <rg>/<account> <share>: the ARM read of the share WITH its usage statistics (kept in
+# $work/share-<share>.json for the size rule). 0 present, 1 absent (ARM says the share is not found); a
+# refusal or any other failure is UNKNOWN and dies, exactly like a refused kubectl read.
+share_present_of() {
+  local rg="${1%%/*}" account="${1#*/}"
+  hosting::probe output az storage share-rm show --resource-group "$rg" --storage-account "$account" --name "$2" --expand stats --output json
+  case $? in
+    0) printf '%s\n' "$HOSTING_PROBE_OUT" > "$work/share-$2.json"; return 0 ;;
+    2) hosting::die "REFUSED, not absent: this identity may not read Azure Files share ${account}/${2} — whether it exists is UNKNOWN, so nothing was decided. Refused: ${HOSTING_PROBE_ERR}" ;;
+    *) # ONLY the share-level answer is an absence. A not-found of the storage account or the resource group
+       # (ResourceNotFound, "… was not found") means the share was RESOLVED wrongly, which is UNKNOWN: reading
+       # it as absent would delete the claim and the volume while the real share survives unattributed.
+       case "$HOSTING_PROBE_ERR" in
+         *"(ShareNotFound)"*) return 1 ;;
+       esac
+       hosting::die "could not read Azure Files share ${account}/${2}: ${HOSTING_PROBE_ERR:-no answer} — whether it exists is UNKNOWN, so nothing was decided" ;;
+  esac
+}
+
 # ── the check (both modes): present or absent, and the server's own answer for each present object ───
 present=0
+share_bytes_total=0
 : > "$work/present"
 while IFS='|' read -r k ns n; do
   res="$(kind_info "$k" | cut -d' ' -f1)"
   ns_args=(); [ -z "$ns" ] || ns_args=(-n "$ns")
   if present_of "$k" "$ns" "$n"; then
     present=$((present+1)); printf '%s|%s|%s\n' "$k" "$ns" "$n" >> "$work/present"
+    if [ "$k" = AzureFileShare ]; then
+      # ARM has no server-side dry run; the question a share delete must answer is WHAT IT HOLDS.
+      bytes="$(jq -r '.shareUsageBytes // empty' "$work/share-${n}.json")"
+      [[ "$bytes" =~ ^[0-9]+$ ]] \
+        || hosting::die "Azure Files share ${ns#*/}/${n} reported no usage statistics (shareUsageBytes) — what its delete would destroy is UNKNOWN, so nothing was decided"
+      quota="$(jq -r '.shareQuota // "?"' "$work/share-${n}.json")"; modified="$(jq -r '.lastModifiedTime // "?"' "$work/share-${n}.json")"
+      owner="$(grep -F -- "${ns}|${n}|" "$work/share-owner" | head -1 | cut -d'|' -f3)"
+      hosting::log "present   AzureFileShare ${ns}/${n} — holds ${bytes} byte(s) (quota ${quota} GiB, last modified ${modified}), the storage of claim ${owner}"
+      share_bytes_total=$((share_bytes_total + bytes))
+      ack=""
+      for a in "${share_acks[@]+"${share_acks[@]}"}"; do [ "${a%%=*}" != "$owner" ] || ack="${a#*=}"; done
+      if [ -n "$ack" ] && [ "$ack" != "$bytes" ]; then
+        hosting::say deletion_share_bytes "$share_bytes_total"
+        hosting::die "the request names ${ack} byte(s) for the share of claim ${owner}, and it holds ${bytes} now — it is not the share that was read and approved. Nothing was deleted. Re-run the dry run and name the size it reports."
+      fi
+      if [ "$bytes" -gt 0 ] && [ -z "$ack" ]; then
+        hosting::say deletion_share_bytes "$share_bytes_total"
+        hosting::die "Azure Files share ${ns#*/}/${n} (claim ${owner}) HOLDS ${bytes} byte(s), and its delete is not undone by anything. A share that holds data is deleted only when the request names its size: add --share-bytes ${owner}=${bytes} (the request's clusterShareBytes) after deciding the data may go. Nothing was deleted."
+      fi
+      continue
+    fi
     if ! kubectl "${ns_args[@]+"${ns_args[@]}"}" delete "$res" "$n" --dry-run=server > "$work/out" 2>"$work/err"; then
       hosting::die "the API server would not admit deleting ${k} ${ns:+${ns}/}${n}: $(head -1 "$work/err"). Nothing was deleted."
     fi
@@ -268,6 +435,7 @@ while IFS='|' read -r k ns n; do
   fi
 done < "$work/ordered"
 hosting::say deletion_present "$present"
+[ ! -s "$work/share-owner" ] || hosting::say deletion_share_bytes "$share_bytes_total"
 
 # ── IN USE? Nothing a live workload still needs is deleted (memex stuck rolls, 2026-11-10) ───────────
 # 🚨 WHY. Present-or-absent is not the question a delete has to answer. deletemanifest-jobrunner-20261110
@@ -280,8 +448,11 @@ hosting::say deletion_present "$present"
 #                  an azureFile secretName, any volume source's secretRef — the kubelet needs it to MOUNT),
 #                  envFrom, env valueFrom.secretKeyRef, imagePullSecrets — the pod's own, and those of the
 #                  ServiceAccount it runs as (admission copies them into every NEW pod);
-#   * ConfigMap / PersistentVolumeClaim — a volume, envFrom, env valueFrom (computed, though this lane
-#                  deletes neither kind today: the check is total, so adding a kind cannot reopen it);
+#   * PersistentVolumeClaim — a volume in its namespace (a pod can mount only a claim of its own namespace);
+#   * AzureFileShare — an INLINE volume naming the share (azureFile.shareName, csi volumeAttributes
+#                  shareName), in any namespace: a pod can read a share without any claim at all;
+#   * ConfigMap — a volume, envFrom, env valueFrom (computed, though this lane deletes no ConfigMap
+#                  today: the check is total, so adding a kind cannot reopen it);
 #   * ServiceAccount — the identity a pod runs as (serviceAccountName; unset means `default`);
 #   * RoleBinding / ClusterRoleBinding — a subject that is a ServiceAccount some live workload runs as;
 #   * Role / ClusterRole — granted through such a binding;
@@ -321,6 +492,8 @@ if ! jq -rn --slurpfile w "$work/workloads.json" --slurpfile b "$work/bindings.j
         | (.secret.secretName // empty | ["Secret", $ns, ., $who, "mounts it as volume \($v)"]),
           (.configMap.name // empty | ["ConfigMap", $ns, ., $who, "mounts it as volume \($v)"]),
           (.persistentVolumeClaim.claimName // empty | ["PersistentVolumeClaim", $ns, ., $who, "mounts it as volume \($v)"]),
+          (.azureFile.shareName // empty | ["AzureFileShare", "*", ., $who, "mounts the share inline as volume \($v) (azureFile)"]),
+          (.csi.volumeAttributes.shareName? // empty | ["AzureFileShare", "*", ., $who, "mounts the share inline as volume \($v) (CSI)"]),
           (.csi.nodePublishSecretRef.name // empty | ["Secret", $ns, ., $who, "mounts volume \($v) with it (CSI nodePublishSecretRef)"]),
           (.azureFile.secretName // empty | ["Secret", $ns, ., $who, "mounts volume \($v) with it (azureFile secretName)"]),
           ([.[]? | objects | .secretRef.name? // empty][] | ["Secret", $ns, ., $who, "mounts volume \($v) with it (secretRef)"]),
@@ -346,14 +519,20 @@ if ! jq -rn --slurpfile w "$work/workloads.json" --slurpfile b "$work/bindings.j
         [$bind.roleRef.kind, (if $bind.roleRef.kind == "Role" then $bns else "" end), $bind.roleRef.name, $who,
          "is granted it through \($bind.kind) \(if $bns == "" then "" else "\($bns)/" end)\($bind.metadata.name) to ServiceAccount \($sns)/\($san), which it runs as"] ] as $granted
   | ($plan | split("\n") | map(select(length > 0))) as $wanted
-  | ($direct + $granted + $sapull)[] | select((.[0:3] | join("|")) as $id | $wanted | index($id))
+  | ($direct + $granted + $sapull)[] | select(.[0] == "AzureFileShare" or ((.[0:3] | join("|")) as $id | $wanted | index($id)))
   | "\(.[0])|\(.[1])|\(.[2])|\(.[3]) \(.[4])"' > "$work/refs" 2>"$work/err"; then
   hosting::die "could not compute which workloads reference the plan's objects: $(head -1 "$work/err") — UNKNOWN, so nothing was decided"
 fi
 LC_ALL=C sort -u "$work/refs" -o "$work/refs"
 in_use=0
 while IFS='|' read -r k ns n; do
-  grep -F -- "${k}|${ns}|${n}|" "$work/refs" > "$work/these" || true
+  if [ "$k" = AzureFileShare ]; then
+    # An inline volume names the share but not its account: matched by the share's name (a provisioned
+    # share is named after its volume, pvc-<uid>, so the name alone is specific).
+    grep -F -- "AzureFileShare|*|${n}|" "$work/refs" > "$work/these" || true
+  else
+    grep -F -- "${k}|${ns}|${n}|" "$work/refs" > "$work/these" || true
+  fi
   [ -s "$work/these" ] || continue
   if grep -q -x -F -- "${k}|${ns}|${n}" "$work/present"; then
     in_use=$((in_use+1))
@@ -379,6 +558,16 @@ fi
 # ── the delete, in order ─────────────────────────────────────────────────────────────────────────────
 hosting::step "Delete the ${present} present object(s) of plan sha256:${digest}"
 while IFS='|' read -r k ns n; do
+  if [ "$k" = AzureFileShare ]; then
+    # Last, after its claim and its volume are gone (the order of the plan): the share is deleted with the
+    # az session the lane holds — the operator identity's share-delete grant on the storage account.
+    if ! az storage share-rm delete --resource-group "${ns%%/*}" --storage-account "${ns#*/}" --name "$n" --yes --output none \
+         < /dev/null > "$work/out" 2>"$work/err"; then
+      hosting::die "deleting Azure Files share ${ns}/${n} failed: $(head -1 "$work/err"). Its claim and volume are gone; the share is not. Fix the cause and re-request — the plan's digest is unchanged, and an absent object is skipped."
+    fi
+    hosting::log "deleted   AzureFileShare ${ns}/${n}"
+    continue
+  fi
   res="$(kind_info "$k" | cut -d' ' -f1)"
   ns_args=(); [ -z "$ns" ] || ns_args=(-n "$ns")
   # --wait: a namespace (and anything with a finalizer) is gone only once its finalizers have run; the

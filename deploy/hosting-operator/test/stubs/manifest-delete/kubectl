@@ -14,6 +14,8 @@
 #                      unset → an empty List
 #   MW_MD_SERVICEACCOUNTS  a JSON file: the cluster's ServiceAccounts (`get serviceaccounts --all-namespaces -o json`);
 #                      unset → an empty List
+#   MW_MD_OBJECTS      a directory of `<res>.<ns|->.<name>.json` files: what `get <res> <name> -o json` answers for a
+#                      LIVE object (a claim, a volume); `get persistentvolumes -o json` lists every live volume's file
 #
 #   kubectl create --dry-run=client -f <file> -o json   → <file>.json
 #   kubectl [-n <ns>] get <res> <name> --ignore-not-found -o name → "<res>/<name>" when live, nothing otherwise
@@ -50,11 +52,26 @@ case "$verb" in
       esac
       exit 0
     fi
+    if [ "$res" = persistentvolumes ] && [ "${1:-}" = "-o" ] && [ "${2:-}" = json ]; then   # every live volume, as a List
+      printf '{"kind":"List","items":['; sep=""
+      while read -r r n nm || [ -n "${r:-}" ]; do
+        [ "$r" = persistentvolumes ] || continue
+        printf '%s' "$sep"; cat "${MW_MD_OBJECTS:?}/persistentvolumes.-.${nm}.json"; sep=","
+      done < "$state/live"
+      printf ']}\n'; exit 0
+    fi
     if [ "${1:-}" = "-o" ]; then   # a list of every <res> in the namespace
       while read -r r n name || [ -n "${r:-}" ]; do [ "$r" = "$res" ] && [ "$n" = "$ns" ] && echo "${res%%.*}/${name}"; done < "$state/live"
       exit 0
     fi
     name="$1"
+    case "$*" in
+      *"-o json"*)   # one live object as JSON (a claim, a volume), nothing when it is not live
+        while read -r r n nm || [ -n "${r:-}" ]; do
+          [ "$r" = "$res" ] && [ "$n" = "$ns" ] && [ "$nm" = "$name" ] && cat "${MW_MD_OBJECTS:?}/${res}.${ns}.${name}.json"
+        done < "$state/live"
+        exit 0 ;;
+    esac
     while read -r r n nm || [ -n "${r:-}" ]; do [ "$r" = "$res" ] && [ "$n" = "$ns" ] && [ "$nm" = "$name" ] && echo "${res%%.*}/${name}"; done < "$state/live"
     exit 0 ;;
   delete)

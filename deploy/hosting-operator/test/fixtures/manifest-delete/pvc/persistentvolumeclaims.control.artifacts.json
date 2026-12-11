@@ -1,0 +1,1 @@
+{"kind":"PersistentVolumeClaim","metadata":{"namespace":"control","name":"artifacts"},"spec":{"volumeName":"pvc-5555","storageClassName":"azurefile-memex"},"status":{"phase":"Bound"}}
