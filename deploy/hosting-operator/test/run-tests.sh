@@ -4015,6 +4015,7 @@ md "$_md_pvc_live" MW_MD_OBJECTS="$MD_PVC" -- check --manifest demo/claimfile.ya
   && ok "a claim is named by --object only (its share-size acknowledgement must be able to name it), never by a manifest" || bad "manifest claim" "rc ${_md_rc}; ${_md_out}"
 refuses_hard "a PersistentVolume is never named — only derived from its claim" "is never named" hosting-manifest-delete check --object PersistentVolume/pvc-1111
 refuses_hard "--share-bytes must name a claim the plan deletes" "which no --object PersistentVolumeClaim/control/other of this plan deletes" hosting-manifest-delete check --object PersistentVolumeClaim/control/build-cache --share-bytes control/other=0
+refuses_hard "--share-bytes names each claim once" "more than once" hosting-manifest-delete check --object PersistentVolumeClaim/control/build-cache --share-bytes control/build-cache=1 --share-bytes control/build-cache=2
 refuses_hard "--share-bytes is <namespace>/<claim>=<bytes>" "is not <namespace>/<claim>=<bytes>" hosting-manifest-delete check --object PersistentVolumeClaim/control/build-cache --share-bytes 'control/build-cache=1;id'
 rm -rf "$_md_root"
 unset _md_pvc_live _md_pvc_digest MD_PVC _md_out _md_rc _md_log _md_live _md_root _md_digest _md_canon _md_live_all _md_order _md_kept _md_state
