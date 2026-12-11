@@ -21,8 +21,11 @@ The rules the reconcile keeps:
   * --check never writes. Every line says what --apply WOULD do for it.
   * --apply never deletes and never removes: an assignment, a group member or an object the spec does not
     name is reported ("kept") and left alone. Assignments are written as the UNION of live and declared.
-  * An object marked "hold" is reported as drift and never written, not even by --apply: the owner's go
-    lifts the hold in the spec (a reviewed change), not a flag on the command line.
+  * An object marked "hold" is reported (HELD, counted apart from drift) and never written, not even by --apply:
+    the owner's go lifts the hold in the spec (a reviewed change), not a flag on the command line. A hold is a
+    DECLARED, owner-acknowledged divergence, so it never fails the exit code by itself — like AWAITING, it waits on
+    a person. Otherwise a standing hold kept the daily check red for weeks, and a red that never changes hides
+    the real drift that arrives behind it. The calling lane raises a warning for every HELD line.
   * A secret is never printed: the token is used, never echoed; ids are shortened to 8 characters.
   * The enrollment program's token is uploaded by a PERSON (Intune's public key → Apple Business Manager, the server
     token back to Intune — two portals, renewed yearly). Until a token of the declared name exists, its lines read
@@ -32,7 +35,7 @@ The rules the reconcile keeps:
     syncDevice, one line per Mac): the Intune agent otherwise re-runs a CACHED script until its next full sync,
     up to 8 hours later (measured 2026-11-12). Needs DeviceManagementManagedDevices.PrivilegedOperations.All.
 
-Exit codes: 0 in sync (PENDING lines allowed) · 2 drift (check) or drift left after apply (held) · 1 error.
+Exit codes: 0 in sync (PENDING, AWAITING and HELD lines allowed) · 2 drift (check) · 1 error.
 Python standard library only.
 """
 
@@ -1518,7 +1521,8 @@ class Reconcile:
         self.out(f"── {mode}: drift {self.drift}, held {self.held}, pending {self.pending}, errors {self.errors}")
         if self.errors:
             return 1
-        return 2 if (self.drift or self.held) else 0
+        # a HELD object is the spec's own declared divergence: reported, never a failure by itself
+        return 2 if self.drift else 0
 
 
 # ── self-test: an in-memory Graph ───────────────────────────────────────────────────────────────────────────
@@ -1739,6 +1743,8 @@ def self_test():
     st = tenant()
     rc, lines, g = run(st, False)
     expect("check on a fresh tenant reports drift, exit 2, and writes nothing", rc == 2 and not g.writes, lines)
+    expect("a HELD object beside real drift: the drift still fails the check (the hold never masks it)",
+           rc == 2 and any(ln.startswith("HELD") for ln in lines) and any(ln.startswith("DRIFT") for ln in lines), lines)
     expect("an absent script / profile is reported with what apply would do",
            any(ln.startswith("DRIFT") and "script bootstrap" in ln and "POST" in ln for ln in lines)
            and any(ln.startswith("DRIFT") and "profile memexLocal" in ln for ln in lines), lines)
@@ -1758,7 +1764,7 @@ def self_test():
     expect("the declared update-policy value is rewritten in the live tree (PUT)",
            flatten_settings(st["policies"]["33333333-3333-4333-8333-333333333333"]["settings"]).get("enforcement_targetosversion") == "27.2", lines)
     expect("a HELD exclusion is reported and never written", any(ln.startswith("HELD") and "compliance basic" in ln and "exclude studios" in ln for ln in lines)
-           and not any("deviceCompliancePolicies" in w[1] for w in g.writes) and rc == 2, lines)
+           and not any("deviceCompliancePolicies" in w[1] for w in g.writes) and rc == 0, lines)
 
     syncs = [w for w in g.writes if w[1].endswith("/syncDevice")]
     expect("device sync: an apply that changed delivered objects asks every Mac they reach to sync, ONE call each, no body",
@@ -1834,8 +1840,8 @@ def self_test():
            seen.get("method") == "POST" and seen.get("data") == b"" and seen["headers"].get("content-length") == "0"
            and seen["headers"].get("content-type") != "application/json", [repr(seen)])
     rc, lines, g = run(st, False)
-    expect("no-op: a reconciled tenant checks clean apart from the held policy (writes nothing)",
-           rc == 2 and not g.writes and sum(ln.startswith("DRIFT") for ln in lines) == 0 and sum(ln.startswith("HELD") for ln in lines) == 1, lines)
+    expect("no-op: a reconciled tenant whose only divergence is the HELD policy checks GREEN (exit 0, one HELD line, nothing written)",
+           rc == 0 and not g.writes and sum(ln.startswith("DRIFT") for ln in lines) == 0 and sum(ln.startswith("HELD") for ln in lines) == 1, lines)
     expect("an undeclared group member is reported and kept", any(ln.startswith("INFO") and "hand-added" in ln and "kept" in ln for ln in lines), lines)
     no_hold = copy.deepcopy(spec)
     no_hold["compliancePolicies"][0].pop("hold")
