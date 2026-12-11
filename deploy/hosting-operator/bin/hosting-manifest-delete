@@ -110,6 +110,8 @@ for a in "${share_acks[@]+"${share_acks[@]}"}"; do
     || hosting::die "--share-bytes '${a}' is not <namespace>/<claim>=<bytes> (the claim whose share holds that many bytes, as the dry run reported it)"
   case " ${objects[*]-} " in *" PersistentVolumeClaim/${a%%=*} "*) ;; *)
     hosting::die "--share-bytes '${a}' names claim ${a%%=*}, which no --object PersistentVolumeClaim/${a%%=*} of this plan deletes" ;; esac
+  dup=0; for b in "${share_acks[@]}"; do [ "${b%%=*}" != "${a%%=*}" ] || dup=$((dup+1)); done
+  [ "$dup" -eq 1 ] || hosting::die "--share-bytes names claim ${a%%=*} more than once — one acknowledged size per share"
 done
 [ "$mode" = check ] || [ -n "$sha" ] \
   || hosting::die "delete needs --sha256: the approval binds the plan's digest, and a delete that names none would delete whatever the checkout's manifest names today"
