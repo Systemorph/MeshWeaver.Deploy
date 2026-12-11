@@ -1,0 +1,1 @@
+{"kind":"PersistentVolume","metadata":{"name":"pvc-3333"},"spec":{"persistentVolumeReclaimPolicy":"Delete","claimRef":{"namespace":"control","name":"deleting"},"csi":{"driver":"file.csi.azure.com","volumeHandle":"MC_rg_cluster#acct0123456789#pvc-3333###control","volumeAttributes":{"csi.storage.k8s.io/pvc/name":"deleting"}}},"status":{"phase":"Bound"}}

@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# A stand-in `az` for hosting-manifest-delete: the Azure Files shares behind a claim's volume. A share is a
+# `azurefileshares <resourceGroup>/<account> <share>` line in the same live-state file the kubectl stub keeps, so
+# the plan's read-back sees a delete take effect. Every call is logged to kubectl.log too, prefixed `az`.
+#
+#   MW_MD_SHARE_BYTES  the shareUsageBytes a present share reports (default 0)
+#   MW_MD_REFUSE_AZ    set → every share read answers an ARM AuthorizationFailed
+#   MW_MD_STUCK_SHARE  a share whose delete reports success but leaves it in place
+#
+#   az storage share-rm show --resource-group <rg> --storage-account <a> --name <s> --expand stats --output json
+#   az storage share-rm delete --resource-group <rg> --storage-account <a> --name <s> --yes --output none
+set -uo pipefail
+state="${HOSTING_MD_STATE:?the az stub needs HOSTING_MD_STATE}"
+printf 'az %s\n' "$*" >> "$state/kubectl.log"
+touch "$state/live"
+[ "${1:-} ${2:-}" = "storage share-rm" ] || { echo "az stub: unexpected invocation: $*" >&2; exit 1; }
+verb="${3:-}"; shift 3
+rg="" account="" name=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --resource-group) rg="$2"; shift 2 ;;
+    --storage-account) account="$2"; shift 2 ;;
+    --name) name="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+line="azurefileshares ${rg}/${account} ${name}"
+live() { grep -q -x -F "$line" "$state/live"; }
+case "$verb" in
+  show)
+    if [ -n "${MW_MD_REFUSE_AZ:-}" ]; then
+      echo "ERROR: (AuthorizationFailed) The client 'x' does not have authorization to perform action 'Microsoft.Storage/storageAccounts/fileServices/shares/read'" >&2; exit 1
+    fi
+    live || { echo "ERROR: (ShareNotFound) The specified share does not exist." >&2; exit 3; }
+    printf '{"name":"%s","shareQuota":100,"shareUsageBytes":%s,"lastModifiedTime":"2026-10-26T15:08:14Z"}\n' "$name" "${MW_MD_SHARE_BYTES:-0}" ;;
+  delete)
+    live || { echo "ERROR: (ShareNotFound) The specified share does not exist." >&2; exit 3; }
+    [ "$name" = "${MW_MD_STUCK_SHARE:-}" ] && exit 0
+    grep -v -x -F "$line" "$state/live" > "$state/live.next" || true
+    mv "$state/live.next" "$state/live" ;;
+  *) echo "az stub: unexpected verb: ${verb}" >&2; exit 1 ;;
+esac

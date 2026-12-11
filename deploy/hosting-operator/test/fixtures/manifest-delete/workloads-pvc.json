@@ -1,0 +1,3 @@
+{"kind":"List","items":[
+ {"kind":"Deployment","metadata":{"namespace":"control","name":"build-host"},"spec":{"template":{"spec":{"volumes":[{"name":"cache","persistentVolumeClaim":{"claimName":"build-cache"}}],"containers":[{"name":"c"}]}}}}
+]}
