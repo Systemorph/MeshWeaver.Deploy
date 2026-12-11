@@ -149,7 +149,7 @@ DECLARED spec reconciled by `intune-reconcile.py` (Python standard library only)
 
 | Command | What it does |
 |---|---|
-| `--check --spec <f>` | Read-only. One line per object: `OK`, `DRIFT`, `HELD`, `PENDING`, `AWAITING`, `INFO` or `ERROR`, and every non-OK line says what `--apply` WOULD do. Exit 0 in sync (PENDING allowed), 2 drift, 1 error |
+| `--check --spec <f>` | Read-only. One line per object: `OK`, `DRIFT`, `HELD`, `PENDING`, `AWAITING`, `INFO` or `ERROR`, and every non-OK line says what `--apply` WOULD do. Exit 0 in sync (PENDING, AWAITING and HELD allowed — a hold is the spec's own declared divergence and waits on a person; the drift lane raises a warning per HELD line), 2 drift, 1 error |
 | `--apply --spec <f>` | Creates and patches to match. **Never deletes**: an assignment, group member or object the spec does not name is reported as kept. Assignments are written as the union of live and declared; the only target ever dropped is one the spec lists under `assign.remove`. An object with `hold` is never written |
 | `--validate --spec <f>` | The spec's shape, no Graph call (CI) |
 | `--self-test` | Against an in-memory Graph: create, no-op, drift, exclusion assignment, declared removal, held objects, device membership, a pinned source that does not match its sha256 |
@@ -283,7 +283,9 @@ The fix, declared and **held** (it changes the tenant-wide policy, so it waits f
    change nothing; for a macOS-only policy the all-devices target already covers every enrolled Mac;
 2. a Studios compliance policy without a password rule (`storageRequireEncryption`, Gatekeeper), assigned to the
    Studios, so they keep a compliance verdict.
-Lifting the hold is a reviewed change to the spec (delete `hold`), never a command-line flag.
+Lifting the hold is a reviewed change to the spec (delete `hold`), never a command-line flag. Until then the object reads `HELD` in every `--check` — a warning on the drift lane, never its red: a
+hold that failed the exit code kept a standing daily check red for weeks, and a red that never changes hides
+the real drift behind it.
 
 ### Mac admins through an Entra group (Platform SSO)
 

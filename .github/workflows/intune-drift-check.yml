@@ -105,5 +105,11 @@ jobs:
           rc=${PIPESTATUS[0]}
           set -e
           rm -f "$tok"
-          { echo "### Intune drift check (exit $rc: 0 in sync · 2 drift · 1 error)"; echo; echo '```'; grep -Ev '^(OK|INFO) ' "$RUNNER_TEMP/drift.txt" || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### Intune drift check (exit $rc: 0 in sync, HELD/PENDING/AWAITING allowed · 2 drift · 1 error)"; echo; echo '```'; grep -Ev '^(OK|INFO) ' "$RUNNER_TEMP/drift.txt" || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # A HELD object is the spec's own declared divergence (the owner lifts it in a reviewed spec change): it
+          # never fails the check, and it is never silent either — one warning counts them on the run's page.
+          held=$(grep -c '^HELD ' "$RUNNER_TEMP/drift.txt" || true)
+          if [ "${held:-0}" -gt 0 ]; then
+            echo "::warning title=Intune drift check::${held} object(s) HELD by the spec: declared, deliberately not applied until the hold is lifted in a reviewed spec change. See the step summary."
+          fi
           exit "$rc"
