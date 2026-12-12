@@ -38,6 +38,12 @@ jobs:
       - uses: actions/checkout@v7
       - name: acr-data-plane.py can fail (self-test, incl. the byte-for-byte retag)
         run: python3 .github/scripts/acr-data-plane.py --self-test
+      - name: check-mirror-admission.py can fail (self-test)
+        run: python3 .github/scripts/check-mirror-admission.py --self-test
+      # The fleet registry is lease-governed: every step that mirrors to it hands the step the secret its
+      # publish admission signs with, or the write is refused on main after the merge (Deploy#640).
+      - name: Every fleet-registry mirror step carries the admission secret
+        run: python3 .github/scripts/check-mirror-admission.py
       - name: Every service-image lane signs in tenant-level and never asks ARM
         run: |
           set -euo pipefail
