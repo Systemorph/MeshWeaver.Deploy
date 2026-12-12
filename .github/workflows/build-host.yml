@@ -679,6 +679,11 @@ jobs:
         env:
           VERSION: ${{ needs.preflight.outputs.set_version }}
           RUNNER_REV: ${{ needs.preflight.outputs.runner_rev }}
+          # cr.meshweaver.cloud is lease-governed: the platform's registry-publish-admission.sh signs its
+          # admit/complete calls to control with this secret and refuses the write without it (Deploy#640:
+          # every build-latest run from 2026-12-10 failed here). check-mirror-admission.py holds every
+          # mirror step to it.
+          CONTROL_WEBHOOK_SECRET: ${{ secrets.CONTROL_WEBHOOK_SECRET }}
         run: |
           set -euo pipefail
           for tag in "$VERSION-r$RUNNER_REV" "$VERSION"; do
