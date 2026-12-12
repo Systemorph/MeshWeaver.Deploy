@@ -118,6 +118,10 @@ jobs:
           [ "$kinds" = "kind: Deployment kind: NetworkPolicy kind: Service " ] \
             || { echo "::error::enabled chart rendered [$kinds]"; exit 1; }
           printf '%s\n' "$on" | grep -q '^  egress: \[\]' || { echo "::error::the NetworkPolicy does not deny egress"; exit 1; }
+          # Service links off: the chart's own Service `ocr` would otherwise inject OCR_PORT=tcp://<ip>:8080
+          # into the pod, which server.py reads as its port and crashes on (Memex#1324).
+          printf '%s\n' "$on" | grep -q '^      enableServiceLinks: false$' \
+            || { echo "::error::the Deployment does not set enableServiceLinks: false — the Service 'ocr' injects OCR_PORT=tcp://… and the server cannot start"; exit 1; }
           if helm template ocr deploy/ocr/helm --set enabled=true --set image.repository=$ACR/ocr >/dev/null 2>&1; then
             echo "::error::enabled without image.tag rendered — the immutable-tag refusal is gone"; exit 1
           fi
@@ -128,7 +132,7 @@ jobs:
               echo "::error::enabled with the moving tag '$moving' rendered — the immutable-tag refusal is gone"; exit 1
             fi
           done
-          echo "chart: nothing by default; enabled → $kinds; egress denied; no tag or a moving tag → refused"
+          echo "chart: nothing by default; enabled → $kinds; egress denied; no service links; no tag or a moving tag → refused"
 
   # main (push or dispatch): build the same way, push both tags, read them back.
   publish:

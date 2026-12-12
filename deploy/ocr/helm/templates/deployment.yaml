@@ -32,6 +32,12 @@ spec:
     spec:
       # The service calls nothing — not even the API server — so it carries no token.
       automountServiceAccountToken: false
+      # 🚨 No service-link environment. With links on, the kubelet injects `<SERVICE>_PORT` for every
+      # Service in the namespace — and this chart's own Service is called `ocr`, so the container got
+      # OCR_PORT=tcp://<cluster ip>:8080, which server.py reads as its listening port and died on
+      # (int() of a URL) before it ever bound: CrashLoopBackOff, the startup probe never passed and the
+      # first install on an instance timed out and rolled back (Memex#1324). Nothing here needs a link.
+      enableServiceLinks: false
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
