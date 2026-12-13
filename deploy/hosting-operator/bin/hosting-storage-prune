@@ -59,6 +59,16 @@ WALKER_IMAGE="${HOSTING_STORAGE_WALKER_IMAGE:-mcr.microsoft.com/azurelinux/busyb
 # Walking a full 128 GiB share of ~900 identity directories took ~7 minutes (2026-10-19); the budget
 # is three times that and still inside the operations lane's 45-minute hard cut.
 JOB_DEADLINE="${HOSTING_STORAGE_DEADLINE:-1800}"
+# ⏱️ The WALK's own budget sits inside that deadline, so the walker — not the Job controller — is what
+# stops a walk that cannot finish: it reports every tree it had no time for as `unreadable … budget`
+# (an INCOMPLETE report, named per tree) and still reaches `done`. A pod the deadline kills takes its
+# log with it, and the run then knows nothing. Measured: a shared artifact store of ~189 GiB on an SMB
+# share (build-host trees, NuGet seeds, module leaves) never finished its first `du -sk` in 1800 s, on
+# four scheduled runs in a row, each failing with an empty "Last lines". The margin covers the pod's
+# start and the tail of the walk; the per-read cap keeps one huge tree from spending every other
+# entry's share (default: a quarter of the budget).
+WALK_MARGIN="${HOSTING_STORAGE_WALK_MARGIN:-120}"
+READ_CAP="${HOSTING_STORAGE_READ_CAP:-}"
 # The retention contract's minimum age (ReleasedArtifactRetention: 30 days, never shorter).
 MIN_AGE_DAYS="${HOSTING_STORAGE_MIN_AGE_DAYS:-30}"
 # The encoded report must fit the operations lane's log tail (ActionsExecutor.TailBytes = 24 KB,
@@ -82,9 +92,13 @@ done
 hosting::need_flag namespace "$namespace"
 hosting::safe_name namespace "$namespace"
 [ -z "$named_claim" ] || hosting::safe_name claim "$named_claim"
-for n in "$JOB_DEADLINE" "$MIN_AGE_DAYS" "$FACT_BUDGET" "$interval" "$grace"; do
+for n in "$JOB_DEADLINE" "$MIN_AGE_DAYS" "$FACT_BUDGET" "$interval" "$grace" "$WALK_MARGIN" ${READ_CAP:+"$READ_CAP"}; do
   [[ "$n" =~ ^[0-9]+$ ]] || hosting::die "a numeric setting ('${n}') is not a whole number — refusing"
 done
+WALK_BUDGET=$(( JOB_DEADLINE - WALK_MARGIN ))
+[ "$WALK_BUDGET" -ge 60 ] \
+  || hosting::die "the walk budget (deadline ${JOB_DEADLINE}s minus margin ${WALK_MARGIN}s) is under 60 s — refusing to start a walk that cannot read anything"
+[ -n "$READ_CAP" ] || READ_CAP=$(( WALK_BUDGET / 4 ))
 [ "$MIN_AGE_DAYS" -ge 30 ] \
   || hosting::die "the minimum age is ${MIN_AGE_DAYS} days — the retention contract never lets it below 30 (ReleasedArtifactRetention); refusing"
 [[ "$WALKER_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9./_:@-]*$ ]] || hosting::die "walker image '${WALKER_IMAGE}' is not a plain image reference — refusing"
@@ -159,7 +173,8 @@ job="mw-storage-prune-$(date -u +%Y%m%d%H%M%S)"
 manifest="$(jq -n \
   --arg ns "$namespace" --arg job "$job" --arg image "$WALKER_IMAGE" --arg claim "$claim" \
   --arg script "$pod_script" --arg mode "$mode" --arg shadowed "$dumps_shadowed" \
-  --argjson ro "$readonly_mount" --argjson deadline "$JOB_DEADLINE" '
+  --argjson ro "$readonly_mount" --argjson deadline "$JOB_DEADLINE" \
+  --arg budget "$WALK_BUDGET" --arg readCap "$READ_CAP" '
   { apiVersion: "batch/v1", kind: "Job",
     metadata: { name: $job, namespace: $ns,
                 labels: { "app.kubernetes.io/managed-by": "hosting-operator", "meshweaver.io/purpose": "storage-prune" } },
@@ -168,7 +183,8 @@ manifest="$(jq -n \
         spec: { restartPolicy: "Never", automountServiceAccountToken: false,
           securityContext: { runAsNonRoot: true, runAsUser: 1654, runAsGroup: 1654 },
           containers: [ { name: "walk", image: $image, command: ["/bin/sh", "-c", $script],
-            env: [ {name: "MW_MODE", value: $mode}, {name: "MW_DUMPS_SHADOWED", value: $shadowed} ],
+            env: [ {name: "MW_MODE", value: $mode}, {name: "MW_DUMPS_SHADOWED", value: $shadowed},
+                   {name: "MW_BUDGET", value: $budget}, {name: "MW_READ_CAP", value: $readCap} ],
             resources: { requests: { cpu: "100m", memory: "64Mi" }, limits: { memory: "256Mi" } },
             securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: false, capabilities: { drop: ["ALL"] } },
             volumeMounts: [ { name: "data", mountPath: "/store", readOnly: $ro } ] } ],
@@ -186,9 +202,9 @@ trap 'hosting::on_exit; cleanup' EXIT
 hosting::do kubectl -n "$namespace" create -f - <<< "$manifest" >&2 \
   || hosting::die "could not create the walk Job ${job} in ${namespace}"
 created=1
-hosting::log "job       ${job} (deadline ${JOB_DEADLINE}s)"
+hosting::log "job       ${job} (deadline ${JOB_DEADLINE}s; walk budget ${WALK_BUDGET}s, at most ${READ_CAP}s per size read)"
 
-job_state=""
+job_state="" job_reason=""
 read_job_state() {
   hosting::probe any kubectl -n "$namespace" get job "$job" -o json
   case $? in
@@ -199,6 +215,53 @@ read_job_state() {
     if (.status.succeeded // 0) >= 1 then "succeeded"
     elif ((.status.conditions // []) | any(.type == "Failed" and .status == "True")) then "failed"
     else "active" end')"
+  job_reason="$(printf '%s' "$HOSTING_PROBE_OUT" | jq -r '[(.status.conditions // [])[] | select(.type == "Failed" and .status == "True") | .reason // empty] | first // ""')"
+}
+
+# 🔎 WHAT THE POD DID, observed WHILE it lives. A Job that fails on its activeDeadlineSeconds has its
+# pod DELETED by the Job controller, and its log goes with it — so a failure read only afterwards
+# cannot tell "the pod never started" from "the walk ran out of time" (the old message said both, with
+# "or", and an empty "Last lines"). Each poll records whether the pod's container ever ran, why it is
+# waiting if it is not, how it ended, and the walker's last lines — so the verdict names ONE cause.
+pod_name="" pod_started=0 pod_waiting="" pod_unscheduled="" pod_exit="" last_tail=""
+observe_pod() {
+  local facts
+  hosting::probe any kubectl -n "$namespace" get pods -l "job-name=${job}" -o json
+  case $? in
+    2) hosting::die_refused "the pods of job/${job} in ${namespace}" ;;
+    1) return 0 ;;
+  esac
+  facts="$(printf '%s' "$HOSTING_PROBE_OUT" | jq -r '
+    (.items // []) | sort_by(.metadata.creationTimestamp) | last // empty
+    | [ .metadata.name,
+        (if ((.status.containerStatuses // []) | any((.state.running != null) or (.state.terminated != null) or (.lastState.terminated != null))) then "1" else "0" end),
+        ([(.status.containerStatuses // [])[] | .state.waiting // empty | "\(.reason // "")\(if .message then ": " + .message else "" end)"] | first // ""),
+        ([(.status.conditions // [])[] | select(.type == "PodScheduled" and .status == "False") | "\(.reason // "Unschedulable"): \(.message // "")"] | first // ""),
+        ([(.status.containerStatuses // [])[] | .state.terminated // empty | "exit code \(.exitCode)\(if .reason then " (" + .reason + ")" else "" end)"] | first // "") ]
+    | map(gsub("[\t\n\u001f]"; " ")) | join("\u001f")')" || return 0
+  [ -n "$facts" ] || return 0
+  # A unit separator, not a tab: tab is IFS WHITESPACE, so `read` would collapse the empty fields
+  # between two tabs and shift an exit code into the waiting reason.
+  local name started waiting unscheduled exited
+  IFS=$'\x1f' read -r name started waiting unscheduled exited <<< "$facts"
+  pod_name="$name"
+  [ "$started" = 1 ] && pod_started=1
+  [ -z "$waiting" ] || pod_waiting="$waiting"
+  [ -z "$unscheduled" ] || pod_unscheduled="$unscheduled"
+  [ -z "$exited" ] || pod_exit="$exited"
+  if [ "$pod_started" = 1 ]; then
+    if hosting::probe any kubectl -n "$namespace" logs "job/${job}" --tail=5 && [ -n "$HOSTING_PROBE_OUT" ]; then
+      last_tail="$HOSTING_PROBE_OUT"
+    fi
+  fi
+}
+
+# The last Warning event of the walk pod — what the kubelet or scheduler said about a pod that never
+# ran (FailedScheduling, FailedMount, FailedAttachVolume / Multi-Attach). Events outlive the pod by an hour.
+pod_event() {
+  [ -n "$pod_name" ] || return 0
+  hosting::probe any kubectl -n "$namespace" get events --field-selector "involvedObject.name=${pod_name}" -o json || return 0
+  printf '%s' "$HOSTING_PROBE_OUT" | jq -r '[(.items // [])[] | select(.type == "Warning")] | sort_by(.lastTimestamp // .eventTime // "") | last // empty | "\(.reason): \(.message)" | gsub("[\t\n]"; " ")' 2>/dev/null || true
 }
 
 pod_log=""
@@ -214,6 +277,7 @@ read_log() {
 limit=$(( JOB_DEADLINE + grace )) waited=0
 while :; do
   read_job_state
+  observe_pod
   case "$job_state" in
     succeeded|failed) break ;;
     absent) hosting::die "the walk Job ${job} disappeared while it was being waited on — nothing was measured" ;;
@@ -227,8 +291,24 @@ read_log
 
 refused="$(printf '%s\n' "$pod_log" | sed -n 's/^@@MW-STORE refused	//p' | head -1)"
 [ -z "$refused" ] || hosting::die "the data volume of ${namespace} answered: ${refused}"
-[ "$job_state" = "succeeded" ] \
-  || hosting::die "the walk Job ${job} FAILED (deadline ${JOB_DEADLINE}s, or the pod could not start — a claim that cannot attach on another node). Last lines: $(printf '%s\n' "$pod_log" | tail -5 | tr '\n' ' ')"
+if [ "$job_state" != "succeeded" ]; then
+  # The final log first; once the Job controller deleted the pod it is gone, and what was seen while
+  # the pod lived is the evidence.
+  tail_lines="$(printf '%s\n' "$pod_log" | grep -v '^$' | tail -5 | tr '\n' ' ')"
+  [ -n "$tail_lines" ] || tail_lines="$(printf '%s\n' "$last_tail" | grep -v '^$' | tail -5 | tr '\n' ' ')"
+  [ -n "$tail_lines" ] || tail_lines="(none — the walker printed nothing that could be read)"
+  if [ "$pod_started" = 0 ]; then
+    why="$(pod_event)"
+    [ -n "$why" ] || why="$pod_unscheduled"
+    [ -n "$why" ] || why="$pod_waiting"
+    [ -n "$why" ] || why="no event, scheduling condition or waiting reason was recorded for it"
+    hosting::die "the walk pod of Job ${job} NEVER STARTED (${job_reason:-Failed}; pod ${pod_name:-was never created}) — nothing was walked. Kubernetes said: ${why}"
+  elif [ "$job_reason" = "DeadlineExceeded" ]; then
+    hosting::die "the walk Job ${job} RAN OUT OF TIME: its pod ${pod_name} ran and was killed at the ${JOB_DEADLINE}s deadline. The walker's own ${WALK_BUDGET}s budget should have ended it first, so ONE read outlived the ${WALK_MARGIN}s margin (a read that ignores its cap — a stuck mount, or a walker without timeout). Last lines: ${tail_lines}"
+  else
+    hosting::die "the walker of Job ${job} FAILED (${job_reason:-Failed}; pod ${pod_name:-unknown}${pod_exit:+, ${pod_exit}}). Last lines: ${tail_lines}"
+  fi
+fi
 case "$pod_log" in
   *"@@MW-STORE done"*) ;;
   *) hosting::die "the walk Job ${job} succeeded but its log never reached the end of the walk — refusing to report a partial one. Last lines: $(printf '%s\n' "$pod_log" | tail -5 | tr '\n' ' ')" ;;

@@ -6436,8 +6436,71 @@ if stat -c %Y / >/dev/null 2>&1 && touch -d @1 "$(mktemp)" 2>/dev/null && comman
     && ok "a walk that never reached the end reports nothing partial" || bad "partial walk" "rc ${_sp_rc}; out: ${_sp_out}"
   _sp_log="$_sp_xlog"
   sp HOSTING_SP_JOB=failed -- --namespace memex-cloud
-  [ "$_sp_rc" -ne 0 ] && case "$_sp_out" in *"FAILED"*) true ;; *) false ;; esac && case "$_sp_out" in *"storage_report="*) false ;; *) true ;; esac \
+  [ "$_sp_rc" -ne 0 ] && case "$_sp_out" in *"RAN OUT OF TIME"*) true ;; *) false ;; esac && case "$_sp_out" in *"storage_report="*) false ;; *) true ;; esac \
     && ok "a failed Job reports nothing" || bad "failed job" "rc ${_sp_rc}; out: ${_sp_out}"
+
+  # ── ⏱️ the walk has a BUDGET, and a failure names ONE cause ──
+  # Measured: a shared artifact store of ~189 GiB on an SMB share never finished its first `du -sk`
+  # inside the 1800 s deadline on four scheduled runs in a row; the Job controller killed the pod, its
+  # log went with it, and every run said "deadline, OR the pod could not start" over empty "Last lines".
+  sp -- --namespace memex-cloud
+  [ "$(printf '%s' "$_sp_manifest" | jq -r '[.spec.activeDeadlineSeconds, (.spec.template.spec.containers[0].env[] | select(.name == "MW_BUDGET" or .name == "MW_READ_CAP") | .value)] | map(tostring) | join(" ")')" = "1800 1680 420" ] \
+    && ok "the walker gets a budget INSIDE the Job's deadline (1800 s − 120 s margin) and a per-read cap of a quarter of it" || bad "walk budget env" "manifest: ${_sp_manifest}"
+  refuses_hard "storage prune refuses a deadline that leaves the walk under a minute" "under 60 s" env HOSTING_STORAGE_DEADLINE=150 hosting-storage-prune --namespace n
+  if command -v timeout >/dev/null 2>&1; then
+    # A du that takes 30 s on ONE tree (`slowtree`), like an SMB share of millions of small files.
+    _sp_slowdu="$(mktemp -d)"
+    printf '#!/bin/sh\ncase "$*" in *slowtree*) sleep 30 ;; esac\nexec %s "$@"\n' "$(command -v du)" > "$_sp_slowdu/du"; chmod +x "$_sp_slowdu/du"
+    _sp_root4="$(mktemp -d)"; _sp_tree "$_sp_root4"; mkdir -p "$_sp_root4/slowtree"; echo x > "$_sp_root4/slowtree/f"
+    _sp_t0="$(date +%s)"
+    _sp_blog="$(mktemp)"; env PATH="$_sp_slowdu:$PATH" MW_ROOT="$_sp_root4" MW_NOW="$_sp_now" MW_MODE=execute MW_DUMPS_SHADOWED=1 MW_BUDGET=60 MW_READ_CAP=2 sh "$SP_POD" > "$_sp_blog"; _sp_brc=$?
+    _sp_took=$(( $(date +%s) - _sp_t0 ))
+    [ "$_sp_brc" -eq 0 ] && [ "$_sp_took" -lt 20 ] && grep -q '^@@MW-STORE done$' "$_sp_blog" \
+      && grep -q "^@@MW-STORE unreadable	slowtree	budget$" "$_sp_blog" && grep -q "^@@MW-STORE reading	slowtree$" "$_sp_blog" \
+      && grep -q "^@@MW-STORE top	assembly-cache	" "$_sp_blog" && grep -q "^@@MW-STORE generation	c003e001	plugins	gen-cur	current	" "$_sp_blog" \
+      && ok "walker: a read longer than its cap is cut and reported 'unreadable <tree> budget' — every OTHER tree is still measured and the walk reaches done (in ${_sp_took}s, not 30)" \
+      || bad "per-read cap" "rc ${_sp_brc}; took ${_sp_took}s; $(cat "$_sp_blog")"
+    ! grep -q "^@@MW-STORE deleted	" "$_sp_blog" && [ -e "$_sp_root4/assembly-cache/k1/.tmp-old" ] \
+      && ok "…and a walk the budget cut short is INCOMPLETE, so an execute run deletes nothing" || bad "budget-cut execute deletes" "$(cat "$_sp_blog")"
+    _sp_t0="$(date +%s)"
+    _sp_b2log="$(mktemp)"; env PATH="$_sp_slowdu:$PATH" MW_ROOT="$_sp_root4" MW_NOW="$_sp_now" MW_MODE=report MW_BUDGET=2 sh "$SP_POD" > "$_sp_b2log"; _sp_b2rc=$?
+    _sp_took=$(( $(date +%s) - _sp_t0 ))
+    [ "$_sp_b2rc" -eq 0 ] && [ "$_sp_took" -lt 20 ] && grep -q '^@@MW-STORE done$' "$_sp_b2log" \
+      && [ "$(grep -c "	budget$" "$_sp_b2log")" -ge 3 ] && grep -q "^@@MW-STORE unreadable	slowtree	budget$" "$_sp_b2log" \
+      && ok "walker: once the WHOLE budget is spent, every read left says 'budget' at once — the walk still ends before the deadline, with a report" \
+      || bad "whole budget" "rc ${_sp_b2rc}; took ${_sp_took}s; $(cat "$_sp_b2log")"
+    _sp_log="$_sp_blog"
+    sp -- --namespace memex-ops --claim artifact-store
+    [ "$_sp_rc" -eq 0 ] && [ "$(printf '%s' "$_sp_json" | jq -r '.complete, ([.unreadable[] | select(.read == "budget") | .path] | join(","))' | tr '\n' ' ')" = "false slowtree " ] \
+      && case "$_sp_out" in *"INCOMPLETE 1 path(s) could not be read (first: slowtree)"*"::hosting:: storage_complete=false"*) true ;; *) false ;; esac \
+      && ok "…and the operator REPORTS it: storage_complete=false, naming the tree the budget did not cover, instead of failing with nothing measured" \
+      || bad "budget report" "rc ${_sp_rc}; json: ${_sp_json}; out: ${_sp_out}"
+    rm -rf "$_sp_slowdu" "$_sp_root4" "$_sp_blog" "$_sp_b2log"
+  elif [ -n "${CI:-}" ]; then
+    bad "the walk budget is tested" "this CI runner has no timeout(1) — the suite's runner must carry it (the walker image's busybox does)"
+  fi
+
+  # The deadline kills the pod and its log: what was read WHILE it ran is the evidence.
+  _sp_log="$(mktemp)"; printf '@@MW-STORE begin\t1792000000\treport\n@@MW-STORE df\t536870912\t198079232\t338791680\n@@MW-STORE reading\tbuild-hosts\n' > "$_sp_log"
+  sp HOSTING_SP_JOB=failed HOSTING_SP_ACTIVE_POLLS=2 HOSTING_SP_POD_GONE=1 -- --namespace memex-ops --claim artifact-store
+  [ "$_sp_rc" -ne 0 ] && case "$_sp_out" in *"RAN OUT OF TIME"*"pod walk-pod-1 ran"*"Last lines: "*"reading	build-hosts"*) true ;; *) false ;; esac \
+    && case "$_sp_out" in *"or the pod could not start"*|*"storage_report="*) false ;; *) true ;; esac \
+    && ok "a walk killed at the deadline is named as ONE cause — it ran out of time — with the last lines read while the pod lived (its log is gone afterwards)" \
+    || bad "deadline cause" "rc ${_sp_rc}; out: ${_sp_out}"
+  case "$_sp_calls" in *"logs job/mw-storage-prune-"*"--tail=5"*) ok "…the walker's tail is read on every poll while the pod runs" ;; *) bad "tail polled" "calls: ${_sp_calls}" ;; esac
+  sp HOSTING_SP_JOB=failed HOSTING_SP_POD=pending -- --namespace memex-cloud
+  [ "$_sp_rc" -ne 0 ] && case "$_sp_out" in *"NEVER STARTED (DeadlineExceeded; pod walk-pod-1)"*"FailedMount: MountVolume.SetUp failed"*) true ;; *) false ;; esac \
+    && case "$_sp_out" in *"RAN OUT OF TIME"*|*"storage_report="*) false ;; *) true ;; esac \
+    && ok "a pod that never started is named as such, with what Kubernetes said (the pod's last Warning event)" \
+    || bad "never started" "rc ${_sp_rc}; out: ${_sp_out}"
+  sp HOSTING_SP_JOB=failed HOSTING_SP_POD=none -- --namespace memex-cloud
+  [ "$_sp_rc" -ne 0 ] && case "$_sp_out" in *"NEVER STARTED (DeadlineExceeded; pod was never created)"*) true ;; *) false ;; esac \
+    && ok "…and a Job that never created a pod says that" || bad "no pod" "rc ${_sp_rc}; out: ${_sp_out}"
+  _sp_log="$SP_FIX/pod-partial.txt"
+  sp HOSTING_SP_JOB=failed-backoff -- --namespace memex-cloud
+  [ "$_sp_rc" -ne 0 ] && case "$_sp_out" in *"the walker of Job mw-storage-prune-"*"FAILED (BackoffLimitExceeded; pod walk-pod-1, exit code 3 (Error))"*) true ;; *) false ;; esac \
+    && ok "a walker that exited non-zero is named with its exit code, not as a deadline" || bad "backoff" "rc ${_sp_rc}; out: ${_sp_out}"
+  _sp_log="$_sp_xlog"
   sp -- --namespace memex-cloud --execute
   [ "$_sp_rc" -eq 0 ] && [ "$(printf '%s' "$_sp_manifest" | jq -r '.spec.template.spec.volumes[0].persistentVolumeClaim.readOnly, (.spec.template.spec.containers[0].env[] | select(.name == "MW_MODE") | .value)' | tr '\n' ' ')" = "false execute " ] \
     && [ "$(printf '%s' "$_sp_json" | jq -r '.deleted.count, .deleted.byClass["cache-tmp"], .deleted.byClass["misplaced-dump"]' | tr '\n' ' ')" = "2 1 1 " ] \
