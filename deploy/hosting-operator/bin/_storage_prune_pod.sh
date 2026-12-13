@@ -8,6 +8,7 @@
 #
 #   @@MW-STORE begin\t<now epoch>\t<mode>
 #   @@MW-STORE df\t<size KiB>\t<used KiB>\t<available KiB>
+#   @@MW-STORE reading\t<name>                         the top-level entry whose size is read next
 #   @@MW-STORE top\t<name>\t<KiB>                      every top-level entry but prebuilt-bundles
 #   @@MW-STORE releases\t<markers>\t<KiB>              prebuilt-bundles/_releases
 #   @@MW-STORE identity\t<id>\t<kind>\t<mtime>\t<KiB>  kind: compat | legacy | other (KiB of a compat
@@ -19,7 +20,8 @@
 #   @@MW-STORE dump\t<relative path>\t<KiB>\t<mtime>  a file under the DATA share's dumps/ directory
 #   @@MW-STORE deleted\t<class>\t<relative path>\t<KiB>   --execute only
 #   @@MW-STORE kept\t<class>\t<relative path>\t<reason>   --execute only: a candidate the re-check spared
-#   @@MW-STORE unreadable\t<relative path>\t<du|stat>  a read that failed — the report is then INCOMPLETE
+#   @@MW-STORE unreadable\t<relative path>\t<du|stat|find|budget>  a read that failed, or that the walk's
+#                                                      time budget did not cover — the report is then INCOMPLETE
 #   @@MW-STORE done                                   the walk reached its end
 #   @@MW-STORE refused\t<sentence>                    it refused, and why — then exit non-zero
 #
@@ -41,8 +43,19 @@
 # mount (a symlink cannot walk out), it must still be a regular file, and its age is re-read. A file
 # that got younger, moved, or became a link is KEPT and reported as kept.
 #
-# Inputs (env): MW_MODE (report|execute), MW_DUMPS_SHADOWED (0|1), MW_TMP_AGE_DAYS, MW_DUMP_AGE_DAYS;
-# MW_ROOT (default /store) and MW_NOW (default: the clock) exist for the test.
+# Inputs (env): MW_MODE (report|execute), MW_DUMPS_SHADOWED (0|1), MW_TMP_AGE_DAYS, MW_DUMP_AGE_DAYS,
+# MW_BUDGET and MW_READ_CAP (seconds, below); MW_ROOT (default /store) and MW_NOW (default: the clock)
+# exist for the test.
+#
+# ⏱️ THE WALK HAS A BUDGET, AND RUNNING OUT OF IT IS A FINDING, NOT A KILL. MW_BUDGET is the walk's
+# whole time (the operator sets it inside the Job's activeDeadlineSeconds); MW_READ_CAP bounds ONE size
+# read, so a single huge tree cannot spend the budget every other entry needed. A read the budget does
+# not cover is reported `unreadable <path> budget` — the report is then INCOMPLETE, exactly like a read
+# that failed, and the walk still reaches `done`. Measured why: a shared artifact store holding ~189 GiB
+# of build-host trees, NuGet seeds and module leaves on an SMB share did not finish its FIRST `du -sk`
+# inside a 1800 s deadline on four scheduled runs in a row; the Job controller then killed the pod, its
+# log went with it, and every run failed with nothing measured and nothing said about where it stood.
+# 0 (the default) means unbounded — the behaviour tests and an operator that predates the budget.
 set -u
 root="${MW_ROOT:-/store}"
 mode="${MW_MODE:-report}"
@@ -50,12 +63,14 @@ now="${MW_NOW:-$(date +%s)}"
 tmp_age_days="${MW_TMP_AGE_DAYS:-1}"
 dump_age_days="${MW_DUMP_AGE_DAYS:-7}"
 dumps_shadowed="${MW_DUMPS_SHADOWED:-0}"
+budget="${MW_BUDGET:-0}"
+read_cap="${MW_READ_CAP:-0}"
 tab="$(printf '\t')"
 emit() { printf '@@MW-STORE %s\n' "$*"; }
 refuse() { emit "refused${tab}$*"; exit 3; }
 
 case "$mode" in report|execute) ;; *) refuse "unknown mode '$mode'" ;; esac
-for n in "$now" "$tmp_age_days" "$dump_age_days"; do
+for n in "$now" "$tmp_age_days" "$dump_age_days" "$budget" "$read_cap"; do
   case "$n" in ''|*[!0-9]*) refuse "a numeric setting ('$n') is not a whole number" ;; esac
 done
 # A day is the smallest age that makes anything a candidate: a zero window would delete a temp file a
@@ -79,11 +94,40 @@ emit "df${tab}${2:-0}${tab}${3:-0}${tab}${4:-0}"
 # failed read goes to fd 3, which still points at the pod's stdout.
 exec 3>&1
 incomplete="$(mktemp)"; rm -f "$incomplete"   # exists ⇔ some read failed
-# A read that fails is NEVER a zero: it is reported as `unreadable` (and the size printed is what du
+# The budget clock is the pod's own (MW_NOW is a test's fixed "now" for AGES, not for elapsed time).
+started="$(date +%s)"
+have_timeout=0
+command -v timeout >/dev/null 2>&1 && have_timeout=1
+# Seconds one more read may take: what is left of the budget, capped by the per-read cap. Prints
+# nothing when the walk is unbounded; prints 0 when the budget is spent.
+read_limit() {
+  [ "$budget" -gt 0 ] || { [ "$read_cap" -gt 0 ] && echo "$read_cap"; return 0; }
+  _left=$(( budget - ($(date +%s) - started) ))
+  [ "$_left" -gt 0 ] || { echo 0; return 0; }
+  [ "$read_cap" -gt 0 ] && [ "$read_cap" -lt "$_left" ] && _left="$read_cap"
+  echo "$_left"
+}
+over_budget() { [ "$(read_limit)" = 0 ]; }
+# A read that FAILS is NEVER a zero: it is reported as `unreadable` (and the size printed is what du
 # managed to count), so the operator can mark the whole report incomplete — an incomplete walk licenses
-# no deletion and must not read as a clean one.
+# no deletion and must not read as a clean one. A read the budget did not cover says `budget`, so the
+# report names WHICH tree is too large to walk in the time, instead of the whole Job dying unread.
 kib() {
-  _out="$(du -sk "$1" 2>/dev/null)" || { emit "unreadable${tab}${1#"$rootreal"/}${tab}du" >&3; : > "$incomplete"; }
+  _lim="$(read_limit)"
+  if [ "$_lim" = 0 ]; then
+    emit "unreadable${tab}${1#"$rootreal"/}${tab}budget" >&3; : > "$incomplete"; echo 0; return 0
+  fi
+  _t0="$(date +%s)"
+  if [ -n "$_lim" ] && [ "$have_timeout" = 1 ]; then
+    _out="$(timeout "$_lim" du -sk "$1" 2>/dev/null)"; _rc=$?
+  else
+    _out="$(du -sk "$1" 2>/dev/null)"; _rc=$?
+  fi
+  if [ "$_rc" -ne 0 ]; then
+    _why="du"
+    [ -n "$_lim" ] && [ $(( $(date +%s) - _t0 )) -ge "$_lim" ] && _why=budget
+    emit "unreadable${tab}${1#"$rootreal"/}${tab}${_why}" >&3; : > "$incomplete"
+  fi
   _k="$(printf '%s' "$_out" | cut -f1)"
   echo "${_k:-0}"
 }
@@ -112,6 +156,8 @@ for entry in "$rootreal"/* "$rootreal"/.[!.]*; do
   [ "$name" = "prebuilt-bundles" ] && continue
   case "$name" in linux-x64|linux-arm64|linux-musl-x64|linux-musl-arm64|osx-arm64|osx-x64|win-x64|win-arm64)
     [ -d "$entry/prebuilt-bundles" ] && continue ;; esac
+  # `reading` names the tree a long read is in, so a log cut short still says where the walk stood.
+  emit "reading${tab}${name}"
   emit "top${tab}${name}${tab}$(kib "$entry")"
 done
 
@@ -191,24 +237,51 @@ cands="$(mktemp)"
 trap 'rm -f "$cands" "$incomplete"' EXIT
 # A listing that fails partway is an incomplete walk too, never a shorter one.
 listerr="$(mktemp)"
-trap 'rm -f "$cands" "$incomplete" "$listerr"' EXIT
-if [ -d "$rootreal/assembly-cache" ]; then
-  find "$rootreal/assembly-cache" -type f -name '.tmp-*' 2>"$listerr" | while IFS= read -r f; do
+cut_short="$(mktemp)"; rm -f "$cut_short"   # exists ⇔ the budget ended a listing
+trap 'rm -f "$cands" "$incomplete" "$listerr" "$cut_short"' EXIT
+# A listing is a read like any other: it runs under what is left of the budget (and the per-read cap),
+# and the per-file loop below it stops the moment the budget is spent — so neither the find nor the
+# stats after it can outlive the deadline. A listing cut short is `unreadable <section> budget`.
+# The limit and the start are taken in THIS shell (listing_start), never inside `listing`: the left
+# side of a pipeline is a subshell, and what it sets is gone when the loop ends.
+list_lim="" list_t0=0
+listing_start() { list_lim="$(read_limit)"; list_t0="$(date +%s)"; }
+listing() {
+  if [ -n "$list_lim" ] && [ "$have_timeout" = 1 ]; then timeout "$list_lim" find "$@"; else find "$@"; fi
+}
+listing_cut() {   # listing_cut <section>: after the loop, say whether the budget ended it
+  if [ -e "$cut_short" ] || { [ -n "$list_lim" ] && [ $(( $(date +%s) - list_t0 )) -ge "$list_lim" ]; }; then
+    emit "unreadable${tab}$1${tab}budget"; : > "$incomplete"
+  fi
+  rm -f "$cut_short"
+}
+if [ -d "$rootreal/assembly-cache" ] && over_budget; then
+  emit "unreadable${tab}assembly-cache${tab}budget"; : > "$incomplete"
+elif [ -d "$rootreal/assembly-cache" ]; then
+  listing_start
+  listing "$rootreal/assembly-cache" -type f -name '.tmp-*' 2>"$listerr" | while IFS= read -r f; do
+    over_budget && { : > "$cut_short"; break; }
     t="$(mtime "$f")"
     rel="${f#"$rootreal"/}"
     emit "tmp${tab}${rel}${tab}$(kib "$f")${tab}${t}"
     [ "$t" -gt 0 ] && [ "$t" -lt "$tmp_cut" ] && printf 'cache-tmp\t%s\n' "$rel" >> "$cands"
   done
+  listing_cut assembly-cache
 fi
 [ -s "$listerr" ] && { emit "unreadable${tab}assembly-cache${tab}find"; : > "$incomplete"; }
 : > "$listerr"
-if [ -d "$rootreal/dumps" ]; then
-  find "$rootreal/dumps" -type f 2>"$listerr" | while IFS= read -r f; do
+if [ -d "$rootreal/dumps" ] && over_budget; then
+  emit "unreadable${tab}dumps${tab}budget"; : > "$incomplete"
+elif [ -d "$rootreal/dumps" ]; then
+  listing_start
+  listing "$rootreal/dumps" -type f 2>"$listerr" | while IFS= read -r f; do
+    over_budget && { : > "$cut_short"; break; }
     t="$(mtime "$f")"
     rel="${f#"$rootreal"/}"
     emit "dump${tab}${rel}${tab}$(kib "$f")${tab}${t}"
     [ "$dumps_shadowed" = 1 ] && [ "$t" -gt 0 ] && [ "$t" -lt "$dump_cut" ] && printf 'misplaced-dump\t%s\n' "$rel" >> "$cands"
   done
+  listing_cut dumps
 fi
 
 [ -s "$listerr" ] && { emit "unreadable${tab}dumps${tab}find"; : > "$incomplete"; }

@@ -7,7 +7,14 @@
 #   HOSTING_SP_STATE         directory: kubectl.log (one argv per call), manifest.json (what `create -f -` got)
 #   HOSTING_SP_DEPLOYMENTS   the file `get deployments -o json` answers with
 #   HOSTING_SP_LOG           the file `logs job/<name>` answers with (the walker's output)
-#   HOSTING_SP_JOB           succeeded (default) | failed — the Job's verdict
+#   HOSTING_SP_JOB           succeeded (default) | failed (DeadlineExceeded) | failed-backoff
+#                            (BackoffLimitExceeded) — the Job's verdict
+#   HOSTING_SP_ACTIVE_POLLS  how many `get job` reads answer "active" before the verdict (default 0)
+#   HOSTING_SP_POD           running (default) | pending | none — the walk pod `get pods -l job-name=…`
+#                            reports; `pending` is a pod whose volume never mounted
+#   HOSTING_SP_POD_GONE=1    once the verdict is in, the pod is DELETED (the Job controller does that on
+#                            DeadlineExceeded): `get pods` lists nothing and `logs job/…` answers NotFound —
+#                            only what was read while it lived is left
 #   HOSTING_SP_FORBID=1      `get deployments` answers Forbidden (REFUSED is not ABSENT, #4722)
 #   HOSTING_SP_NO_PVC=1      `get pvc` answers NotFound
 set -uo pipefail
@@ -30,12 +37,43 @@ case "$*" in
     cat > "$state/manifest.json"
     echo "job.batch/stub created" ;;
   *" get job "*)
+    polls=$(( $(cat "$state/polls" 2>/dev/null || echo 0) + 1 )); echo "$polls" > "$state/polls"
+    if [ "$polls" -le "${HOSTING_SP_ACTIVE_POLLS:-0}" ]; then
+      echo '{"status":{"active":1}}'
+      exit 0
+    fi
+    : > "$state/verdict"
     case "${HOSTING_SP_JOB:-succeeded}" in
       failed) echo '{"status":{"failed":1,"conditions":[{"type":"Failed","status":"True","reason":"DeadlineExceeded"}]}}' ;;
+      failed-backoff) echo '{"status":{"failed":1,"conditions":[{"type":"Failed","status":"True","reason":"BackoffLimitExceeded"}]}}' ;;
       *) echo '{"status":{"succeeded":1,"conditions":[{"type":"Complete","status":"True"}]}}' ;;
     esac ;;
+  *" get pods -l job-name="*)
+    if [ "${HOSTING_SP_POD_GONE:-0}" = 1 ] && [ -e "$state/verdict" ]; then echo '{"items":[]}'; exit 0; fi
+    case "${HOSTING_SP_POD:-running}" in
+      none) echo '{"items":[]}' ;;
+      pending) echo '{"items":[{"metadata":{"name":"walk-pod-1","creationTimestamp":"2026-01-01T00:00:00Z"},"status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"True"}],"containerStatuses":[{"name":"walk","state":{"waiting":{"reason":"ContainerCreating"}}}]}}]}' ;;
+      *) if [ -e "$state/verdict" ] && [ "${HOSTING_SP_JOB:-succeeded}" = failed-backoff ]; then
+           echo '{"items":[{"metadata":{"name":"walk-pod-1","creationTimestamp":"2026-01-01T00:00:00Z"},"status":{"phase":"Failed","containerStatuses":[{"name":"walk","state":{"terminated":{"exitCode":3,"reason":"Error"}}}]}}]}'
+         else
+           echo '{"items":[{"metadata":{"name":"walk-pod-1","creationTimestamp":"2026-01-01T00:00:00Z"},"status":{"phase":"Running","containerStatuses":[{"name":"walk","state":{"running":{"startedAt":"2026-01-01T00:00:01Z"}}}]}}]}'
+         fi ;;
+    esac ;;
+  *" get events "*)
+    if [ "${HOSTING_SP_POD:-running}" = pending ]; then
+      echo '{"items":[{"type":"Normal","reason":"Scheduled","message":"assigned","lastTimestamp":"2026-01-01T00:00:00Z"},{"type":"Warning","reason":"FailedMount","message":"MountVolume.SetUp failed for volume \"data\" : mount failed","lastTimestamp":"2026-01-01T00:01:00Z"}]}'
+    else
+      echo '{"items":[]}'
+    fi ;;
   *" logs job/"*)
-    cat "${HOSTING_SP_LOG:?}" ;;
+    if [ "${HOSTING_SP_POD_GONE:-0}" = 1 ] && [ -e "$state/verdict" ]; then
+      echo 'error: pods "walk-pod-1" not found' >&2
+      exit 1
+    fi
+    case "$*" in
+      *"--tail="*) tail -n "$(printf '%s' "$*" | sed 's/.*--tail=//')" "${HOSTING_SP_LOG:?}" ;;
+      *) cat "${HOSTING_SP_LOG:?}" ;;
+    esac ;;
   *" delete job "*)
     echo "job.batch deleted" ;;
   *)
