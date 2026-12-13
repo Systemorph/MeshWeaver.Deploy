@@ -6475,7 +6475,17 @@ if stat -c %Y / >/dev/null 2>&1 && touch -d @1 "$(mktemp)" 2>/dev/null && comman
       && case "$_sp_out" in *"INCOMPLETE 1 path(s) could not be read (first: slowtree)"*"::hosting:: storage_complete=false"*) true ;; *) false ;; esac \
       && ok "…and the operator REPORTS it: storage_complete=false, naming the tree the budget did not cover, instead of failing with nothing measured" \
       || bad "budget report" "rc ${_sp_rc}; json: ${_sp_json}; out: ${_sp_out}"
-    rm -rf "$_sp_slowdu" "$_sp_root4" "$_sp_blog" "$_sp_b2log"
+    # The listings are reads too: a find that hangs on the cache is cut at its cap, never by the deadline.
+    printf '#!/bin/sh\ncase "$*" in *assembly-cache*) sleep 30 ;; esac\nexec %s "$@"\n' "$(command -v find)" > "$_sp_slowdu/find"; chmod +x "$_sp_slowdu/find"
+    rm -f "$_sp_slowdu/du"
+    _sp_t0="$(date +%s)"
+    _sp_flog="$(mktemp)"; env PATH="$_sp_slowdu:$PATH" MW_ROOT="$_sp_root4" MW_NOW="$_sp_now" MW_MODE=report MW_BUDGET=60 MW_READ_CAP=2 sh "$SP_POD" > "$_sp_flog"; _sp_frc=$?
+    _sp_took=$(( $(date +%s) - _sp_t0 ))
+    [ "$_sp_frc" -eq 0 ] && [ "$_sp_took" -lt 20 ] && grep -q '^@@MW-STORE done$' "$_sp_flog" \
+      && grep -q "^@@MW-STORE unreadable	assembly-cache	budget$" "$_sp_flog" && grep -q "^@@MW-STORE dump	dumps/podA/coredump.1.2	" "$_sp_flog" \
+      && ok "walker: a LISTING longer than its cap is cut too and named 'unreadable assembly-cache budget' — the dumps listing after it still runs (in ${_sp_took}s, not 30)" \
+      || bad "listing cap" "rc ${_sp_frc}; took ${_sp_took}s; $(cat "$_sp_flog")"
+    rm -rf "$_sp_slowdu" "$_sp_root4" "$_sp_blog" "$_sp_b2log" "$_sp_flog"
   elif [ -n "${CI:-}" ]; then
     bad "the walk budget is tested" "this CI runner has no timeout(1) — the suite's runner must carry it (the walker image's busybox does)"
   fi

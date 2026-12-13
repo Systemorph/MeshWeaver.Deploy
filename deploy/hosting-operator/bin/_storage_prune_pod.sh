@@ -237,28 +237,51 @@ cands="$(mktemp)"
 trap 'rm -f "$cands" "$incomplete"' EXIT
 # A listing that fails partway is an incomplete walk too, never a shorter one.
 listerr="$(mktemp)"
-trap 'rm -f "$cands" "$incomplete" "$listerr"' EXIT
+cut_short="$(mktemp)"; rm -f "$cut_short"   # exists ⇔ the budget ended a listing
+trap 'rm -f "$cands" "$incomplete" "$listerr" "$cut_short"' EXIT
+# A listing is a read like any other: it runs under what is left of the budget (and the per-read cap),
+# and the per-file loop below it stops the moment the budget is spent — so neither the find nor the
+# stats after it can outlive the deadline. A listing cut short is `unreadable <section> budget`.
+# The limit and the start are taken in THIS shell (listing_start), never inside `listing`: the left
+# side of a pipeline is a subshell, and what it sets is gone when the loop ends.
+list_lim="" list_t0=0
+listing_start() { list_lim="$(read_limit)"; list_t0="$(date +%s)"; }
+listing() {
+  if [ -n "$list_lim" ] && [ "$have_timeout" = 1 ]; then timeout "$list_lim" find "$@"; else find "$@"; fi
+}
+listing_cut() {   # listing_cut <section>: after the loop, say whether the budget ended it
+  if [ -e "$cut_short" ] || { [ -n "$list_lim" ] && [ $(( $(date +%s) - list_t0 )) -ge "$list_lim" ]; }; then
+    emit "unreadable${tab}$1${tab}budget"; : > "$incomplete"
+  fi
+  rm -f "$cut_short"
+}
 if [ -d "$rootreal/assembly-cache" ] && over_budget; then
   emit "unreadable${tab}assembly-cache${tab}budget"; : > "$incomplete"
 elif [ -d "$rootreal/assembly-cache" ]; then
-  find "$rootreal/assembly-cache" -type f -name '.tmp-*' 2>"$listerr" | while IFS= read -r f; do
+  listing_start
+  listing "$rootreal/assembly-cache" -type f -name '.tmp-*' 2>"$listerr" | while IFS= read -r f; do
+    over_budget && { : > "$cut_short"; break; }
     t="$(mtime "$f")"
     rel="${f#"$rootreal"/}"
     emit "tmp${tab}${rel}${tab}$(kib "$f")${tab}${t}"
     [ "$t" -gt 0 ] && [ "$t" -lt "$tmp_cut" ] && printf 'cache-tmp\t%s\n' "$rel" >> "$cands"
   done
+  listing_cut assembly-cache
 fi
 [ -s "$listerr" ] && { emit "unreadable${tab}assembly-cache${tab}find"; : > "$incomplete"; }
 : > "$listerr"
 if [ -d "$rootreal/dumps" ] && over_budget; then
   emit "unreadable${tab}dumps${tab}budget"; : > "$incomplete"
 elif [ -d "$rootreal/dumps" ]; then
-  find "$rootreal/dumps" -type f 2>"$listerr" | while IFS= read -r f; do
+  listing_start
+  listing "$rootreal/dumps" -type f 2>"$listerr" | while IFS= read -r f; do
+    over_budget && { : > "$cut_short"; break; }
     t="$(mtime "$f")"
     rel="${f#"$rootreal"/}"
     emit "dump${tab}${rel}${tab}$(kib "$f")${tab}${t}"
     [ "$dumps_shadowed" = 1 ] && [ "$t" -gt 0 ] && [ "$t" -lt "$dump_cut" ] && printf 'misplaced-dump\t%s\n' "$rel" >> "$cands"
   done
+  listing_cut dumps
 fi
 
 [ -s "$listerr" ] && { emit "unreadable${tab}dumps${tab}find"; : > "$incomplete"; }

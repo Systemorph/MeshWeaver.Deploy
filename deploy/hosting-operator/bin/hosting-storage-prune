@@ -304,7 +304,7 @@ if [ "$job_state" != "succeeded" ]; then
     [ -n "$why" ] || why="no event, scheduling condition or waiting reason was recorded for it"
     hosting::die "the walk pod of Job ${job} NEVER STARTED (${job_reason:-Failed}; pod ${pod_name:-was never created}) — nothing was walked. Kubernetes said: ${why}"
   elif [ "$job_reason" = "DeadlineExceeded" ]; then
-    hosting::die "the walk Job ${job} RAN OUT OF TIME: its pod ${pod_name} ran and was killed at the ${JOB_DEADLINE}s deadline. The walker's own ${WALK_BUDGET}s budget should have ended it first, so ONE read outlived the ${WALK_MARGIN}s margin (a read that ignores its cap — a stuck mount, or a walker without timeout). Last lines: ${tail_lines}"
+    hosting::die "the walk Job ${job} RAN OUT OF TIME: its pod ${pod_name} ran and was killed at the ${JOB_DEADLINE}s deadline — the walk did not end inside its own ${WALK_BUDGET}s budget plus the ${WALK_MARGIN}s margin. Last lines: ${tail_lines}"
   else
     hosting::die "the walker of Job ${job} FAILED (${job_reason:-Failed}; pod ${pod_name:-unknown}${pod_exit:+, ${pod_exit}}). Last lines: ${tail_lines}"
   fi
