@@ -167,6 +167,10 @@ flowchart LR
    in flight; one more is answered `503` + `Retry-After: 5` at once, never queued). A receiver that cannot be
    reached (the network, the tunnel, TLS) is `502`. The request body and the answer are STREAMED in 64 KiB
    chunks, so memory does not grow with the body.
+   The package seed is the one caller with large bodies: it splits a package into parts of at most 24 MiB
+   (`.github/scripts/nuget-seed.py` `PART_BYTES`), and its self-test holds that at three quarters of
+   `PROXY_MAX_BODY` — a part sized for control's former 100m public ingress (64 MiB) sent a 36 MiB package whole
+   and was answered `413` on every seed run from 2026-12-07 to 2026-12-14.
 7. **Hold:** while the hold is on (values or the file) every proxied route answers `503` + `Retry-After: 30` —
    they are synchronous, so nothing is queued for later.
 8. **Every proxied request is a record** in the same table (`source: proxy`): method + matched route (or

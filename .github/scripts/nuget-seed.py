@@ -87,11 +87,16 @@ def http(method: str, url: str, body: Optional[bytes], headers: dict) -> "tuple[
 
 
 RETRY_DELAYS = (2, 5, 10, 20, 40, 60)                 # seconds before the 2nd … 7th attempt
-# A package larger than this goes up in PARTS: control's ingress admits bodies up to 100m (deploy/helm/values.yaml
-# proxy-body-size), and microsoft.playwright 1.63.0 alone is 213 MB (run 43090920090, a 413 from nginx). Each part is an
-# ordinary content-addressed blob; the manifest lists them in order beside the WHOLE package's sha256 and sha512, which a host
-# verifies after joining them. No route changes: the store holds bytes by hash, whole or part.
-PART_BYTES = 64 << 20                 # 64 MiB per part, under the 100m ingress body limit
+# A package larger than this goes up in PARTS, and every part must fit the SMALLEST body limit on the way to control. Since
+# control lost its public route (2026-12-01) the seed reaches it through the incoming gate's `control` proxy target, whose
+# Ingress and gate both cap a body at that target's maxBodyBytes — 32 MiB (deploy/incoming-gate/app/gate.py
+# PROXY_MAX_BODY, the default the deployed target keeps). The parts were sized for control's former public ingress (100m):
+# at 64 MiB a 36 MiB package (aspire.dashboard.sdk.linux-x64 13.6.5) went up WHOLE and the gate's nginx answered 413 on
+# every run from 2026-12-07 on. microsoft.playwright 1.63.0 alone is 213 MB (run 43090920090, a 413 from nginx). Each part
+# is an ordinary content-addressed blob; the manifest lists them in order beside the WHOLE package's sha256 and sha512,
+# which a host verifies after joining them (at most 1024 parts: build-run.py). No route changes: the store holds bytes by
+# hash, whole or part. The self-test holds this below the gate's limit with headroom.
+PART_BYTES = 24 << 20                 # 24 MiB per part, under the gate's 32 MiB proxy body limit
 
 
 def retryable(status: int) -> bool:
@@ -399,6 +404,13 @@ def self_test() -> int:
                   and entry["sha256"] == hashlib.sha256(b"0123456789").hexdigest() and entry["bytes"] == 10, (entry, blobs))
     finally:
         PART_BYTES = real_part
+    # the part size the publish ACTUALLY uses fits the gate's proxy body limit (the default the deployed control target
+    # keeps), with a quarter of it spare — a part at 64 MiB went through the gate whole and every run ended in a 413
+    gate = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "deploy", "incoming-gate", "app", "gate.py")
+    m = re.search(r"^PROXY_MAX_BODY = (\d+) \* (\d+) \* (\d+)", open(gate).read(), re.M) if os.path.exists(gate) else None
+    gate_limit = int(m.group(1)) * int(m.group(2)) * int(m.group(3)) if m else None
+    check("parts: PART_BYTES fits the incoming gate's proxy body limit with headroom (a part over it is the gate's 413)",
+          gate_limit is not None and PART_BYTES <= gate_limit * 3 // 4, (PART_BYTES, gate_limit, gate))
     check("http: a connection that cannot be made is a transport failure (0), never an exception",
           http("PUT", "http://127.0.0.1:9/never", b"x", {})[0] == 0)
     # the MOTIVATING failure, through http.client itself: a server that announces chunked encoding and closes mid-chunk
