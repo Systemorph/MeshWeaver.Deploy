@@ -520,6 +520,43 @@ class Lost(Fixture):
         self.assertIsNone(self.queue._x("SELECT body FROM deliveries WHERE id=?", (rid,)).fetchone()[0])
 
 
+    def test_the_minute_pass_reads_only_rows_that_still_hold_a_body(self):
+        # MeshWeaver#9376: the pass dropped expired bodies with a WHERE every older record matched by age, so it
+        # walked all of them each minute. On the live queue that was ~20 s under the queue lock in every 80, and
+        # each GitHub delivery arriving meanwhile was answered after GitHub's 10 s. The pass's cost must follow
+        # the rows that still hold a body, not the records kept for the record window.
+        def work_of_one_pass(old_records: int) -> int:
+            self.queue._x("DELETE FROM deliveries")
+            now = self.clock.t
+            self.queue._db.execute("BEGIN")
+            for i in range(old_records):         # past the body window, body already dropped: a record only
+                self.queue._db.execute(
+                    "INSERT INTO deliveries(source,target,event,delivery_id,received_at,verdict,state)"
+                    " VALUES('github','builds','push','r',?,'accepted','delivered')", (now - 20 * 86400 + i,))
+            for i in range(5):                   # crossing the window now: these bodies are due to go
+                self.queue._db.execute(
+                    "INSERT INTO deliveries(source,target,event,delivery_id,received_at,verdict,state,body)"
+                    " VALUES('github','builds','push','b',?,'accepted','delivered',x'00')", (now - 7 * 86400 - 1,))
+            self.queue._db.execute("COMMIT")
+            steps = [0]
+
+            def tick():
+                steps[0] += 1
+                return 0
+
+            self.queue._db.set_progress_handler(tick, 10)
+            try:
+                self.queue.expire(self.cfg.retention_seconds, self.cfg.record_retention_seconds)
+            finally:
+                self.queue._db.set_progress_handler(None, 0)
+            left = self.queue._x("SELECT COUNT(*) FROM deliveries WHERE body IS NOT NULL").fetchone()[0]
+            self.assertEqual(left, 0, "the bodies past the window are dropped")
+            return steps[0]
+
+        few, many = work_of_one_pass(100), work_of_one_pass(20000)
+        self.assertLess(many, few * 3, f"the pass's work grew with the body-less records: {few} → {many} steps")
+
+
 # ── Forwarding, byte for byte, through a CONNECT proxy ────────────────────────────────────────────────────
 
 

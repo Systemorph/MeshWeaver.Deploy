@@ -568,6 +568,12 @@ CREATE TABLE IF NOT EXISTS deliveries (
 );
 CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(state, target, next_attempt_at);
 CREATE INDEX IF NOT EXISTS deliveries_received ON deliveries(received_at);
+-- The rows that still HOLD a body, by age: the minute's maintenance pass drops the bodies that left the window
+-- through this index, so it reads the few rows crossing the line, never every older record. Without it the pass
+-- walked every record past the window (one leaf page each: a dropped body leaves its row alone on its page), read
+-- the better part of the file every minute, and held the queue lock for ~20 s of every 80 — long enough for GitHub
+-- to record each delivery arriving meanwhile as a 10 s timeout (MeshWeaver#9376).
+CREATE INDEX IF NOT EXISTS deliveries_with_body ON deliveries(received_at) WHERE body IS NOT NULL;
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
@@ -702,7 +708,9 @@ class Queue:
             self._x("UPDATE deliveries SET state=?, next_attempt_at=NULL,"
                     " last_error=CASE WHEN last_error='' THEN 'undelivered for the whole retention window' ELSE last_error END"
                     " WHERE state=? AND received_at<=?", (LOST, QUEUED, cutoff))
-        self._x("UPDATE deliveries SET body=NULL WHERE body IS NOT NULL AND received_at<=?", (cutoff,))
+        # `body IS NOT NULL` is what lets the planner take `deliveries_with_body`: keep it in the WHERE.
+        self._x("UPDATE deliveries INDEXED BY deliveries_with_body SET body=NULL WHERE body IS NOT NULL AND received_at<=?",
+                (cutoff,))
         self._x("DELETE FROM deliveries WHERE received_at<=?", (now - record_retention,))
         return lost
 
