@@ -308,6 +308,17 @@ counts are computed for `/status` alone. Measured 2026-12-06 on a 1.9 GB queue: 
 answered behind the queue lock while start-up ran the alert pass with the full-table counts) killed a healthy gate
 after 60 s; its restart listened 30 s after start.
 
+The minute's pass itself holds the queue lock, so it must stay small: every intake write waits behind it. It drops
+the bodies that left the window through a partial index of the rows that still HOLD a body
+(`deliveries_with_body`), so it reads the few rows crossing the line. Before that index it matched every older
+record by age and read each one: a row whose body was dropped stays alone on its leaf page, so on a 17-day-old queue
+of ~360 000 rows the pass read most of the file every minute and held the lock for about 20 s of every 80. Each
+GitHub delivery arriving inside that window was answered after GitHub's 10 s and recorded as a failed delivery,
+although the gate had queued and forwarded it (measured 2026-12-18: 492 of 4 000 org-hook deliveries in 8 h;
+MeshWeaver#9376). The index is created when a queue opens, in one pass over the file (well inside the start-up
+probe); the statement names it (`INDEXED BY`), so a query plan that could not use it fails loudly instead of
+scanning again.
+
 The queue file is not compacted, on purpose. Its size is the retention window: every accepted delivery keeps its
 body for `queue.retentionDays` (re-delivery needs it), and the pages a body leaves when the window passes are reused
 by new deliveries, so the file settles at about one window of traffic instead of growing. A `VACUUM` would rewrite
