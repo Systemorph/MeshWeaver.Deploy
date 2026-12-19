@@ -11,7 +11,9 @@ tailscale up --login-server https://<host>     # opens a browser: sign in with y
 An admitted account registers the machine with no admin step (OIDC, `oidc.allowed*`). Once joined, the
 machines reach each other by private address (`100.64.0.0/10`) and by MagicDNS name
 (`<machine>.<dns.baseDomain>`), directly where the networks allow it and through a relay where they do
-not. What may reach what is the HuJSON `policy` (default: every member's machines reach each other).
+not. What may reach what is the HuJSON `policy` (default: a member reaches another member's machines on TCP 443
+only — the one way into a Mac's published portal; an estate adds what its fleet needs between members, such as
+SSH or screen sharing, in its overlay, one rule per purpose and never `*`).
 
 It is the "general network reach to the Macs" need that `Hosting/LocalMeshReach.md` (MeshWeaver.Plugins)
 kept apart from the phone app: SSH, screen sharing, a local mesh on another Mac, the build hosts.
