@@ -54,6 +54,9 @@ HOSTING_CMD="hosting-migrate"
 
 namespace="" release="" image="" tag="" current=0 fresh=0
 interval="${HOSTING_MIGRATE_INTERVAL:-5}" grace="${HOSTING_MIGRATE_GRACE:-120}"
+# While a Job runs longer than a healthy migration ever does, its pods are SNAPSHOT (state + log tail)
+# every snapshot_every seconds after snapshot_after — see "the last sight of the pods" below.
+snapshot_after="${HOSTING_MIGRATE_SNAPSHOT_AFTER:-120}" snapshot_every="${HOSTING_MIGRATE_SNAPSHOT_EVERY:-60}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --namespace) namespace="${2:-}"; shift 2 ;;
@@ -313,8 +316,15 @@ failure_report() {
       (.status.conditions[]? | select(.status == "True")
        | "  job condition \(.type): \(.reason // "no reason") — \(.message // "no message" | oneline)")')"$'\n'
   fi
-  # 2. the pods, newest first, capped.
+  # 2. the pods, newest first, capped. A Job killed at its deadline (DeadlineExceeded) has had its
+  # pods DELETED by Kubernetes before this runs, so the LAST SNAPSHOT taken while waiting stands in for
+  # them, and says when it was taken.
   diag_read_pods
+  local seen_note=""
+  if [ -z "$diag_pods_json" ] && [ -n "$snap_pods_json" ]; then
+    out+="${diag_pods_note} — as last seen while waiting, ${snap_at}s into the wait:"$'\n'
+    diag_pods_json="$snap_pods_json" seen_note=1
+  fi
   if [ -n "$diag_pods_json" ]; then
     out+="$(diag_jq pods "$diag_pods_json" -r --argjson chars "$diag_chars" --argjson cap "$diag_pods" "${diag_jq_defs}"'
       .items | sort_by(.metadata.creationTimestamp // "") | reverse
@@ -332,6 +342,18 @@ failure_report() {
       | if . == null then empty else
           .metadata.name as $pod | [statuses[] | select(failed_container or .state.waiting)] | first
           | if . == null then empty else "pod \($pod): \(.kind) \(.name) \(cstate)" end end')" || pod_cause=""
+    # No pod FAILED (a Job past its deadline): the cause is where the newest pod was STUCK — the first
+    # container that is not finished, else the scheduler's refusal.
+    [ -n "$pod_cause" ] || pod_cause="$(diag_jq pods "$diag_pods_json" -r --argjson chars "$diag_chars" "${diag_jq_defs}"'
+      .items | sort_by(.metadata.creationTimestamp // "") | last
+      | if . == null then empty else
+          .metadata.name as $pod | (.status.phase // "?") as $phase
+          | ([statuses[] | select((.state.terminated.reason // "") != "Completed")] | first) as $c
+          | ([.status.conditions[]? | select(.type == "PodScheduled" and .status == "False")] | first) as $s
+          | if $c != null then "pod \($pod) (phase \($phase)) stuck in \($c.kind) \($c.name): \($c | cstate)"
+            elif $s != null then "pod \($pod) (phase \($phase)) not scheduled: \($s.reason // "?") — \($s.message // "" | oneline)"
+            else "pod \($pod) (phase \($phase)), no container status reported" end end')" || pod_cause=""
+    [ -z "$seen_note" ] || pod_cause="${pod_cause:+${pod_cause} (as last seen ${snap_at}s into the wait)}"
     names="$(diag_jq pods "$diag_pods_json" -c '[.items[].metadata.name]')" || names="[]"
   else
     out+="${diag_pods_note}"$'\n'
@@ -340,7 +362,9 @@ failure_report() {
   hosting::probe any kubectl -n "$namespace" get events -o json
   case $? in
     0) out+="$(diag_jq events "$HOSTING_PROBE_OUT" -r --argjson chars "$diag_chars" --argjson cap "$diag_events" --argjson pods "$names" --arg job "$job" "${diag_jq_defs}"'
-         [.items[] | .involvedObject as $o
+         ($pods + [.items[] | select(.involvedObject.kind == "Job" and .involvedObject.name == $job)
+                   | (.message // "") | capture("(Created|Deleted) pod: (?<p>[a-z0-9.-]+)")? | .p] | unique) as $pods
+         | [.items[] | .involvedObject as $o
           | select(($o.kind == "Job" and $o.name == $job) or ($o.kind == "Pod" and ($pods | index([$o.name]) != null)))]
          | sort_by(.lastTimestamp // .eventTime // .metadata.creationTimestamp // "")
          | if length == 0 then "  events: none recorded for the Job or its pods (events expire after about an hour)"
@@ -351,7 +375,7 @@ failure_report() {
     *) out+="  events: could not be listed (${HOSTING_PROBE_ERR:-no reason given})"$'\n' ;;
   esac
   # 4. the newest failed pod's OWN log — its current container, else the previous one. Every line clipped.
-  if [ -n "$newest" ]; then
+  if [ -n "$newest" ] && [ -z "$seen_note" ]; then
     hosting::probe output kubectl -n "$namespace" logs "$newest" --all-containers --tail="$diag_lines"
     case $? in
       0) log="$(diag_clip "$HOSTING_PROBE_OUT")" ;;
@@ -363,6 +387,8 @@ failure_report() {
          esac ;;
     esac
     out+="  last lines of pod/${newest}:"$'\n'"${log}"
+  elif [ -n "$seen_note" ] && [ -n "$snap_log" ]; then
+    out+="  last lines of pod/${snap_pod}, read ${snap_at}s into the wait:"$'\n'"${snap_log}"
   else
     out+="  last lines (kubectl logs job/${job}):"$'\n'"$(diag_clip "$(log_tail)")"
   fi
@@ -402,6 +428,31 @@ if hosting::dry; then
   exit 0
 fi
 
+# ── the last sight of the pods ──────────────────────────────────────────────────────────────────
+# 🚨 control, 2026-12-19 (MeshWeaver#9697/#9699): four Rolls in a row stopped at the migration with
+# "Job Failed: DeadlineExceeded", "pods: none carry the label … (reaped, or never created)" and
+# "(no log: timed out waiting for the condition)" — activeDeadlineSeconds makes Kubernetes DELETE the
+# Job's pods before the failure is read, so the description had nothing left to describe and nobody
+# could say whether the pod never scheduled, hung pulling, sat in wait-for-postgres or hung in the
+# migration itself. So, once a Job has run longer than a healthy migration (~35 s measured), its pods
+# and the newest pod's log tail (every container, init ones included) are read every snapshot_every
+# seconds and the LAST answer kept for failure_report. NARRATION, like failure_report: a failed read
+# keeps the previous snapshot and decides nothing.
+snap_pods_json="" snap_pod="" snap_log="" snap_at=0 snap_next="$snapshot_after"
+snapshot_pods() {
+  local newest
+  diag_read_pods
+  [ -n "$diag_pods_json" ] || return 0
+  newest="$(diag_jq pods "$diag_pods_json" -r '.items | sort_by(.metadata.creationTimestamp // "") | last | .metadata.name // empty')" || return 0
+  snap_pods_json="$diag_pods_json" snap_pod="$newest" snap_at="$waited" snap_log=""
+  [ -n "$newest" ] || return 0
+  hosting::probe output kubectl -n "$namespace" logs "$newest" --all-containers --tail="$diag_lines"
+  case $? in
+    0) snap_log="$(diag_clip "$HOSTING_PROBE_OUT")" ;;
+    *) snap_log="  (no log yet: ${HOSTING_PROBE_ERR:-empty})" ;;
+  esac
+}
+
 # ── wait: succeeded is the ONLY success ─────────────────────────────────────────────────────────
 limit=$(( budget + grace )) waited=0
 while :; do
@@ -419,6 +470,10 @@ ${report#*$'\n'}" ;;
     report="$(failure_report)"
     hosting::die "migration ${job} has not completed after ${waited}s (its budget is ${budget}s) — refusing to move the image. State: ${report%%$'\n'*}
 ${report#*$'\n'}"
+  fi
+  if [ "$waited" -ge "$snap_next" ]; then
+    snapshot_pods
+    snap_next=$(( waited + (snapshot_every > 0 ? snapshot_every : 1) ))
   fi
   sleep "$interval"
   waited=$(( waited + interval ))
