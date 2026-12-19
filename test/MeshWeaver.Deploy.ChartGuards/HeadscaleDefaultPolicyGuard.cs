@@ -102,6 +102,21 @@ public class HeadscaleDefaultPolicyGuard
         Assert.Equal(opened, PortRanges(ports).Any(r => r.Lo <= port && port <= r.Hi));
     }
 
+    [Fact]
+    public void AProtoThatIsNotAString_IsNamedAsWritten()
+    {
+        const string policy = """
+            {
+              "acls": [
+                { "action": "accept", "proto": ["tcp", "udp"], "src": ["autogroup:member"], "dst": ["autogroup:member:443"] }
+              ]
+            }
+            """;
+        var violations = Violations(policy);
+        Assert.Contains(violations, v => v.Contains("over `[", StringComparison.Ordinal) && v.Contains("TCP only", StringComparison.Ordinal));
+        Assert.DoesNotContain(violations, v => v.Contains("no `proto`", StringComparison.Ordinal));
+    }
+
     /// <summary>
     /// What the policy opens between members beyond TCP 443 — one line per finding; empty when it opens
     /// exactly TCP 443.
@@ -141,7 +156,11 @@ public class HeadscaleDefaultPolicyGuard
             if (!string.Equals(Text(rule, "action"), "accept", StringComparison.Ordinal)
                 || !Strings(rule, "src").Any(MayNameAMember))
                 continue;
-            var proto = Text(rule, "proto");
+            // A `proto` that is not a JSON string (a list, a number) is named as written, never read as an
+            // absent `proto`; only the single string `tcp` passes.
+            var proto = rule.TryGetProperty("proto", out var protoValue)
+                ? (protoValue.ValueKind == JsonValueKind.String ? protoValue.GetString() : protoValue.GetRawText())
+                : null;
             foreach (var destination in Strings(rule, "dst"))
             {
                 var colon = destination.LastIndexOf(':');
