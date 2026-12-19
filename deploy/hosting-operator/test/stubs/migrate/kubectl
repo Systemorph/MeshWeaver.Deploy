@@ -15,6 +15,8 @@
 #                   names the ONE selector key the pods answer to (the other gets no pods)
 #   events.json     what `get events` answers (default: none)
 #   pod-log, pod-log-previous   what `logs <pod>` / `logs <pod> --previous` answer (default: an error)
+#   pods-reaped     when present, `get pods` answers NO pods once the Job has failed — what Kubernetes
+#                   leaves after activeDeadlineSeconds deleted them (DeadlineExceeded)
 set -uo pipefail
 log="${HOSTING_MIGRATE_STUB_LOG:?the kubectl stub needs HOSTING_MIGRATE_STUB_LOG}"
 fixture="${HOSTING_MIGRATE_FIXTURE:?the kubectl stub needs HOSTING_MIGRATE_FIXTURE}"
@@ -45,6 +47,7 @@ case "${1:-}" in
     if [ "${2:-}" = "pods" ]; then
       # `get pods -l <key>=<job> -o json`
       sel="${4:-}"; want="$(cat "$fixture/pods-label" 2>/dev/null || true)"
+      if [ -f "$fixture/pods-reaped" ] && [ "$(state)" = "failed" ]; then echo '{"kind":"List","items":[]}'; exit 0; fi
       if [ -f "$fixture/pods.json" ] && { [ -z "$want" ] || [ "${sel%%=*}" = "$want" ]; }; then cat "$fixture/pods.json"
       else echo '{"kind":"List","items":[]}'; fi
       exit 0

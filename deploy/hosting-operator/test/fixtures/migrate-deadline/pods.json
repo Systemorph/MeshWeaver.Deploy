@@ -1,0 +1,9 @@
+{"kind":"List","items":[
+  {"metadata":{"name":"memex-migration-roll-3-0-0-ci-9101-dl001","creationTimestamp":"2026-12-19T06:21:44Z"},
+   "spec":{"containers":[{"name":"memex-migration","env":[{"name":"X","value":"PLANTED-ENV-VALUE"}]}]},
+   "status":{"phase":"Pending",
+     "conditions":[{"type":"PodScheduled","status":"True"}],
+     "initContainerStatuses":[
+       {"name":"wait-for-postgres","state":{"running":{"startedAt":"2026-12-19T06:21:50Z"}},"restartCount":0}],
+     "containerStatuses":[
+       {"name":"memex-migration","state":{"waiting":{"reason":"PodInitializing"}},"restartCount":0}]}}]}

@@ -1,0 +1,6 @@
+{"kind":"List","items":[
+  {"involvedObject":{"kind":"Job","name":"memex-migration-roll-3-0-0-ci-9101"},"type":"Normal","reason":"SuccessfulCreate","message":"Created pod: memex-migration-roll-3-0-0-ci-9101-dl001","lastTimestamp":"2026-12-19T06:21:44Z"},
+  {"involvedObject":{"kind":"Pod","name":"memex-migration-roll-3-0-0-ci-9101-dl001"},"type":"Normal","reason":"Pulled","message":"Container image \"busybox:1.36\" already present on machine","lastTimestamp":"2026-12-19T06:21:49Z"},
+  {"involvedObject":{"kind":"Job","name":"memex-migration-roll-3-0-0-ci-9101"},"type":"Normal","reason":"SuccessfulDelete","message":"Deleted pod: memex-migration-roll-3-0-0-ci-9101-dl001","lastTimestamp":"2026-12-19T06:32:44Z"},
+  {"involvedObject":{"kind":"Job","name":"memex-migration-roll-3-0-0-ci-9101"},"type":"Warning","reason":"DeadlineExceeded","message":"Job was active longer than specified deadline","lastTimestamp":"2026-12-19T06:32:45Z"},
+  {"involvedObject":{"kind":"Pod","name":"some-other-pod-unrelated"},"type":"Warning","reason":"UnrelatedEvent","message":"not this Job's","lastTimestamp":"2026-12-19T06:30:00Z"}]}

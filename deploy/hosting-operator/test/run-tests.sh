@@ -4589,6 +4589,52 @@ else
 fi
 rm -rf "$_mg_dir"
 
+# ── hosting-migrate: a Job killed at its DEADLINE is still described — from the last sight of its pods ──
+# 🚨 control, 2026-12-19 (MeshWeaver#9697/#9699): four Rolls stopped at "Job Failed: DeadlineExceeded"
+# with "pods: none carry the label … (reaped, or never created)" and "(no log: timed out waiting for the
+# condition)" — activeDeadlineSeconds deletes the pods before the failure is read. The fixture plays
+# exactly that: the pods answer while the Job is active and are GONE once it failed; their events
+# survive, named only by the Job's own "Created pod:" event.
+MGD_FIXTURES="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/fixtures/migrate-deadline" && pwd)"
+_mgd_new() { _mg_new; cp -R "$MGD_FIXTURES/." "$_mg_dir/"; echo 3 > "$_mg_dir/polls"; echo failed > "$_mg_dir/outcome"; echo unreadable > "$_mg_dir/job-log"; }
+_mgd_new
+_mg_out="$(_mg_run env HOSTING_MIGRATE_SNAPSHOT_AFTER=0 HOSTING_MIGRATE_SNAPSHOT_EVERY=1)"; _mg_rc=$?
+_mgd_err="$(grep -m1 '^hosting-migrate: ERROR:' <<< "$_mg_out")"
+if [ "$_mg_rc" -eq 1 ] \
+   && grep_in "$_mgd_err" -q 'Cause: Job Failed: DeadlineExceeded — Job was active longer than specified deadline' \
+   && grep_in "$_mgd_err" -Fq "pod ${_mg_job}-dl001 (phase Pending) stuck in init container wait-for-postgres: running (as last seen "; then
+  ok "a Job past its deadline names WHERE its reaped pod was stuck, from the last snapshot"
+else
+  bad "a deadline-killed Job's ERROR line names where the pod was stuck" "rc=${_mg_rc} error line: ${_mgd_err} out: ${_mg_out}"
+fi
+if grep_in "$_mg_out" -q 'reaped, or never created) — as last seen while waiting' \
+   && grep_in "$_mg_out" -Fq "  pod ${_mg_job}-dl001: phase Pending" \
+   && grep_in "$_mg_out" -Fq '    init container wait-for-postgres: running' \
+   && grep_in "$_mg_out" -Fq "pod/${_mg_job}-dl001 Normal Pulled" \
+   && grep_in "$_mg_out" -Fq "  last lines of pod/${_mg_job}-dl001, read " \
+   && grep_in "$_mg_out" -Fq 'waiting for db.example.test:5432' \
+   && ! grep_in "$_mg_out" -q 'PLANTED-ENV-VALUE' && ! grep_in "$_mg_out" -q 'UnrelatedEvent' \
+   && grep -q "logs ${_mg_job}-dl001 --all-containers --tail=20" "$_mg_log"; then
+  ok "…the snapshot's pods, the reaped pod's surviving events and its log tail read while it lived"
+else
+  bad "a deadline-killed Job is described from the snapshot" "out: ${_mg_out} log: $(cat "$_mg_log")"
+fi
+rm -rf "$_mg_dir"
+# the NEGATIVE CONTROL: no snapshot taken (the Job never outlived snapshot_after) — the pods are reported
+# reaped, nothing is invented, and the verdict is the same exit 1; the reaped pod's events are still named.
+_mgd_new
+_mg_out="$(_mg_run env HOSTING_MIGRATE_SNAPSHOT_AFTER=100000)"; _mg_rc=$?
+if [ "$_mg_rc" -eq 1 ] && grep_in "$_mg_out" -q "${_mg_job} FAILED" \
+   && grep_in "$_mg_out" -Fq "  pods: none carry the label job-name=${_mg_job} (reaped, or never created)" \
+   && ! grep_in "$_mg_out" -q 'as last seen' && ! grep_in "$_mg_out" -q 'stuck in' \
+   && grep_in "$_mg_out" -Fq "pod/${_mg_job}-dl001 Normal Pulled" \
+   && ! grep -q "logs ${_mg_job}-dl001" "$_mg_log"; then
+  ok "…the control: without a snapshot the pods read reaped, nothing invented, still exit 1"
+else
+  bad "no snapshot, no invented state" "rc=${_mg_rc} out: ${_mg_out} log: $(cat "$_mg_log")"
+fi
+rm -rf "$_mg_dir"
+
 # ── run.sh's migrate-first interlock (policy roll-migrates-first) ────────────────────────────────
 # 🚨 memex, 2026-09-24/25: the control instance's Hosting generation predated the migrate-first
 # Roll plan (Plugins #2219, held behind a seal), so it planned 2-step `set image` + hand-off rolls
