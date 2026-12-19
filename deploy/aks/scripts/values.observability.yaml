@@ -189,6 +189,26 @@ prometheus:
   server:
     nodeSelector:
       agentpool: system
+    # 🚨 A MEMORY BOUND, SO PROMETHEUS FAILS ALONE. Until 2026-12-19 the server declared no resources
+    # at all: BestEffort, no limit, on the two-node system pool (4 vCPU / 16 GiB each) that also
+    # carries Loki, Grafana, CoreDNS and the `az aks command invoke` pods. On 2026-12-15..18 one
+    # system node's free memory fell 6.7 GB -> 0.2 GB with Prometheus its largest tenant, and when
+    # it died at ~03:00Z on 12-18 that node got 11 GB back at once; the other system node was
+    # rebooted twice by AKS, the replacement Prometheus pods were evicted ~2,860 times, and Loki and
+    # the portals' readiness reads went down with the pool. Without a limit, Prometheus's growth is
+    # NODE memory pressure, and the kubelet answers that by evicting its neighbours.
+    # With the limit, the same growth is an OOMKill of this one container, restarted in place;
+    # the request reserves its share on the node so the scheduler does not overcommit the pool.
+    # Sized against the system node, not against Prometheus's last working set (which was never
+    # read): 4Gi beside Loki's 3Gi limit still leaves the node's system daemons their room.
+    # If Prometheus OOMKills at 4Gi, the fix is fewer series (read `prometheus_tsdb_head_series`
+    # and the top metric names by series count), not a higher limit on the system pool.
+    resources:
+      requests:
+        cpu: 250m
+        memory: 2Gi
+      limits:
+        memory: 4Gi
     # Bound the TSDB before the 8 GiB volume fills. Time retention alone can stall:
     # its cutoff advances with the newest compacted block, and compaction needs
     # free disk. Keep 25% available for WAL/head growth and temporary compaction

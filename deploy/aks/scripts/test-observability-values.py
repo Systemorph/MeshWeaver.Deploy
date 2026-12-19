@@ -42,11 +42,13 @@ PROMETHEUS_SERVER = {
     'retention': '15d',
     'extraArgs': {'storage.tsdb.retention.size': '6GB'},
     'persistentVolume': {'enabled': True, 'size': '8Gi'},
+    'resources': {'requests': {'cpu': '250m', 'memory': '2Gi'}, 'limits': {'memory': '4Gi'}},
 }
 
 
 def manifest(loki_config=None, promtail_config=None, omit_loki=False,
-             prometheus_args=None, prometheus_size='8Gi', omit_prometheus=False):
+             prometheus_args=None, prometheus_size='8Gi', omit_prometheus=False,
+             prometheus_resources=None):
     documents = []
     if not omit_loki:
         documents.append({
@@ -69,6 +71,9 @@ def manifest(loki_config=None, promtail_config=None, omit_loki=False,
                                      '--storage.tsdb.path=/data',
                                      '--storage.tsdb.retention.time=15d',
                                      '--storage.tsdb.retention.size=6GB'],
+                                 'resources': (PROMETHEUS_SERVER['resources']
+                                               if prometheus_resources is None
+                                               else prometheus_resources),
                                  'volumeMounts': [{'name': 'storage-volume', 'mountPath': '/data'}]}],
                  'volumes': [{'name': 'storage-volume', 'persistentVolumeClaim': {
                      'claimName': 'loki-prometheus-server'}}],
@@ -276,6 +281,30 @@ class CheckerVerdictTest(unittest.TestCase):
             '--storage.tsdb.retention.size=0.5B']))
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('positive', result.stdout)
+
+    def test_prometheus_without_memory_limit_fails(self):
+        """The 2026-12-18 shape: no limit, so growth became node pressure on the system pool."""
+        values = json.loads(json.dumps(self.CLEAN))
+        del values['prometheus']['server']['resources']['limits']
+        result = self.run_checker(values, rendered=manifest(prometheus_resources={
+            'requests': {'cpu': '250m', 'memory': '2Gi'}}))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('limits.memory', result.stdout)
+
+    def test_prometheus_limit_that_does_not_render_fails(self):
+        """Declared but not reaching the container (a mis-nested key) is as unbounded as none."""
+        result = self.run_checker(self.CLEAN, rendered=manifest(prometheus_resources={}))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('does not match', result.stdout)
+
+    def test_prometheus_request_above_limit_fails(self):
+        values = json.loads(json.dumps(self.CLEAN))
+        values['prometheus']['server']['resources'] = {
+            'requests': {'memory': '6Gi'}, 'limits': {'memory': '4Gi'}}
+        result = self.run_checker(values, rendered=manifest(
+            prometheus_resources=values['prometheus']['server']['resources']))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('must not exceed', result.stdout)
 
 
 if __name__ == '__main__':
