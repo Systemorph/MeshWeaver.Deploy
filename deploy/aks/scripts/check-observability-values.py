@@ -18,6 +18,10 @@ cover the components' different failure modes:
   STORAGE  Prometheus's actual CLI retention flags must match the declared budget, and its TSDB
            mount must resolve to a rendered PVC with at least 20% space outside that budget.
 
+  MEMORY   the rendered prometheus-server container must carry the declared memory request and
+           limit, with request <= limit. Without a limit its growth is NODE memory pressure on the
+           shared system pool (2026-12-18), not an OOMKill of Prometheus alone.
+
 Reports EVERY finding, never just the first, so one run tells you the whole story.
 
 Exit 0 = every leaf examined arrives unaltered AND the rendered Loki config is valid.
@@ -138,6 +142,43 @@ def verify_prometheus_storage(documents, values):
             findings.append('Prometheus retention.size and PVC capacity must both be positive')
         elif retained * 5 > available * 4:
             findings.append('Prometheus retention.size must be at most 80% of PVC capacity; reserve compaction space')
+    except ValueError as error:
+        findings.append(str(error))
+    return findings
+
+
+def memory_bytes(value):
+    """Kubernetes memory quantities (Ki/Mi/Gi…, K/M/G…, plain bytes)."""
+    return storage_bytes(value)
+
+
+def verify_prometheus_memory(documents, values):
+    """The rendered prometheus-server container must be memory-BOUNDED as declared."""
+    deployments = [d for d in documents if d.get('kind') == 'Deployment'
+                   and d.get('metadata', {}).get('name') == 'loki-prometheus-server']
+    if len(deployments) != 1:
+        return []  # verify_prometheus_storage already reports the missing workload
+    pod = deployments[0].get('spec', {}).get('template', {}).get('spec', {})
+    containers = [c for c in pod.get('containers', []) if c.get('name') == 'prometheus-server']
+    if len(containers) != 1:
+        return []
+    rendered = containers[0].get('resources') or {}
+    declared = values.get('prometheus', {}).get('server', {}).get('resources') or {}
+    findings = []
+    for kind in ('requests', 'limits'):
+        want = (declared.get(kind) or {}).get('memory')
+        got = (rendered.get(kind) or {}).get('memory')
+        if want is None:
+            findings.append(f'declare prometheus.server.resources.{kind}.memory explicitly — an '
+                            f'unbounded Prometheus turns its growth into node memory pressure')
+        elif str(got) != str(want):
+            findings.append(f'rendered Prometheus memory {kind} {got!r} does not match the '
+                            f'declared prometheus.server.resources.{kind}.memory {want!r}')
+    if findings:
+        return findings
+    try:
+        if memory_bytes(rendered['requests']['memory']) > memory_bytes(rendered['limits']['memory']):
+            findings.append('Prometheus memory request must not exceed its memory limit')
     except ValueError as error:
         findings.append(str(error))
     return findings
@@ -319,6 +360,7 @@ def main():
                         f"as {actual!r} — the chart overrode it.")
 
     findings += verify_prometheus_storage(documents, effective_values)
+    findings += verify_prometheus_memory(documents, effective_values)
 
     # The binary half. Unconditional: it does not ask whether anyone set `loki.config`, because the
     # defaults the chart supplies are just as capable of being invalid as anything we add.
@@ -346,7 +388,8 @@ def main():
           f"{', '.join(sorted(rendered))}, and the rendered Loki configuration is accepted by the "
           f"Loki binary itself (the check that carries {', '.join(verbatim)}, whose chart merges "
           f"`config` through verbatim). Prometheus retention matches its declared CLI settings "
-          f"and uses at most 80% of its rendered PVC capacity.")
+          f"and uses at most 80% of its rendered PVC capacity; its memory request and limit render "
+          f"as declared.")
     return 0
 
 
