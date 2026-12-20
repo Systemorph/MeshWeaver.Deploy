@@ -2198,6 +2198,11 @@ env PATH="$LA/stubs:$STUBS:$PATH" HOME="$LA/home" MEMEX_LOCAL_HOME="$LA/home/.me
 pkill -f "$LA/home/.memex-local/port-forward.sh" 2>/dev/null; sleep 1
 ! grep -nE 'launchctl (bootstrap|bootout) "gui/\$\(id -u\)"' "$CLI" >/dev/null && ok "memex-local loads no agent straight into gui/<uid> any more (every site goes through la_load/la_unload)" \
   || bad "a gui-only launchctl site is left" "$(grep -nE 'launchctl (bootstrap|bootout) "gui/\$\(id -u\)"' "$CLI")"
+AR="$(awk '/^cmd_autoroll\(\) \{/,/^}$/' "$CLI")"
+grep -q 'la_load "$AUTOROLL_PLIST"' <<<"$AR" && grep -q 'la_unload "$AUTOROLL_PLIST"' <<<"$AR" && grep -q 'la_loaded "$AUTOROLL_LABEL"' <<<"$AR" \
+  && ! grep -qE 'launchctl (load|unload|list)' <<<"$(grep -v '^ *#' <<<"$AR")" \
+  && ok "auto-roll loads, unloads and reads its agent through the launchd rule (never a gui-only 'launchctl load', which aborts with nobody at the console)" \
+  || bad "auto-roll still uses launchctl load/unload/list" "$(grep -nE 'launchctl (load|unload|list)' <<<"$AR")"
 rm -rf "$LA"
 
 echo "── auto-update: a Homebrew install follows the tap by default ────"

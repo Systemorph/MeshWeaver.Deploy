@@ -537,6 +537,77 @@ rm -f "$BG/home/.memex-local/launchd-bg/com.evil.plist"
 grep -q 'step_background_agents "$user"' "$FB" && awk '/^main\(\) \{/{on=1} on' "$FB" | grep -q 'step_background_agents' \
   && ok "main runs the Background-agent step every run" || bad "main wires step_background_agents" "missing"
 
+echo "── at boot + the auto-update daemon: a restarted headless Mac needs no login and no sudo (1.17.0) ──"
+AB="$T/ab"; mkdir -p "$AB/bin" "$AB/ld" "$AB/fbin" "$AB/state" "$AB/logs" "$AB/home/.memex-local" "$AB/home/Library/LaunchAgents" "$AB/brew/bin"
+printf '#!/bin/bash\nexit 0\n' > "$AB/brew/bin/memex-local"; chmod +x "$AB/brew/bin/memex-local"
+cat > "$AB/bin/launchctl" <<STUB
+#!/bin/bash
+echo "launchctl \$*" >> "$AB/calls"
+case "\$1 \$2" in
+  "print system/com.memex.local.autoupdate") [ -e "$AB/au-loaded" ] && exit 0; exit 113 ;;
+  "print gui/"*|"print user/"*) exit 113 ;;
+  "bootstrap system") [ -n "\${AB_BOOT_FAIL:-}" ] && exit 5; : > "$AB/au-loaded"; exit 0 ;;
+esac
+exit 0
+STUB
+printf '#!/bin/bash\n[ "$1" = -u ] && shift 2\nexec "$@"\n' > "$AB/bin/sudo"
+chmod +x "$AB/bin/launchctl" "$AB/bin/sudo"
+abrun() { : > "$AB/calls"; OUT="$(FB_EVAL="$1; echo RC=\$?" fb PATH="$AB/bin:$PATH" FLEET_USER_HOME="$AB/home" FLEET_STATE_DIR="$AB/state" FLEET_LOG_DIR="$AB/logs" \
+  FLEET_LAUNCHDAEMONS_DIR="$AB/ld" FLEET_BIN_DIR="$AB/fbin" FLEET_BREW_PREFIX="$AB/brew" "${@:2}" 2>&1)"; }
+# the boot daemon: runs THIS script's load-agents from the root-owned copy, at load, never on an interval
+abrun 'boot_agents_plist > "'"$AB"'/boot.plist"'
+python3 -I -c 'import plistlib,sys; d=plistlib.load(open(sys.argv[1],"rb")); sys.exit(0 if d["Label"]=="com.meshweaver.fleet.agents-at-boot" and d["ProgramArguments"]==["/bin/bash",sys.argv[2]+"/fleet-bootstrap.sh","load-agents"] and d["RunAtLoad"] is True and "StartInterval" not in d else 1)' "$AB/boot.plist" "$AB/fbin" \
+  && ok "the boot LaunchDaemon parses, runs the root-owned copy's load-agents at load, and has no interval" || bad "boot plist" "$(cat "$AB/boot.plist")"
+abrun 'step_boot_agents'
+[ -f "$AB/ld/com.meshweaver.fleet.agents-at-boot.plist" ] && cmp -s "$FB" "$AB/fbin/fleet-bootstrap.sh" && grep -q '^ok ' "$AB/state/agents-at-boot" \
+  && ! grep -q 'bootstrap system' "$AB/calls" \
+  && ok "step_boot_agents installs the plist and the script copy (reading ok) and does not run it now (this run loads the agents itself)" || bad "step_boot_agents" "$OUT $(cat "$AB/calls")"
+abrun 'step_boot_agents'
+case "$OUT" in *"installing com.meshweaver.fleet.agents-at-boot"*) bad "step_boot_agents is idempotent" "$OUT" ;; *"RC=0"*) ok "a second run finds it in place and rewrites nothing" ;; *) bad "boot idempotent" "$OUT" ;; esac
+# load-agents: the owner's Background copies, at boot, with nobody at the console
+mkdir -p "$AB/home/.memex-local/launchd-bg"; : > "$AB/home/.memex-local/fleet.yaml"
+printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>com.memex.local.backlease</string></dict></plist>\n' > "$AB/home/.memex-local/launchd-bg/com.memex.local.backlease.plist"
+: > "$AB/calls"
+OUT="$(env PATH="$AB/bin:$PATH" FLEET_BOOTSTRAP_DRY_RUN=1 FLEET_CONSOLE_USER=root FLEET_OWNER_USER="$ME" FLEET_USER_HOME="$AB/home" FLEET_STATE_DIR="$AB/state" FLEET_LOG_DIR="$AB/logs" \
+  FLEET_USERS_DIR="$T/nousers" FLEET_MANAGED_PREFS="$T/none" bash "$FB" load-agents 2>&1)"; RC=$?
+case "$RC:$OUT" in 0:*"load-agents: at boot, for $ME"*"DRY-RUN: launchctl bootstrap user/$MYUID $AB/home/.memex-local/launchd-bg/com.memex.local.backlease.plist"*) ok "'load-agents' (the boot daemon's run) loads the joined owner's Background copies into user/<uid> with nobody logged in" ;;
+  *) bad "load-agents" "rc=$RC $OUT" ;; esac
+case "$OUT" in *"tailscale"*|*"homebrew"*|*"memex: "*) bad "load-agents runs nothing but the agents" "$OUT" ;; *) ok "…and nothing else (no network, no install, no join)" ;; esac
+# the auto-update daemon for a joined owner
+DPL="$AB/ld/com.memex.local.autoupdate.plist"; GPL="$AB/home/Library/LaunchAgents/com.memex.local.autoupdate.plist"
+rm -f "$AB/home/.memex-local/fleet.yaml"
+abrun "step_autoupdate_daemon $ME"
+[ ! -e "$DPL" ] && ! grep -q bootstrap "$AB/calls" && ok "a Mac that has not joined gets no auto-update daemon" || bad "unjoined autoupdate" "$OUT"
+: > "$AB/home/.memex-local/fleet.yaml"; : > "$AB/home/.memex-local/autoupdate.off"
+abrun "step_autoupdate_daemon $ME"
+[ ! -e "$DPL" ] && grep -q '^off ' "$AB/state/autoupdate" && ok "an owner who said 'autoupdate off' keeps it off (reading off, no daemon)" || bad "opted out" "$OUT"
+rm -f "$AB/home/.memex-local/autoupdate.off"; : > "$GPL"
+abrun "step_autoupdate_daemon $ME"
+case "$OUT" in *"RC=0"*) ;; *) bad "autoupdate daemon install" "$OUT" ;; esac
+python3 -I -c 'import plistlib,sys; d=plistlib.load(open(sys.argv[1],"rb")); sys.exit(0 if d["Label"]=="com.memex.local.autoupdate" and d["UserName"]==sys.argv[2] and d["ProgramArguments"]==[sys.argv[3]+"/bin/memex-local","autoupdate","_tick"] and d["RunAtLoad"] is True and d["EnvironmentVariables"]["HOME"]==sys.argv[4] else 1)' "$DPL" "$ME" "$AB/brew" "$AB/home" \
+  && grep -q "^launchctl bootstrap system $DPL" "$AB/calls" && [ ! -e "$GPL" ] && grep -q '^ok ' "$AB/state/autoupdate" \
+  && ok "a joined Mac gets the auto-update tick as a system daemon running memex-local AS the owner, loaded now; the gui agent is removed (one ticking copy)" || bad "autoupdate daemon" "$(cat "$DPL" 2>&1) $(cat "$AB/calls")"
+before="$(cat "$DPL")"; abrun "step_autoupdate_daemon $ME"
+[ "$(cat "$DPL")" = "$before" ] && ! grep -q 'bootstrap system' "$AB/calls" && ok "loaded and in place: the next run changes nothing" || bad "autoupdate idempotent" "$(cat "$AB/calls")"
+rm -f "$AB/au-loaded"; printf '%s\n' "${before/autoupdate.log/autoupdate.log}" | sed 's|<key>LOGNAME</key>|<key>MEMEX_CHANNEL</key><string>stable</string><key>LOGNAME</key>|' > "$DPL"; own="$(cat "$DPL")"
+abrun "step_autoupdate_daemon $ME"
+[ "$(cat "$DPL")" = "$own" ] && grep -q "^launchctl bootstrap system $DPL" "$AB/calls" && ok "the owner's own --system daemon (its channel kept) is never rewritten — only loaded when launchd does not list it" || bad "own daemon kept" "$(cat "$AB/calls")"
+rm -f "$AB/au-loaded"; sed "s|<string>$ME</string>|<string>someone-else</string>|" "$DPL" > "$DPL.x" && mv "$DPL.x" "$DPL"; other="$(cat "$DPL")"
+abrun "step_autoupdate_daemon $ME"
+case "$OUT" in *"another account"*"RC=1"*) [ "$(cat "$DPL")" = "$other" ] && ! grep -q 'bootstrap system' "$AB/calls" && ok "a daemon of another account is left alone and the step fails, naming why" || bad "other account changed" "$(cat "$AB/calls")" ;; *) bad "other account" "$OUT" ;; esac
+rm -f "$DPL"
+abrun "step_autoupdate_daemon $ME" AB_BOOT_FAIL=1
+case "$OUT" in *"FAILED to load system/com.memex.local.autoupdate"*"RC=1"*) grep -q '^failed ' "$AB/state/autoupdate" && ok "a refused load fails the step (reading failed)" || bad "boot fail reading" "" ;; *) bad "boot fail" "$OUT" ;; esac
+# the same job memex-local's own --system path writes, so its status/off read and remove either
+ML="$HERE/../../homebrew/bin/memex-local"
+for k in '<key>Label</key><string>${AUTOUPDATE_LABEL}</string>' '<string>autoupdate</string><string>_tick</string>' '<key>StartInterval</key><integer>900</integer>' '<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>' '<key>UserName</key><string>${user}</string>'; do
+  grep -qF "$k" "$ML" && grep -qF "$k" "$FB" || bad "the bootstrap's auto-update daemon matches memex-local's --system plist ($k)" ""
+done
+grep -q 'readonly AUTOUPDATE_LABEL="com.memex.local.autoupdate"' "$ML" && ok "the bootstrap's auto-update daemon is memex-local's --system job (label, program, interval, KeepAlive, UserName)" || bad "autoupdate label drift" ""
+awk '/^main\(\) \{/{on=1} on' "$FB" | grep -q 'step_boot_agents' && awk '/^main\(\) \{/{on=1} on' "$FB" | grep -q 'step_autoupdate_daemon "$user"' \
+  && grep -q 'load-agents) load_agents_main' "$FB" && ok "main installs both every run, and the script answers load-agents" || bad "1.17.0 wiring" ""
+rm -rf "$AB"
+
 echo "── the second Mac Studio's defects, pinned (2026-11-09) ─────────────"
 # Defect 2 (bootstrap 1.3.2, Deploy #214): the Command Line Tools come FIRST — a failed install stops the run before
 # `brew install` (which would refuse with "No developer tools installed").
