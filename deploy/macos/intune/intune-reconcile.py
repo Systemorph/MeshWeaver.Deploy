@@ -146,6 +146,28 @@ class GraphError(Exception):
         self.status = status
 
 
+def name_key(name):
+    """A display name with every dash (hyphen, en dash, em dash, minus …) read as '-' and whitespace collapsed: the
+    form two names a person cannot tell apart in a portal share."""
+    return " ".join(re.sub(r"[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D-]", "-", name or "").split()).casefold()
+
+
+def held_token_names(tokens, declared):
+    """What the AWAITING line says about the tokens Intune DOES hold. A token's name is not a secret (the token is),
+    so the names are listed: an exact-name match that fails silently on an em dash typed as a hyphen is the defect
+    this exists for (MeshWeaver.Deploy#670). A name that differs only in dashes or whitespace is called out; it is
+    still not taken for the declared one — the declared name is the contract, renaming one side is a person's call."""
+    names = sorted({t.get("tokenName") or "" for t in tokens} - {""})
+    if not names:
+        return "Intune holds no enrollment program token yet"
+    near = [n for n in names if name_key(n) == name_key(declared)]
+    said = "Intune holds: " + ", ".join(f'"{n}"' for n in names)
+    if near:
+        said += (f' — "{near[0]}" differs from the declared name only in dashes or whitespace: rename the token in '
+                 "Intune or declare its name in the spec")
+    return said
+
+
 def short(i):
     return (i or "")[:8] + ("…" if i and len(i) > 8 else "")
 
@@ -1277,7 +1299,8 @@ class Reconcile:
             self.pending += 1
             self.line("AWAITING", what, "awaiting the ABM token — no enrollment program token of this name in Intune "
                       "(the owner exchanges it in two portals: Intune's public key → an ABM MDM server, its server token "
-                      "back to Intune, named exactly as declared)", "nothing")
+                      "back to Intune, named exactly as declared); " + held_token_names(self.g.list(DEP), tok["tokenName"]),
+                      "nothing")
             for pr in ep["profiles"]:
                 self.pending += 1
                 self.line("AWAITING", f"enrollment profile {pr['key']} \"{pr['displayName']}\"", "waits for the ABM token",
@@ -2115,6 +2138,18 @@ def self_test():
     rc, lines, g = run(wrong_name, False, ade)
     expect("ADE (negative control): a token of ANOTHER name is not taken for the declared one — still AWAITING",
            rc == 0 and any(ln.startswith("AWAITING") for ln in lines), lines)
+    expect("ADE: the AWAITING line names the tokens Intune holds (#670), and says when it holds none",
+           any(ln.startswith("AWAITING") and '"Some other token"' in ln and "differs" not in ln for ln in lines)
+           and any(ln.startswith("AWAITING") and "holds no enrollment program token" in ln
+                   for ln in run(copy.deepcopy(base), False, ade)[1]), lines)
+    hyphen = copy.deepcopy(base)
+    hyphen["dep"] = {"t0": {"id": "t0", "tokenName": "Fleet -  Apple Business Manager", "tokenExpirationDateTime": "2099-01-01T00:00:00Z"}}
+    rc, lines, g = run(hyphen, True, ade)
+    expect("ADE: a token whose name differs only in a hyphen for the em dash (and whitespace) is called out by name on "
+           "the AWAITING line, and is still not taken for the declared one — nothing written",
+           rc == 0 and not any(DEP in w[1] for w in g.writes)
+           and any(ln.startswith("AWAITING") and '"Fleet -  Apple Business Manager"' in ln
+                   and "only in dashes or whitespace" in ln for ln in lines), lines)
 
     def with_token(**over):
         t = copy.deepcopy(base)
