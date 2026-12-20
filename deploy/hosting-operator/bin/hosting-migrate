@@ -331,6 +331,7 @@ failure_report() {
       | (if length > $cap then "  (\(length) pods; the newest \($cap) shown)" else empty end),
         (.[0:$cap][]
          | "  pod \(.metadata.name): phase \(.status.phase // "?")"
+             + (if .spec.nodeName then " on node \(.spec.nodeName)" else "" end)
              + (if .status.reason then " (\(.status.reason)" + (if .status.message then ": \(.status.message | oneline)" else "" end) + ")" else "" end),
            (.status.conditions[]? | select(.status == "False" and .reason != null and .type == "PodScheduled")
             | "    \(.type): \(.reason) — \(.message // "" | oneline)"),
@@ -343,11 +344,15 @@ failure_report() {
           .metadata.name as $pod | [statuses[] | select(failed_container or .state.waiting)] | first
           | if . == null then empty else "pod \($pod): \(.kind) \(.name) \(cstate)" end end')" || pod_cause=""
     # No pod FAILED (a Job past its deadline): the cause is where the newest pod was STUCK — the first
-    # container that is not finished, else the scheduler's refusal.
+    # container that is not finished, else the scheduler's refusal — and on WHICH NODE. The node names a
+    # node-local cause: on 2026-12-20 every control roll's migration pod sat in PodInitializing on one
+    # node whose CNS refused sandboxes, the report printed the events but not the node, and finding it
+    # took a separate governed read.
     [ -n "$pod_cause" ] || pod_cause="$(diag_jq pods "$diag_pods_json" -r --argjson chars "$diag_chars" "${diag_jq_defs}"'
       .items | sort_by(.metadata.creationTimestamp // "") | last
       | if . == null then empty else
-          .metadata.name as $pod | (.status.phase // "?") as $phase
+          .metadata.name as $pod
+          | ((.status.phase // "?") + (if .spec.nodeName then ", node \(.spec.nodeName)" else "" end)) as $phase
           | ([statuses[] | select((.state.terminated.reason // "") != "Completed")] | first) as $c
           | ([.status.conditions[]? | select(.type == "PodScheduled" and .status == "False")] | first) as $s
           | if $c != null then "pod \($pod) (phase \($phase)) stuck in \($c.kind) \($c.name): \($c | cstate)"
