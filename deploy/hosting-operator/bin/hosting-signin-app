@@ -181,7 +181,7 @@ if [ -n "$per_machine" ] || [ -n "$domain" ] || [ -n "$seal_to" ] || [ -n "$item
        while [ "$rc" -ne 0 ] && [ "$waited" -lt "${HOSTING_GRAPH_REPLICATION_WAIT:-180}" ] \
              && { grep -qiE "$backing" <<< "${HOSTING_PROBE_ERR:-}" \
                   || { [ "$outcome" = created ] && grep -qiE "does not exist|not found|Request_ResourceNotFound" <<< "${HOSTING_PROBE_ERR:-}"; }; }; do
-         sleep "${HOSTING_GRAPH_REPLICATION_STEP:-10}"; waited=$((waited + 10))
+         sleep 10; waited=$((waited + 10))
          # A create is not a read: an earlier attempt may have LANDED although its answer was
          # "not found". Re-read first, and create again only while the principal is still absent.
          hosting::probe output az ad sp show --id "$app_id" --query id -o tsv
