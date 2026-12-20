@@ -4873,6 +4873,46 @@ refuses_hard "an ARM read the identity may not make is REFUSED by name, not 'not
   env PATH="$AU_STUBS:$PATH" HOSTING_AKS_FIXTURE="$_au_fix" HOSTING_AKS_STATE="$_au_state" HOSTING_UPGRADE_STATE="$_au_state" \
   hosting-aks-upgrade facts --resource-group memex-aks-rg --cluster example-aks
 
+# MeshWeaver.Deploy#711: a namespace's pod list over the kernel's 128 KiB single-argument limit. Handed to
+# jq through argv it was E2BIG — jq never ran, the row was empty, and facts printed an EMPTY aks_facts=
+# and exited 0. 40 pods with a 4 KiB env each ≈ 200 KiB of kubectl JSON.
+_au_new
+jq --arg pad "$(head -c 4096 /dev/zero | tr '\0' x)" '.items[0] as $p0
+  | .items = [range(0; 40) | . as $i | $p0 | .metadata.name = "memex-portal-big-\($i)"
+      | .spec.containers[0].env = [{name: "PAD", value: $pad}]]' "$AU_FIXTURES/pods-memex.json" > "$_au_fix/pods-memex.json"
+_au_big="$(wc -c < "$_au_fix/pods-memex.json" | tr -d ' ')"
+_au_out="$(_au facts)"; _au_rc=$?
+_au_facts="$(printf '%s\n' "$_au_out" | sed -n 's/.*::hosting:: aks_facts=//p' | base64 -d 2>/dev/null)"
+if [ "$_au_big" -gt 131072 ] && [ "$_au_rc" -eq 0 ] && [ "$(jq -r '.portals[0].pods | length' <<<"$_au_facts" 2>/dev/null)" = "40" ] \
+   && ! grep_in "$_au_out" -q "Argument list too long"; then
+  ok "a pod list over 128 KiB (${_au_big} bytes) reaches the facts whole — no kubectl document goes to jq through argv (#711)"
+else
+  bad "a pod list over 128 KiB reaches the facts whole (#711)" "size=${_au_big} rc=${_au_rc} pods=$(jq -r '.portals[0].pods | length' <<<"$_au_facts" 2>&1) out=$(printf '%s' "$_au_out" | tail -5)"
+fi
+_au_out="$(_au gate --strict)"; _au_rc=$?
+if [ "$_au_rc" -eq 0 ] && grep_in "$_au_out" -q "::hosting:: aks_gate=healthy" && grep_in "$_au_out" -q "healthy: 1 portal(s) converged"; then
+  ok "the gate reads the same 128 KiB+ pod list — its portal counted, not dropped (#711)"
+else
+  bad "the gate reads the same 128 KiB+ pod list (#711)" "rc=${_au_rc} out=$(printf '%s' "$_au_out" | tail -5)"
+fi
+
+# #711, the swallowed half: a portal row that cannot be composed is FATAL — facts exits non-zero and
+# reports NO aks_facts line, rather than an empty one that looks like a read.
+_au_new
+printf '{"items": [ not json' > "$_au_fix/pods-memex.json"
+_au_out="$(_au facts)"; _au_rc=$?
+if [ "$_au_rc" -ne 0 ] && ! grep_in "$_au_out" -q "aks_facts=" && grep_in "$_au_out" -q "hosting-aks-upgrade: ERROR: "; then
+  ok "a portal row that cannot be composed stops facts with an ERROR and no aks_facts line (#711)"
+else
+  bad "a portal row that cannot be composed stops facts (#711)" "rc=${_au_rc} out=$(printf '%s' "$_au_out" | tail -5)"
+fi
+_au_out="$(_au gate --strict)"; _au_rc=$?
+if [ "$_au_rc" -ne 0 ] && ! grep_in "$_au_out" -q "aks_gate=healthy"; then
+  ok "the gate does not call a cluster healthy over a portal row it could not compose (#711)"
+else
+  bad "the gate does not call a cluster healthy over an uncomposed row (#711)" "rc=${_au_rc} out=$(printf '%s' "$_au_out" | tail -5)"
+fi
+
 # the pre-flight gate
 _au_new
 emits "gate --strict passes a converged, healthy cluster" "::hosting:: aks_gate=healthy" \
