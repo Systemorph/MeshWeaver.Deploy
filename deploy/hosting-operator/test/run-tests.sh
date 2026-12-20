@@ -7149,6 +7149,26 @@ if command -v openssl >/dev/null 2>&1; then
   case "$_sa_out" in *"::hosting:: signin_app=created"*"::hosting:: signin_secret=sealed"*) ok "…and signin_app=created, signin_secret=sealed" ;; *) bad "per-machine outcome facts" "said: ${_sa_out}" ;; esac
   rm -rf "$_sa_state"
 
+  # #668: the create of the principal lands on a replica that has not seen the new app yet — Graph answers "the
+  # backing application … must in the local tenant". That is replication, never a right: waited out, then created.
+  # A `sleep` stub ahead of the az stub: the script's own 10 s ticks are counted, not slept, so the reported
+  # seconds are the script's real arithmetic and the suite stays fast.
+  SA_SLEEP="$(mktemp -d)"; printf '#!/usr/bin/env bash\necho "sleep $*" >> "%s/slept"\n' "$SA_SLEEP" > "$SA_SLEEP/sleep"; chmod +x "$SA_SLEEP/sleep"
+  SA_STUBS_SAVED="$SA_STUBS"; SA_STUBS="$SA_SLEEP:$SA_STUBS"
+  sa HOSTING_SA_SP_LAG=2 -- "${PM_ARGS[@]}"
+  [ "$_sa_rc" -eq 0 ] && [ "$(grep -c 'ad sp create' "$_sa_state/az.log")" -eq 3 ] && [ "$(grep -c '^sleep 10$' "$SA_SLEEP/slept")" -eq 2 ] \
+    && case "$_sa_out" in *"waited    20 s for Graph to replicate app"*"created   the service principal"*) true ;; *) false ;; esac \
+    && ok "per-machine app: a principal create refused as 'backing application … local tenant' is replication — retried until it lands" \
+    || bad "sp create replication retry" "exited ${_sa_rc}: ${_sa_out} az saw: $(cat "$_sa_state/az.log")"
+  rm -rf "$_sa_state"
+  : > "$SA_SLEEP/slept"
+  sa HOSTING_SA_APPS=0e5a1d2c-0000-4000-8000-0000000000c5 HOSTING_SA_SP_LAG=99 HOSTING_GRAPH_REPLICATION_WAIT=30 -- "${PM_ARGS[@]}"
+  SA_STUBS="$SA_STUBS_SAVED"
+  [ "$_sa_rc" -ne 0 ] && [ "$(grep -c '^sleep 10$' "$SA_SLEEP/slept")" -eq 3 ] && case "$_sa_out" in *"Graph replication: app 0e5a1d2c-0000-4000-8000-0000000000c5"*"after 30 s"*"not a missing right"*) case "$_sa_out" in *"needs Microsoft Graph Application.ReadWrite.OwnedBy"*) false ;; *) true ;; esac ;; *) false ;; esac \
+    && ok "…past the wait (a found app too: 3 × 10 s against a 30 s bound) it fails naming Graph replication and the real seconds, never the permission" \
+    || bad "sp create replication message" "exited ${_sa_rc}: ${_sa_out} slept: $(cat "$SA_SLEEP/slept")"
+  rm -rf "$_sa_state" "$SA_SLEEP"
+
   # Found (idempotent): an app of that name exists with a foreign URI; the missing ones are ADDED, the existing kept.
   sa HOSTING_SA_APPS=0e5a1d2c-0000-4000-8000-0000000000c3 HOSTING_SA_REDIRECTS="https://keep.example.test/signin-microsoft" HOSTING_SA_SP=1 -- "${PM_ARGS[@]}"
   [ "$_sa_rc" -eq 0 ] && ok "per-machine app: an existing app of that name is reused" || bad "per-machine found" "exited ${_sa_rc}: ${_sa_out}"

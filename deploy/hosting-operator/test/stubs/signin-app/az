@@ -12,6 +12,8 @@
 # Per-machine mode (--per-machine) additionally:
 #   HOSTING_SA_APPS           newline-separated app ids `ad app list --display-name` answers (default: none)
 #   HOSTING_SA_SP=1           `ad sp show` finds the service principal (default: absent → `ad sp create`)
+#   HOSTING_SA_SP_LAG=N       the first N `ad sp create` calls answer Graph's replication refusal ("the backing
+#                             application … must in the local tenant"), as a replica that has not seen the app does
 #   state/redirects           written by `ad app create` / `ad app update`; `ad app show` answers it when present
 #   state/credentials         `ad app credential reset` appends its --display-name; `delete` removes it
 #
@@ -45,6 +47,8 @@ case "${1:-} ${2:-} ${3:-}" in
     [ "${HOSTING_SA_SP:-0}" = "1" ] && { printf '%s\n' "sp-object-id"; exit 0; }
     echo "ERROR: Resource does not exist or one of its queried reference-property objects are not present." >&2; exit 3 ;;
   "ad sp create")
+    n=$(( $(cat "$state/sp-create-calls" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$state/sp-create-calls"
+    [ "$n" -le "${HOSTING_SA_SP_LAG:-0}" ] && { echo "ERROR: When using this permission, the backing application of the service principal being created must in the local tenant" >&2; exit 1; }
     printf '%s\n' "sp-object-id"; : > "$state/sp-created"; exit 0 ;;
   "ad app show")
     [ -f "$state/redirects" ] && [ "${HOSTING_SA_GRAPH_DENIED:-0}" != "1" ] && { cat "$state/redirects"; exit 0; }
