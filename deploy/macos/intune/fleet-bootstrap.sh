@@ -126,7 +126,8 @@ log() {
 # fleet-loader.sh, this is the bootstrap's: the loader execs the bootstrap, so its exit IS the script's).
 fail_to_stderr() {
   { printf 'fleet-bootstrap %s: FAILED (exit %s) — %s\n' "$FLEET_BOOTSTRAP_VERSION" "$1" "${LAST_LOG:-no step logged}"
-    grep -E 'FAILED|failed' "$LOG_DIR/fleet-bootstrap.log" 2>/dev/null | tail -n 5; } >&2
+    # only THIS run's lines: the log is kept across runs, and a FAILED line from an earlier run is no reason for this one
+    tail -n "+$(( ${RUN_LOG_FROM:-0} + 1 ))" "$LOG_DIR/fleet-bootstrap.log" 2>/dev/null | grep -E 'FAILED|failed' | tail -n 5; } >&2
 }
 
 # Runs a command that CHANGES the machine — or prints it under FLEET_BOOTSTRAP_DRY_RUN=1.
@@ -1727,6 +1728,8 @@ poll_join_main() {
 }
 
 main() {
+  # where this run's lines start in the kept log (fail_to_stderr reports from here on)
+  RUN_LOG_FROM="$({ wc -l < "$LOG_DIR/fleet-bootstrap.log"; } 2>/dev/null | tr -d ' ')"; RUN_LOG_FROM="${RUN_LOG_FROM:-0}"
   [ "$(id -u)" = "0" ] || [ "${FLEET_BOOTSTRAP_DRY_RUN:-}" = "1" ] || { log "must run as root (the device-management layer runs it as system)"; exit 2; }
   local user machine failed=0
   if ! user="$(console_user)"; then

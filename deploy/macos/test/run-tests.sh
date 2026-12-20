@@ -613,9 +613,10 @@ OUT="$(env FLEET_TS_FORMULA_API="file://$T/tailscale.json" FLEET_BOOTSTRAP_DRY_R
   FLEET_MANAGED_PREFS="$T/none" FLEET_MACHINE_ID=studio-2 FLEET_ACCOUNT_POLICIES_FILE="$T/nopol.plist" FLEET_USER_ACCOUNT_POLICIES_FILE="$T/nopol.plist" FLEET_ACCOUNT_POLICY_DATA_FILE="$T/nopol.plist" bash "$FB" 2>&1)"; RC=$?
 case "$RC:$OUT" in 0:*) bad "a run without the owner's answers exits 0" "$OUT" ;; *"AcceptJobs is absent"*) case "$OUT" in *"homebrew:"*) bad "nothing is installed before the answers" "$OUT" ;; *) ok "a run without the owner's answers exits non-zero BEFORE installing anything, naming the keys" ;; esac ;; *) bad "unanswered run" "rc=$RC $OUT" ;; esac
 # #667: a failed run says why on STDERR (Intune keeps stderr of a failed script; stdout alone reads as 'Unknown')
+mkdir -p "$T/palog2" && echo "2026-01-01T00:00:00Z fleet-bootstrap 0.0.0: EARLIER-RUN step FAILED" > "$T/palog2/fleet-bootstrap.log"
 ERR="$(env FLEET_TS_FORMULA_API="file://$T/tailscale.json" FLEET_BOOTSTRAP_DRY_RUN=1 FLEET_CONSOLE_USER=jroe FLEET_USER_HOME="$T/home" FLEET_BREW_PREFIX="$T/brew" FLEET_LOG_DIR="$T/palog2" \
   FLEET_MANAGED_PREFS="$T/none" FLEET_MACHINE_ID=studio-2 FLEET_ACCOUNT_POLICIES_FILE="$T/nopol.plist" FLEET_USER_ACCOUNT_POLICIES_FILE="$T/nopol.plist" FLEET_ACCOUNT_POLICY_DATA_FILE="$T/nopol.plist" bash "$FB" 2>&1 >/dev/null)"; RC=$?
-case "$RC:$ERR" in 1:*"FAILED (exit 1)"*"AcceptJobs is absent"*) ok "a failed bootstrap run puts its reason on stderr (Intune shows stderr, never 'Unknown')" ;; *) bad "failed run reason on stderr" "rc=$RC stderr=$ERR" ;; esac
+case "$RC:$ERR" in *EARLIER-RUN*) bad "a failed run's stderr carries only THIS run's lines" "stderr=$ERR" ;; 1:*"FAILED (exit 1)"*"AcceptJobs is absent"*) ok "a failed bootstrap run puts its reason on stderr (Intune shows stderr, never 'Unknown')" ;; *) bad "failed run reason on stderr" "rc=$RC stderr=$ERR" ;; esac
 
 # Defect 4 (Mac half): the fleet local CA, trusted by profile, ends the wait on `mkcert -install`.
 MINT="$MACOS/fleet-ca/mint-fleet-ca.sh"
