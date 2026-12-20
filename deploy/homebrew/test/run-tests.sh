@@ -1662,6 +1662,13 @@ OUT="$(mp_env "$CLI" backlease accept tokens --off </dev/null 2>&1)"; RC=$?
   && ok "accept tokens --off withdraws tokens only; jobs, the ceilings and the enrolment stand" || bad "accept --off" "rc=$RC $OUT $(cat "$BLF")"
 mp_env "$CLI" backlease accept tokens --from '*.meshweaver.cloud' --models qwen3.8:27b-mlx --residency CH </dev/null >/dev/null 2>&1
 has 'Hosting__BackLease__Accept__Tokens__Enabled: "true"' && ok "accept tokens --from … switches tokens back on" || bad "accept tokens on" "$(cat "$BLF")"
+# the bootstrap's convergence (fleet-bootstrap.sh, MeshWeaver.Deploy#664) passes EVERY declared list, empty ones as `--x=`: an
+# empty value CLEARS that list (a profile that dropped a narrowing), the others stand as given
+mp_env "$CLI" backlease accept jobs --from=control.net.meshweaver.cloud --channels=mac --repos=Systemorph/MeshWeaver.Plugins </dev/null >/dev/null 2>&1
+OUT="$(mp_env "$CLI" backlease accept jobs --from=control.net.meshweaver.cloud --channels= --repos= </dev/null 2>&1)"; RC=$?
+[ "$RC" = 0 ] && has 'Hosting__BackLease__Accept__Jobs__Enabled: "true"' && has 'Hosting__BackLease__Accept__Jobs__From__0: "control.net.meshweaver.cloud"' \
+  && ! has 'Accept__Jobs__Channels__0' && ! has 'Accept__Jobs__Repos__0' && has 'Hosting__BackLease__Accept__Tokens__Enabled: "true"' \
+  && ok "accept jobs --channels= --repos= clears those narrowings (the bootstrap's converge form); jobs stay on, tokens untouched" || bad "empty list clears" "rc=$RC $OUT $(cat "$BLF")"
 # refusals: a bad pattern, tokens without models, a headless accept with nothing to say
 OUT="$(mp_env "$CLI" backlease accept jobs --from 'not a host!' </dev/null 2>&1)" && bad "a bad pattern accepted" "$OUT" \
   || case "$OUT" in *"is not an instance pattern"*) ok "a malformed instance pattern is refused, never widened" ;; *) bad "bad pattern message" "$OUT" ;; esac

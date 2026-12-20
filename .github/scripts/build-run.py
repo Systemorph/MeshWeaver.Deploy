@@ -7786,6 +7786,7 @@ class Host:
         threading.Thread(target=reader, daemon=True).start()
         deadline = started + st["timeoutMinutes"] * 60
         timed_out = False
+        asked = 0                                   # processes inside the sandbox a timeout asked to stop (_kill)
 
         try:
             while True:
@@ -7795,7 +7796,7 @@ class Host:
                 except queue.Empty:
                     if self.clock() > deadline and not timed_out:
                         timed_out = True
-                        _kill(proc, self.stop_grace)
+                        asked = _kill(proc, self.stop_grace)
                     sink.add([])
                     continue
                 if ln is None:
@@ -7803,7 +7804,7 @@ class Host:
                 sink.add(parser.feed(ln))
                 if self.clock() > deadline and not timed_out:
                     timed_out = True
-                    _kill(proc, self.stop_grace)
+                    asked = _kill(proc, self.stop_grace)
             # EOF is NOT exit: a stage can close its stdout and keep running. The deadline holds
             # until the process tree is gone, and the events keep flowing meanwhile.
             while True:
@@ -7815,7 +7816,7 @@ class Host:
                     sink.add([])
                     if self.clock() > deadline and not timed_out:
                         timed_out = True
-                        _kill(proc, self.stop_grace)
+                        asked = _kill(proc, self.stop_grace)
         except Lost:
             _kill(proc)
             raise
@@ -7834,8 +7835,11 @@ class Host:
         if not ok and parser.errors == 0 and parser.tests["failed"] == 0:
             # nothing structured explains the failure — the tail is the evidence
             events += [{"kind": "line", "text": "│ " + t} for t in parser.tail if t.strip()]
-        note = (f"timed out after {st['timeoutMinutes']:g} min — asked to stop (SIGTERM inside the sandbox) and given "
-                f"{self.stop_grace:g} s to hand back its diagnostics" if timed_out else "")
+        note = ""
+        if timed_out:
+            note = (f"timed out after {st['timeoutMinutes']:g} min — {asked} process(es) inside the sandbox asked to stop "
+                    f"(SIGTERM) and given up to {self.stop_grace:g} s to hand back diagnostics" if asked
+                    else f"timed out after {st['timeoutMinutes']:g} min — killed (nothing inside the sandbox was asked to stop first)")
         if rc == 0 and not timed_out and failed_tests:
             note = f"{failed_tests} test(s) failed although the stage exited 0 — a counted failure is red"
         # An abandoned run hands nothing over and posts no verdict: the hand-over itself stops at its next step too.
@@ -8159,14 +8163,15 @@ def _descendants(pid: int) -> list[int]:
 DEFAULT_STAGE_STOP_GRACE_SECONDS = 60.0
 
 
-def _kill(proc: subprocess.Popen, grace: float = 0.0) -> None:
+def _kill(proc: subprocess.Popen, grace: float = 0.0) -> int:
     """End the stage's whole tree: bwrap is the session leader, and --die-with-parent plus the PID
     namespace take everything under it down with it.
 
     🚨 A signal to bwrap's group never reaches the stage: `--new-session` puts the stage in a session of its own, and
     bwrap dying takes its PID namespace down with SIGKILL — so the stage's EXIT trap never ran and a timed-out stage
     handed back nothing (MeshWeaver.Deploy#648). With `grace` > 0 the processes INSIDE the sandbox are sent SIGTERM
-    first (bash runs its EXIT trap on it) and given up to `grace` seconds to exit before the group is ended."""
+    first (bash runs its EXIT trap on it) and given up to `grace` seconds to exit before the group is ended. Returns how many
+    processes inside were asked to stop (0: none — no grace, or nothing below the leader), so the verdict says what was done."""
     signalled = 0
     if grace > 0 and proc.poll() is None:
         for pid in _descendants(proc.pid):
@@ -8179,20 +8184,21 @@ def _kill(proc: subprocess.Popen, grace: float = 0.0) -> None:
         end = time.monotonic() + grace
         while time.monotonic() < end:
             if proc.poll() is not None:
-                return
+                return signalled
             time.sleep(0.1)
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except (OSError, ProcessLookupError):
-        return
+        return signalled
     for _ in range(100):
         if proc.poll() is not None:
-            return
+            return signalled
         time.sleep(0.1)
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (OSError, ProcessLookupError):
         pass
+    return signalled
 
 
 def main(argv: list[str]) -> int:
@@ -12123,7 +12129,7 @@ def self_test() -> int:
         check("run/timeout: the stage's EXIT trap ran — its diagnostics are handed back, not lost to the teardown",
               os.path.exists(handed), (fin, os.path.exists(handed)))
         check("run/timeout: still red, naming the stop and its grace",
-              fin and fin[0]["state"] == "failed" and "timed out" in fin[0]["summary"] and "SIGTERM" in fin[0]["summary"]
+              fin and fin[0]["state"] == "failed" and "timed out" in fin[0]["summary"] and "asked to stop (SIGTERM)" in fin[0]["summary"]
               and time.monotonic() - t0 < 20, (fin, time.monotonic() - t0))
         # negative control: with no grace the host ends the leader's group at once — exactly the old teardown — and the
         # trap never runs (this is what every timed-out stage did before #648)
@@ -12133,8 +12139,11 @@ def self_test() -> int:
              checkout=checkout_with({"stages": [
                  {"name": "hung", "kind": "test", "command": trap_cmd, "timeoutMinutes": 0.02}]})).run(claim)
         time.sleep(0.5)
+        fin = [e for _, evs in posted for e in evs if e["kind"] == "stage-finished"]
         check("run/timeout negative control: without the stop grace the bwrap-shaped teardown loses the EXIT trap",
               not os.path.exists(handed), os.path.exists(handed))
+        check("run/timeout: a kill that asked nothing inside to stop says so, never claims a SIGTERM",
+              fin and "nothing inside the sandbox was asked to stop first" in fin[0]["summary"] and "SIGTERM" not in fin[0]["summary"], fin)
 
         # ── a COUNTED failed test reds the stage whatever the exit code (MeshWeaver.Deploy#658) ──
         posted.clear()
