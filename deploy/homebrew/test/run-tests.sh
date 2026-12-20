@@ -1662,6 +1662,13 @@ OUT="$(mp_env "$CLI" backlease accept tokens --off </dev/null 2>&1)"; RC=$?
   && ok "accept tokens --off withdraws tokens only; jobs, the ceilings and the enrolment stand" || bad "accept --off" "rc=$RC $OUT $(cat "$BLF")"
 mp_env "$CLI" backlease accept tokens --from '*.meshweaver.cloud' --models qwen3.8:27b-mlx --residency CH </dev/null >/dev/null 2>&1
 has 'Hosting__BackLease__Accept__Tokens__Enabled: "true"' && ok "accept tokens --from … switches tokens back on" || bad "accept tokens on" "$(cat "$BLF")"
+# the bootstrap's convergence (fleet-bootstrap.sh, MeshWeaver.Deploy#664) passes EVERY declared list, empty ones as `--x=`: an
+# empty value CLEARS that list (a profile that dropped a narrowing), the others stand as given
+mp_env "$CLI" backlease accept jobs --from=control.net.meshweaver.cloud --channels=mac --repos=Systemorph/MeshWeaver.Plugins </dev/null >/dev/null 2>&1
+OUT="$(mp_env "$CLI" backlease accept jobs --from=control.net.meshweaver.cloud --channels= --repos= </dev/null 2>&1)"; RC=$?
+[ "$RC" = 0 ] && has 'Hosting__BackLease__Accept__Jobs__Enabled: "true"' && has 'Hosting__BackLease__Accept__Jobs__From__0: "control.net.meshweaver.cloud"' \
+  && ! has 'Accept__Jobs__Channels__0' && ! has 'Accept__Jobs__Repos__0' && has 'Hosting__BackLease__Accept__Tokens__Enabled: "true"' \
+  && ok "accept jobs --channels= --repos= clears those narrowings (the bootstrap's converge form); jobs stay on, tokens untouched" || bad "empty list clears" "rc=$RC $OUT $(cat "$BLF")"
 # refusals: a bad pattern, tokens without models, a headless accept with nothing to say
 OUT="$(mp_env "$CLI" backlease accept jobs --from 'not a host!' </dev/null 2>&1)" && bad "a bad pattern accepted" "$OUT" \
   || case "$OUT" in *"is not an instance pattern"*) ok "a malformed instance pattern is refused, never widened" ;; *) bad "bad pattern message" "$OUT" ;; esac
@@ -4332,7 +4339,7 @@ echo "── a join whose build step failed KEEPS the build items; 'buildhost at
 OUT="$(fja FA_RC=1)"
 K="$JH/home/enrol/buildhost"
 [ "$(cat "$K/worker" 2>/dev/null)" = w ] && [ "$(cat "$K/pull")" = p ] && [ "$(cat "$K/api")" = https://ops.example.test/api/builds ] && [ "$(cat "$K/pull-user")" = u ] \
-  && [ "$(stat -f%Lp "$K/worker" 2>/dev/null || stat -c%a "$K/worker")" = 600 ] && [ "$(stat -f%Lp "$K" 2>/dev/null || stat -c%a "$K")" = 700 ] \
+  && [ "$(stat -c%a "$K/worker" 2>/dev/null || stat -f%Lp "$K/worker")" = 600 ] && [ "$(stat -c%a "$K" 2>/dev/null || stat -f%Lp "$K")" = 700 ] \
   && grep -q "memex-local buildhost attach" <<<"$OUT" \
   && ok "a FAILED attach keeps the worker/pull tokens and the facts (0600 in a 0700 dir) and names 'buildhost attach'" || bad "attach keep on failure" "$(ls -la "$K" 2>&1) $OUT"
 OUT="$(env MEMEX_LOCAL_LIB=1 MEMEX_LOCAL_HOME="$JH/home" MEMEX_FIRST_ATTACH="$JH/fa.sh" bash -c '. "$0"; ACC_JOBS_ENABLED=true; ACC_TOK_ENABLED=false; buildhost_attach' "$CLI" 2>&1)"
@@ -4994,6 +5001,14 @@ for fn in cmd_up cmd_update; do
 done
 grep -q 'tailnet_dns_report' <<<"$(fn_body cmd_doctor)" && ok "memex-local doctor reports the tailnet forward" || bad "doctor wiring" ""
 rm -rf "$TD"
+
+echo "── a file MODE is read GNU-first everywhere: stat -c%a || stat -f%Lp (MeshWeaver.Deploy#656, #657) ──"
+# GNU `stat -f` is FILESYSTEM status: `stat -f '%Lp' F` prints it for F and fails on the operand '%Lp', and the `||`
+# fallback's '600' lands BEHIND that text — the mode compare reads garbage on Linux. BSD stat refuses `-c`, so the
+# GNU-first order is right on both. The pattern is assembled so this check never matches itself.
+bsd_first="stat -f[ ]*['\"]?%Lp['\"]?[^|]*[|][|][ ]*stat -c"
+hits="$(grep -rnE "$bsd_first" "$HERE/../.." --include='*.sh' --include='memex-local' --include='*.bash' 2>/dev/null || true)"
+[ -z "$hits" ] && ok "no shipped script or test reads a file mode BSD-first" || bad "BSD-first stat mode read" "$hits"
 
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"

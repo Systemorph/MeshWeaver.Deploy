@@ -1376,6 +1376,21 @@ jobs_recorded() {
   [ -f "$f" ] || return 0
   awk '$1 == "Hosting__BackLease__Accept__Jobs__Enabled:" { gsub(/"/, "", $2); print $2; exit }' "$f" 2>/dev/null || true
 }
+# A comma/space list → its distinct values, sorted, space-separated; lower-cased when $1 = lower (memex-local's own
+# normalisation of instance patterns and channels — `accept_norm`). Reads stdin.
+jobs_norm_list() {
+  tr ', ' '\n\n' | sed '/^$/d' | { if [ "${1:-}" = lower ]; then tr 'A-Z' 'a-z'; else cat; fi; } | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+# What the back-lease layer records for one jobs narrowing list $2 (From | Channels | Repos), normalised as above ($3 =
+# lower). The layer writes each as indexed keys (Hosting__BackLease__Accept__Jobs__<List>__<i>). Read-only.
+jobs_list_recorded() {
+  local f; f="$(user_home "$1")/.memex-local/backlease.yaml"
+  [ -f "$f" ] || return 0
+  awk -v p="Hosting__BackLease__Accept__Jobs__$2__" 'index($1, p) == 1 {
+      k = $1; sub(/:$/, "", k); i = substr(k, length(p) + 1)
+      if (i ~ /^[0-9]+$/) { v = $0; sub(/^[^:]*:[ ]*/, "", v); gsub(/"/, "", v); print v }
+    }' "$f" 2>/dev/null | jobs_norm_list "${3:-}"
+}
 # Is the person's launchd agent $2 present — its plist in ~/Library/LaunchAgents, or loaded? Read-only.
 user_agent_present() {
   local user="$1" label="$2" uid
@@ -1461,8 +1476,33 @@ step_jobs_reconcile() {
       optin="memex-local backlease accept jobs --from ${PART_JOBS_FROM}${PART_JOBS_CHANNELS:+ --channels $PART_JOBS_CHANNELS}${PART_JOBS_REPOS:+ --repos $PART_JOBS_REPOS} && memex-local update"
       log "jobs: $PART_JOBS_KEY says YES but this Mac accepts NO jobs (its back-lease layer) — NOT re-attached by the bootstrap (a build host needs the items a fleet join issues). To opt in, as $user: '$optin', then 'memex-local fleet join --control <ControlUrl> --id <machine> --accept-jobs=${PART_JOBS_FROM}' (one Approve on control) and 'memex-local buildhost attach'"
       write_reading jobs differs "$PART_JOBS_KEY=true but the Mac accepts NO jobs — opt in: $optin, then a fleet join + buildhost attach"
+    elif [ "$rec" = true ]; then
+      # 🚨 DECLARED, NOT DERIVED (MeshWeaver.Deploy#664): the profile's narrowing (AcceptJobsFrom / AcceptJobsChannels /
+      # AcceptJobsRepos) reached a Mac only through `fleet join`, so a spec change never converged a Mac that had joined —
+      # it kept the narrowing it joined with until someone ran `backlease accept jobs` by hand. Compared on every run;
+      # a difference is written to the layer (as the person) and applied with `memex-local update`.
+      local want_from want_ch want_repos have_from have_ch have_repos
+      want_from="$(printf '%s' "${PART_JOBS_FROM:-}" | jobs_norm_list lower)"; have_from="$(jobs_list_recorded "$user" From lower)"
+      want_ch="$(printf '%s' "${PART_JOBS_CHANNELS:-}" | jobs_norm_list lower)"; have_ch="$(jobs_list_recorded "$user" Channels lower)"
+      want_repos="$(printf '%s' "${PART_JOBS_REPOS:-}" | jobs_norm_list)"; have_repos="$(jobs_list_recorded "$user" Repos)"
+      if [ "$want_from|$want_ch|$want_repos" = "$have_from|$have_ch|$have_repos" ]; then
+        log "jobs: $PART_JOBS_KEY says YES — this Mac accepts jobs with the declared narrowing; nothing to change"
+        write_reading jobs in "$PART_JOBS_KEY=true"
+        return 0
+      fi
+      log "jobs: $PART_JOBS_KEY says YES but this Mac's narrowing differs from the profile — declared from [$want_from] channels [$want_ch] repos [$want_repos], recorded from [$have_from] channels [$have_ch] repos [$have_repos]; converging (backlease accept jobs, then memex-local update)"
+      if ! jobs_as_user "$user" "$mlocal" backlease accept jobs "--from=${PART_JOBS_FROM:-}" "--channels=${PART_JOBS_CHANNELS:-}" "--repos=${PART_JOBS_REPOS:-}"; then
+        log "jobs: 'backlease accept jobs' FAILED — $(last_said "$JOBS_OUT"); the Mac keeps its recorded narrowing, retried next run"
+        write_reading jobs failed "$PART_JOBS_KEY=true; the narrowing could not be written"; return 1
+      fi
+      if ! jobs_as_user "$user" "$mlocal" update; then
+        log "jobs: 'memex-local update' FAILED — $(last_said "$JOBS_OUT"); the layer holds the declared narrowing, the portal does not carry it yet — retried next run"
+        write_reading jobs failed "$PART_JOBS_KEY=true; narrowing written, update failed"; return 1
+      fi
+      log "jobs: the declared narrowing is applied (from [$want_from] channels [$want_ch] repos [$want_repos])"
+      write_reading jobs converged "$PART_JOBS_KEY=true; from [$want_from] channels [$want_ch] repos [$want_repos]"
     else
-      log "jobs: $PART_JOBS_KEY says YES — this Mac ${rec:+accepts jobs}${rec:-has no recorded jobs answer}; nothing to change"
+      log "jobs: $PART_JOBS_KEY says YES — this Mac has no recorded jobs answer; nothing to change"
       write_reading jobs in "$PART_JOBS_KEY=true"
     fi
     return 0
