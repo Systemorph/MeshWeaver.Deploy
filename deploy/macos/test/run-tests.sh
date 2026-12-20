@@ -590,8 +590,10 @@ python3 -I -c 'import plistlib,sys; d=plistlib.load(open(sys.argv[1],"rb")); sys
 before="$(cat "$DPL")"; abrun "step_autoupdate_daemon $ME"
 [ "$(cat "$DPL")" = "$before" ] && ! grep -q 'bootstrap system' "$AB/calls" && ok "loaded and in place: the next run changes nothing" || bad "autoupdate idempotent" "$(cat "$AB/calls")"
 rm -f "$AB/au-loaded"; printf '%s\n' "${before/autoupdate.log/autoupdate.log}" | sed 's|<key>LOGNAME</key>|<key>MEMEX_CHANNEL</key><string>stable</string><key>LOGNAME</key>|' > "$DPL"; own="$(cat "$DPL")"
+: > "$GPL"; mkdir -p "$AB/home/.memex-local/launchd-bg"; : > "$AB/home/.memex-local/launchd-bg/com.memex.local.autoupdate.plist"
 abrun "step_autoupdate_daemon $ME"
 [ "$(cat "$DPL")" = "$own" ] && grep -q "^launchctl bootstrap system $DPL" "$AB/calls" && ok "the owner's own --system daemon (its channel kept) is never rewritten — only loaded when launchd does not list it" || bad "own daemon kept" "$(cat "$AB/calls")"
+[ ! -e "$GPL" ] && [ ! -e "$AB/home/.memex-local/launchd-bg/com.memex.local.autoupdate.plist" ] && ok "…and a per-user agent left beside it (gui or Background) is removed there too: one ticking copy" || bad "kept branch removes user agents" "$OUT"
 rm -f "$AB/au-loaded"; sed "s|<string>$ME</string>|<string>someone-else</string>|" "$DPL" > "$DPL.x" && mv "$DPL.x" "$DPL"; other="$(cat "$DPL")"
 abrun "step_autoupdate_daemon $ME"
 case "$OUT" in *"another account"*"RC=1"*) [ "$(cat "$DPL")" = "$other" ] && ! grep -q 'bootstrap system' "$AB/calls" && ok "a daemon of another account is left alone and the step fails, naming why" || bad "other account changed" "$(cat "$AB/calls")" ;; *) bad "other account" "$OUT" ;; esac

@@ -1543,6 +1543,20 @@ autoupdate_daemon_plist() {
 PLIST
 }
 
+# The owner's per-user auto-update agents (the gui LaunchAgent, a Background copy), booted out and removed — the system
+# daemon is the one ticking copy. $1 user, $2 uid, $3 home. Never fails.
+autoupdate_remove_user_agents() {
+  local uid="$2" home="$3" f
+  for f in "$home/Library/LaunchAgents/$AUTOUPDATE_LABEL.plist" "$home/.memex-local/launchd-bg/$AUTOUPDATE_LABEL.plist"; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    log "autoupdate: removing the per-user agent $f — the system daemon is the one ticking copy"
+    run rm -f "$f" 2>/dev/null || true
+  done
+  launchctl print "gui/$uid/$AUTOUPDATE_LABEL" >/dev/null 2>&1 && { run launchctl bootout "gui/$uid/$AUTOUPDATE_LABEL" >/dev/null 2>&1 || true; }
+  launchctl print "user/$uid/$AUTOUPDATE_LABEL" >/dev/null 2>&1 && { run launchctl bootout "user/$uid/$AUTOUPDATE_LABEL" >/dev/null 2>&1 || true; }
+  return 0
+}
+
 # AUTO-UPDATE ON A JOINED MAC (1.17.0). `memex-local autoupdate on` cannot load a LaunchAgent without a console session,
 # and its --system form needs a person to type sudo on every Mac — so a restarted headless Mac ran no tick, and an action
 # on its host lane failed after its wait naming "autoupdate agent is off". Here, as root, for a JOINED Mac (fleet.yaml)
@@ -1566,6 +1580,9 @@ step_autoupdate_daemon() {
       log "autoupdate: $AUTOUPDATE_DAEMON_PLIST runs as another account — left alone (sudo memex-local autoupdate off --system, then the next run installs it for $user)"
       write_reading autoupdate differs "the installed daemon is not $user's"; return 1
     fi
+    # one ticking copy in this branch too: memex-local never arms the gui agent beside the daemon, but a copy left from
+    # before the daemon existed would tick at the next console login
+    autoupdate_remove_user_agents "$user" "$uid" "$home"
     launchctl print "system/$AUTOUPDATE_LABEL" >/dev/null 2>&1 && { write_reading autoupdate ok "system/$AUTOUPDATE_LABEL as $user"; return 0; }
     log "autoupdate: $AUTOUPDATE_DAEMON_PLIST is installed but not loaded — loading it"
     if run launchctl bootstrap system "$AUTOUPDATE_DAEMON_PLIST"; then write_reading autoupdate ok "system/$AUTOUPDATE_LABEL as $user (reloaded)"; return 0; fi
@@ -1581,9 +1598,7 @@ step_autoupdate_daemon() {
       && { chown root:wheel "$AUTOUPDATE_DAEMON_PLIST.tmp" 2>/dev/null || true; } && mv -f "$AUTOUPDATE_DAEMON_PLIST.tmp" "$AUTOUPDATE_DAEMON_PLIST"; } \
     || { log "autoupdate: FAILED to write $AUTOUPDATE_DAEMON_PLIST"; write_reading autoupdate failed "plist"; return 1; }
   # one ticking copy: the gui agent goes (a later console login would otherwise load it beside the daemon)
-  launchctl bootout "gui/$uid/$AUTOUPDATE_LABEL" >/dev/null 2>&1 || true
-  launchctl bootout "user/$uid/$AUTOUPDATE_LABEL" >/dev/null 2>&1 || true
-  rm -f "$home/Library/LaunchAgents/$AUTOUPDATE_LABEL.plist" "$home/.memex-local/launchd-bg/$AUTOUPDATE_LABEL.plist"
+  autoupdate_remove_user_agents "$user" "$uid" "$home"
   launchctl bootout "system/$AUTOUPDATE_LABEL" >/dev/null 2>&1 || true
   launchctl enable "system/$AUTOUPDATE_LABEL" >/dev/null 2>&1 || true
   if launchctl bootstrap system "$AUTOUPDATE_DAEMON_PLIST" && launchctl print "system/$AUTOUPDATE_LABEL" >/dev/null 2>&1; then

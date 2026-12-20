@@ -9110,7 +9110,10 @@ cmd_autoroll() {
 PLIST
       # through the ONE launchd rule (share/launchd-agent.sh): gui/<uid> at the console, a Background copy in user/<uid>
       # over SSH — `launchctl load` aborted without a word on a Mac nobody was logged in at
-      la_load "$AUTOROLL_PLIST" || warn "the auto-roll agent '$AUTOROLL_LABEL' is NOT loaded (the line above names why and what loads it)"
+      if ! la_load "$AUTOROLL_PLIST"; then
+        warn "Auto-roll NOT running: the agent '$AUTOROLL_LABEL' is written ($AUTOROLL_PLIST) but not loaded — the line above names why and what loads it"
+        return 1
+      fi
       if [ "$source" = "acr" ]; then
         ok "Auto-roll ON (source=acr) — polling $ACR/memex-portal-ai:$AUTOROLL_ACR_TAG every ${AUTOROLL_ACR_INTERVAL_MIN}m + local builds every 30s; newer image → re-migrate then rollout restart. Log: $AUTOROLL_LOG"
       else
