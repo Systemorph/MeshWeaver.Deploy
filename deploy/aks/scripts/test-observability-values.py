@@ -93,7 +93,7 @@ def manifest(loki_config=None, promtail_config=None, omit_loki=False,
 
 class CheckerVerdictTest(unittest.TestCase):
     def run_checker(self, values, *, rendered=None, binary_valid=True, binary_exit=0,
-                    app_version='2.9.3'):
+                    app_version='2.9.3', probe_lines=3000):
         values = {'prometheus': self.CLEAN['prometheus'], **values}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -117,6 +117,9 @@ class CheckerVerdictTest(unittest.TestCase):
                   run)
                     piped=$(cat)
                     [ -n "$piped" ] || {{ echo "stub: nothing was piped in" >&2; exit 3; }}
+                    case "$*" in *probe-message-limit*)
+                      echo PROBE_READY; echo PROBE_LINES={probe_lines}; exit 0 ;;
+                    esac
                     {'echo "level=info msg=\\"config is valid\\""' if binary_valid else 'echo "failed parsing config: field ingestor not found in type loki.ConfigWrapper" >&2'}
                     exit {binary_exit} ;;
                 esac
@@ -170,6 +173,12 @@ class CheckerVerdictTest(unittest.TestCase):
         result = self.run_checker(self.CLEAN, binary_valid=False, binary_exit=0)
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('never said `config is valid`', result.stdout)
+
+    def test_answer_over_message_limit_fails(self):
+        """Deploy#688: Loki refusing a query_range answer over its gRPC limit must be red."""
+        result = self.run_checker(self.CLEAN, probe_lines=0)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('gRPC message', result.stdout)
 
     def test_missing_loki_document_fails(self):
         """No Secret/loki means nothing was validated — that is a failure, not an empty pass."""

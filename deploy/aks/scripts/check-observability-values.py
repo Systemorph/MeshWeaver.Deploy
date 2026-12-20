@@ -293,6 +293,56 @@ def verify_with_binary(config_text, app_version):
     return []
 
 
+# Deploy#688: Loki's gRPC server refuses any internal message over its limit (default 4194304
+# bytes) in BOTH directions -- live loki-0, 2026-12-17: `grpc: received message larger than max
+# (23199056 vs. 4194304)` (querier -> frontend) and `trying to send message larger than max
+# (8283584 vs. 4194304)` on /logproto.Querier/Query, retried five times, then a 500 to the client.
+# `-verify-config` cannot see that; only asking the binary for a large answer can. The probe runs
+# the pinned image on the RENDERED config, pushes PROBE_LINE_COUNT lines of ~2 KiB (about 6 MiB)
+# and requires query_range to return every one of them.
+PROBE_LINE_COUNT = 3000
+MESSAGE_PROBE = r'''cat > /tmp/r.yaml
+loki -config.file=/tmp/r.yaml >/tmp/loki.log 2>&1 &
+i=0
+until wget -q -O- http://127.0.0.1:3100/ready 2>/dev/null | grep -q ready; do
+  i=$((i+1)); [ $i -gt 120 ] && { echo PROBE_NOT_READY; tail -n 20 /tmp/loki.log; exit 0; }
+  sleep 1
+done
+echo PROBE_READY
+now=$(date +%s)
+for c in 0 1 2; do
+  awk -v now=$now -v c=$c 'BEGIN{pad=sprintf("%2000s","");gsub(/ /,"x",pad);printf "{\"streams\":[{\"stream\":{\"job\":\"probe\"},\"values\":[";for(i=0;i<1000;i++){n=c*1000+i;printf "%s[\"%d%09d\",\"probe-line-%d %s\"]",(i?",":""),now-60+int(n/100),n,n,pad};printf "]}]}"}' > /tmp/p.json
+  wget -q -O- --header 'Content-Type: application/json' --post-file=/tmp/p.json http://127.0.0.1:3100/loki/api/v1/push || echo PROBE_PUSH_FAILED
+  sleep 1
+done
+sleep 2
+wget -q -O /tmp/q.json "http://127.0.0.1:3100/loki/api/v1/query_range?query=%7Bjob%3D%22probe%22%7D&limit=5000&start=$(( (now-120)*1000000000 ))&end=$(( (now+60)*1000000000 ))" || { echo PROBE_QUERY_FAILED; grep -i 'larger than max' /tmp/loki.log | tail -n 3; }
+echo PROBE_LINES=$(grep -o 'probe-line-' /tmp/q.json 2>/dev/null | wc -l)
+'''
+
+
+def verify_message_limit(config_text, app_version):
+    """Ask Loki, running on the rendered config, for one answer larger than 4 MiB (Deploy#688)."""
+    image = loki_image(app_version)
+    result = run(
+        ["docker", "run", "-i", "--rm", "--user", "0", "--label", "probe-message-limit",
+         "--entrypoint", "sh", image, "-c", MESSAGE_PROBE],
+        stdin=config_text)
+    output = (result.stdout + result.stderr).strip()
+    tail = "\n".join(f"      {line}" for line in output.splitlines()[-6:])
+    if "PROBE_READY" not in output:
+        return [f"the message-size probe could not start {image} on the rendered config, so "
+                f"Loki's answer size was not checked. This is a failure, not a skip:\n" + tail]
+    match = re.search(r"PROBE_LINES=\s*(\d+)", output)
+    returned = int(match[1]) if match else 0
+    if returned != PROBE_LINE_COUNT:
+        return [f"Loki on the rendered config returned {returned} of {PROBE_LINE_COUNT} lines of a "
+                f"query_range whose answer exceeds 4 MiB -- it refuses answers over its gRPC message "
+                f"limit (server.grpc_server_max_send_msg_size / grpc_server_max_recv_msg_size, "
+                f"default 4194304; Deploy#688):\n" + tail]
+    return []
+
+
 def main():
     chart, version, *values_paths = sys.argv[1:]
     if not values_paths:
@@ -373,7 +423,9 @@ def main():
             "the render contains no Secret/loki carrying `loki.yaml`, so the Loki configuration "
             "could not be validated against the binary at all.")
     else:
-        findings += verify_with_binary(rendered_text["loki"], loki_app_version(chart, version))
+        app_version = loki_app_version(chart, version)
+        findings += verify_with_binary(rendered_text["loki"], app_version)
+        findings += verify_message_limit(rendered_text["loki"], app_version)
 
     if findings:
         print(f"::error::{len(findings)} observability configuration finding(s):")
