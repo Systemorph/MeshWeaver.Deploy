@@ -2200,6 +2200,39 @@ pkill -f "$LA/home/.memex-local/port-forward.sh" 2>/dev/null; sleep 1
   || bad "a gui-only launchctl site is left" "$(grep -nE 'launchctl (bootstrap|bootout) "gui/\$\(id -u\)"' "$CLI")"
 rm -rf "$LA"
 
+echo "── headless host: a Homebrew install ships a boot-time system LaunchDaemon (Refs #680) ──"
+# A brew install registered only per-user LaunchAgents, which need a gui domain: with nobody at the console nothing starts Colima.
+# The daemon is opt-in and selectable like `autoupdate on --system`; it runs the lifecycle script with MEMEX_HEADLESS=1 as the invoking user.
+DT="$HERE/../share/com.memex.local.daemon.plist"
+if [ -f "$DT" ]; then
+  dt="$(tr -d ' \n\t' < "$DT")"
+  if [[ "$dt" == *'<key>UserName</key>'* && "$dt" == *'<key>MEMEX_HEADLESS</key><string>1</string>'* && "$dt" == *'memex-daemon.sh'* ]]; then
+    ok "the brew share/ ships a daemon plist template (UserName, MEMEX_HEADLESS=1, memex-daemon.sh)"
+  else bad "the brew daemon plist template carries UserName, MEMEX_HEADLESS=1 and memex-daemon.sh" "$(cat "$DT")"; fi
+else bad "the brew share/ ships a daemon plist template" "missing: $DT (a Homebrew install registers only per-user LaunchAgents, which need a gui domain)"; fi
+grep -q 'memex-daemon' "$FORMULA" && ok "the formula installs the daemon script" || bad "the formula installs the daemon script" "no memex-daemon in $FORMULA — the brew keg carries no boot-time launcher"
+HD="$(mktemp -d)"; mkdir -p "$HD/stubs" "$HD/home" "$HD/LaunchDaemons"
+cat > "$HD/stubs/launchctl" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$HD_LOG"
+exit 0
+EOF
+cat > "$HD/stubs/dscl" <<'EOF'
+#!/bin/bash
+printf 'NFSHomeDirectory: %s\n' "$HD_HOME"
+EOF
+chmod +x "$HD/stubs/launchctl" "$HD/stubs/dscl"; : > "$HD/log"
+HDME="$(id -un)"
+HDOUT="$(env PATH="$HD/stubs:$STUBS:$PATH" HOME="$HD/home" MEMEX_LOCAL_HOME="$HD/home/.memex-local" HD_LOG="$HD/log" HD_HOME="$HD/home" MEMEX_LAUNCHDAEMONS_DIR="$HD/LaunchDaemons" MEMEX_TEST_EUID=0 SUDO_USER="$HDME" "$CLI" daemon on --system 2>&1)"; HDRC=$?
+HDP="$HD/LaunchDaemons/com.memex.local.daemon.plist"
+if [ "$HDRC" = 0 ] && [ -f "$HDP" ]; then
+  hp="$(tr -d ' \n\t' < "$HDP")"
+  [[ "$hp" == *"<key>UserName</key><string>$HDME</string>"* ]] && ok "'memex-local daemon on --system' writes a LaunchDaemon that runs AS the invoking user" || bad "the daemon plist sets UserName to the invoking user" "$(cat "$HDP")"
+  [[ "$hp" == *'<key>MEMEX_HEADLESS</key><string>1</string>'* && "$hp" == *'<key>MEMEX_LOCAL_CLI</key>'* && "$hp" == *'memex-daemon.sh'* ]] && ok "…with MEMEX_HEADLESS=1, MEMEX_LOCAL_CLI (the brew CLI, not /opt/memex) and memex-daemon.sh as its program" || bad "the daemon plist carries MEMEX_HEADLESS=1, MEMEX_LOCAL_CLI and memex-daemon.sh" "$(cat "$HDP")"
+  grep -q '^enable system/com.memex.local.daemon' "$HD/log" && grep -q '^bootstrap system ' "$HD/log" && ok "…enabled and bootstrapped into the system domain" || bad "enable + bootstrap into the system domain" "$(cat "$HD/log")"
+  grep -q 'gui/' "$HD/log" && bad "the daemon never touches a gui domain" "$(cat "$HD/log")" || ok "…and no gui/ domain is touched"
+else bad "'memex-local daemon on --system' installs a headless system LaunchDaemon" "rc=$HDRC: $HDOUT"; fi
+rm -rf "$HD"
 echo "── auto-update: a Homebrew install follows the tap by default ────"
 # A fake keg: the CLI copied under …/Cellar/memex-local/<v>/libexec, which is what makes it a brew
 # install, plus a brew stub that reads/writes the installed version and the keg's share/ in a state dir.
