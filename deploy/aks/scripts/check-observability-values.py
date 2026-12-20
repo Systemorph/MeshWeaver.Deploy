@@ -154,24 +154,28 @@ def verify_alert_rules(documents, values):
     declared_file = (values.get('prometheus', {}).get('serverFiles', {}) or {}).get('alerting_rules.yml')
     if not declared_file:
         return []
-    declared = {}
-    for group in declared_file.get('groups', []) or []:
-        for rule in group.get('rules', []) or []:
-            if 'alert' in rule:
-                declared[rule['alert']] = rule
+    def by_name(rule_file, side):
+        """Alerts keyed by name; a name that appears twice is a finding, never last-wins."""
+        found, dupes = {}, []
+        for group in (rule_file or {}).get('groups', []) or []:
+            for rule in group.get('rules', []) or []:
+                if 'alert' in rule:
+                    if rule['alert'] in found:
+                        dupes.append(f'alert `{rule["alert"]}` appears more than once in the {side} rule file')
+                    found[rule['alert']] = rule
+        return found, dupes
+
+    declared, findings = by_name(declared_file, 'declared')
     if not declared:
         return ['prometheus.serverFiles.alerting_rules.yml declares no alert at all']
     maps = [d for d in documents if d.get('kind') == 'ConfigMap'
             and d.get('metadata', {}).get('name') == 'loki-prometheus-server']
     if len(maps) != 1 or 'alerting_rules.yml' not in (maps[0].get('data') or {}):
-        return [f'{len(declared)} alert(s) are declared, but the render has no ConfigMap/'
-                f'loki-prometheus-server carrying `alerting_rules.yml` — none of them is armed']
-    rendered = {}
-    for group in (yaml.safe_load(maps[0]['data']['alerting_rules.yml']) or {}).get('groups', []) or []:
-        for rule in group.get('rules', []) or []:
-            if 'alert' in rule:
-                rendered[rule['alert']] = rule
-    findings = []
+        return findings + [f'{len(declared)} alert(s) are declared, but the render holds {len(maps)} '
+                           f'ConfigMap/loki-prometheus-server (expected exactly one carrying '
+                           f'`alerting_rules.yml`) — none of them is verified armed']
+    rendered, dupes = by_name(yaml.safe_load(maps[0]['data']['alerting_rules.yml']), 'rendered')
+    findings += dupes
     for name, rule in sorted(declared.items()):
         if name not in rendered:
             findings.append(f'alert `{name}` is declared but absent from the rendered rule file')

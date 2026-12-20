@@ -310,7 +310,7 @@ class CheckerVerdictTest(unittest.TestCase):
     def test_no_rule_file_in_render_fails(self):
         result = self.run_checker(self.with_rules(ALERT))
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn('none of them is armed', result.stdout)
+        self.assertIn('none of them is verified armed', result.stdout)
 
     def test_altered_alert_expression_fails(self):
         altered = dict(ALERT, expr='free / capacity < 0.5')
@@ -323,6 +323,14 @@ class CheckerVerdictTest(unittest.TestCase):
         result = self.run_checker(self.with_rules(ALERT), rendered=manifest(rendered_rules=rules(altered)))
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('severity renders differently', result.stdout)
+
+    def test_duplicated_alert_name_fails(self):
+        """Two copies of one alert must not collapse last-wins into a pass."""
+        diverged = dict(ALERT, expr='free / capacity < 0.5')
+        result = self.run_checker(self.with_rules(ALERT, diverged),
+                                  rendered=manifest(rendered_rules=rules(ALERT, diverged)))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('appears more than once in the declared rule file', result.stdout)
 
 if __name__ == '__main__':
     unittest.main()

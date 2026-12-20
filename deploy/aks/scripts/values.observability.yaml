@@ -119,8 +119,8 @@ loki:
   #    (`field ingestor not found in type loki.ConfigWrapper`), which is why that half exists.
   config:
     # 5. THE gRPC MESSAGE CAP BETWEEN QUERIER AND QUERY FRONTEND (Deploy #688). The single binary
-    #    still runs both and hands every query result from one to the other over gRPC, and the
-    #    server-side default caps a message at 4 MiB (4,194,304 bytes). A result over it is refused
+    #    still runs both and hands every query result from one to the other over gRPC, and Loki's
+    #    server caps BOTH directions at 4,194,304 bytes by default (`loki -help`, 2.9.3: recv AND send). A result over it is refused
     #    with ResourceExhausted, RETRIED, and the client sees only a timeout — so one large page
     #    turns into repeated full-size work inside the very process that then misses its liveness
     #    probe. Measured 2026-12-02: a one-minute portal-namespace query_range at limit 5000 (~9.4 MB)
