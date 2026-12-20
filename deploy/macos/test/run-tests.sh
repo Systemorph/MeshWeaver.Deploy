@@ -1419,6 +1419,30 @@ case "$OUT" in *"booting the governor out directly"*"RC=0"*) grep -q "launchctl 
 # YES while the Mac is out: said, with the opt-in commands — nothing is re-attached
 OUT="$(JR_JOBS=true jrc)"
 case "$OUT" in *"says YES but this Mac accepts NO jobs"*"NOT re-attached"*"memex-local backlease accept jobs --from control.example.test --channels mac && memex-local update"*"RC=0"*) [ ! -e "$JR/calls" ] && grep -q '^differs ' "$JR/st/jobs" && ok "YES on a Mac that is out: the difference and the opt-in commands are logged (reading differs); no build VM is started, nothing changed" || bad "yes out changed" "$(cat "$JR/calls")" ;; *) bad "yes out" "$OUT" ;; esac
+# YES on a Mac that accepts jobs: the profile's narrowing CONVERGES the layer (MeshWeaver.Deploy#664) — before, a joined Mac
+# kept the narrowing it joined with, whatever the spec said later
+jyes() {   # a Mac that accepts jobs from $1 (channels $2, repos $3 — space-separated)
+  { printf '    Hosting__BackLease__Accept__Jobs__Enabled: "true"\n'
+    i=0; for x in $1; do printf '    Hosting__BackLease__Accept__Jobs__From__%d: "%s"\n' "$i" "$x"; i=$((i+1)); done
+    i=0; for x in $2; do printf '    Hosting__BackLease__Accept__Jobs__Channels__%d: "%s"\n' "$i" "$x"; i=$((i+1)); done
+    i=0; for x in $3; do printf '    Hosting__BackLease__Accept__Jobs__Repos__%d: "%s"\n' "$i" "$x"; i=$((i+1)); done
+    printf '    Hosting__BackLease__Accept__Tokens__Enabled: "false"\n'; } > "$JR/home/.memex-local/backlease.yaml"
+}
+jyes control.example.test mac "acme/plugins"
+OUT="$(JR_JOBS=true jrc)"
+case "$OUT" in *"narrowing differs from the profile"*"repos []"*"recorded from [control.example.test] channels [mac] repos [acme/plugins]"*"RC=0"*)
+  [ "$(cat "$JR/calls")" = "memex-local backlease accept jobs --from=control.example.test --channels=mac --repos=
+memex-local update" ] && grep -q '^converged ' "$JR/st/jobs" \
+    && ok "YES with a narrowing that changed in the profile (repos dropped): the layer is rewritten as the person and applied with update — reading converged" \
+    || bad "converge calls" "$(cat "$JR/calls" "$JR/st/jobs" 2>&1)" ;; *) bad "converge" "$OUT" ;; esac
+# the declared narrowing already recorded (order and case aside): nothing runs
+jyes "CONTROL.example.test" "mac" ""
+OUT="$(JR_JOBS=true jrc)"
+case "$OUT" in *"accepts jobs with the declared narrowing; nothing to change"*"RC=0"*) [ ! -e "$JR/calls" ] && grep -q '^in ' "$JR/st/jobs" && ok "YES with the declared narrowing already recorded: nothing runs (reading in)" || bad "converged rerun changed" "$(cat "$JR/calls")" ;; *) bad "converged rerun" "$OUT" ;; esac
+# a failed update FAILS the step, naming what was written
+jyes control.example.test "mac latest" ""
+OUT="$(JR_JOBS=true jrc JR_UPDATE_RC=1)"
+case "$OUT" in *"'memex-local update' FAILED"*"RC=1"*) grep -q '^failed .*narrowing written, update failed' "$JR/st/jobs" && ok "a failed update after converging FAILS the step (reading failed), retried next run" || bad "converge update failed" "$(cat "$JR/st/jobs")" ;; *) bad "converge update failed" "$OUT" ;; esac
 # dry run: every action printed, nothing run
 jin
 OUT="$(jrc FLEET_BOOTSTRAP_DRY_RUN=1)"
