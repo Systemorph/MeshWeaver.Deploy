@@ -75,7 +75,7 @@
 # every command that would change the machine instead of running it.
 set -uo pipefail
 
-readonly FLEET_BOOTSTRAP_VERSION="1.16.0"
+readonly FLEET_BOOTSTRAP_VERSION="1.17.0"
 readonly BREW_PREFIX="${FLEET_BREW_PREFIX:-/opt/homebrew}"
 readonly TAILSCALED_LABEL="com.meshweaver.fleet.tailscaled"
 readonly TAILSCALED_PLIST="${FLEET_LAUNCHDAEMONS_DIR:-/Library/LaunchDaemons}/${TAILSCALED_LABEL}.plist"
@@ -91,6 +91,17 @@ readonly POLLER_PLIST="${FLEET_LAUNCHDAEMONS_DIR:-/Library/LaunchDaemons}/${POLL
 readonly POLLER_SCRIPT="${FLEET_BIN_DIR:-/Library/MeshWeaver/bin}/fleet-bootstrap.sh"
 readonly POLLER_EVERY_S="${FLEET_POLLER_EVERY_S:-30}"
 readonly POLLER_MAX_S="${FLEET_POLLER_MAX_S:-86400}"
+# AT BOOT (1.17.0). The hourly run is the only thing that loads the owner's Background agents (step_background_agents),
+# so a Mac that restarted with nobody at the console had no port-forward, heartbeat sampler, instance executor or local
+# model for up to an hour — longer while the device-management agent itself was still starting. A root LaunchDaemon with
+# RunAtLoad runs this script's `load-agents` once at every boot (the same root-owned copy the join poller runs) and loads
+# them then. And the memex-local auto-update tick, which carries the host lane's commands (Hosting/BackLease §5.1), runs
+# as a SYSTEM LaunchDaemon (UserName = the owner) on a joined Mac, written here as root — never by running the
+# user-owned CLI as root.
+readonly BOOT_AGENTS_LABEL="com.meshweaver.fleet.agents-at-boot"
+readonly BOOT_AGENTS_PLIST="${FLEET_LAUNCHDAEMONS_DIR:-/Library/LaunchDaemons}/${BOOT_AGENTS_LABEL}.plist"
+readonly AUTOUPDATE_LABEL="com.memex.local.autoupdate"
+readonly AUTOUPDATE_DAEMON_PLIST="${FLEET_LAUNCHDAEMONS_DIR:-/Library/LaunchDaemons}/${AUTOUPDATE_LABEL}.plist"
 readonly MANAGED_PREFS="${FLEET_MANAGED_PREFS:-/Library/Managed Preferences/com.memex.local}"
 readonly BREW_TOOLS=(colima docker kubectl helm ollama lego)   # lego: memex-local cert issue (the internal name's certificate, DNS-01)
 # 🚨 What runs AS ROOT never comes from the Homebrew tree, which the console user owns (they could replace the
@@ -1464,6 +1475,163 @@ step_background_agents() {
   write_reading launchd ok "$loaded of $n Background agent(s) loaded for $user"
 }
 
+# The boot LaunchDaemon. Pure: prints the plist.
+boot_agents_plist() {
+  cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${BOOT_AGENTS_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>${POLLER_SCRIPT}</string>
+    <string>load-agents</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>${LOG_DIR}/agents-at-boot.log</string>
+  <key>StandardErrorPath</key><string>${LOG_DIR}/agents-at-boot.log</string>
+</dict>
+</plist>
+PLIST
+}
+
+# The root-owned copy of THIS script that the root LaunchDaemons run (Intune runs it from a temporary file). 0 = in place.
+install_script_copy() {
+  local self="${BASH_SOURCE[0]}"
+  cmp -s "$self" "$POLLER_SCRIPT" && return 0
+  if [ "${FLEET_BOOTSTRAP_DRY_RUN:-}" = "1" ]; then printf 'DRY-RUN: install %s → %s\n' "$self" "$POLLER_SCRIPT"; return 0; fi
+  { install -d -o root -g wheel -m 0755 "$(dirname "$POLLER_SCRIPT")" && install -o root -g wheel -m 0755 "$self" "$POLLER_SCRIPT"; } 2>/dev/null \
+    || { mkdir -p "$(dirname "$POLLER_SCRIPT")" && cp "$self" "$POLLER_SCRIPT" 2>/dev/null && chmod 755 "$POLLER_SCRIPT"; }
+}
+
+# Installs (idempotently) the boot LaunchDaemon. It is NOT bootstrapped now: RunAtLoad would run it at once, and this run
+# loads the agents itself (step_background_agents) — launchd loads /Library/LaunchDaemons at the next boot by itself.
+# Reading `agents-at-boot`.
+step_boot_agents() {
+  local want; want="$(boot_agents_plist)"
+  if [ -f "$BOOT_AGENTS_PLIST" ] && [ "$(cat "$BOOT_AGENTS_PLIST")" = "$want" ] && cmp -s "${BASH_SOURCE[0]}" "$POLLER_SCRIPT"; then
+    write_reading agents-at-boot ok "$BOOT_AGENTS_LABEL installed"; return 0
+  fi
+  log "launchd: installing $BOOT_AGENTS_LABEL — the owner's Background agents load at every boot, with nobody logged in"
+  install_script_copy || { log "launchd: FAILED to install the script copy $POLLER_SCRIPT — the agents load at the hourly run only"; write_reading agents-at-boot failed "script copy"; return 1; }
+  if [ "${FLEET_BOOTSTRAP_DRY_RUN:-}" = "1" ]; then printf 'DRY-RUN: write %s\n' "$BOOT_AGENTS_PLIST"; return 0; fi
+  { mkdir -p "$(dirname "$BOOT_AGENTS_PLIST")" && printf '%s\n' "$want" > "$BOOT_AGENTS_PLIST.tmp" && chmod 644 "$BOOT_AGENTS_PLIST.tmp" \
+      && { chown root:wheel "$BOOT_AGENTS_PLIST.tmp" 2>/dev/null || true; } && mv -f "$BOOT_AGENTS_PLIST.tmp" "$BOOT_AGENTS_PLIST"; } \
+    || { log "launchd: FAILED to write $BOOT_AGENTS_PLIST — the agents load at the hourly run only"; write_reading agents-at-boot failed "plist"; return 1; }
+  write_reading agents-at-boot ok "$BOOT_AGENTS_LABEL installed"
+}
+
+# The auto-update daemon. Pure: prints the plist — the same job `memex-local autoupdate on --system` writes (label,
+# program, UserName, interval, log), so `memex-local autoupdate status|off --system` reads and removes either.
+# $1 user, $2 group, $3 home.
+autoupdate_daemon_plist() {
+  local user="$1" group="$2" home="$3"
+  cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- memex-local auto-update as a SYSTEM LaunchDaemon, written by the fleet bootstrap for a joined Mac: the tick of
+     memex-local autoupdate on (system form), run as the user below with nobody logged in, from boot.
+     Remove with memex-local autoupdate off (system form, as root). No double hyphen may appear in an XML comment. -->
+<plist version="1.0"><dict>
+  <key>Label</key><string>${AUTOUPDATE_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array><string>${BREW_PREFIX}/bin/memex-local</string><string>autoupdate</string><string>_tick</string></array>
+  <key>UserName</key><string>${user}</string>
+  <key>GroupName</key><string>${group}</string>
+  <key>InitGroups</key><true/>
+  <key>StartInterval</key><integer>900</integer>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>300</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>${BREW_PREFIX}/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key><string>${home}</string>
+    <key>USER</key><string>${user}</string>
+    <key>LOGNAME</key><string>${user}</string>
+  </dict>
+  <key>StandardOutPath</key><string>${home}/.memex-local/autoupdate.log</string>
+  <key>StandardErrorPath</key><string>${home}/.memex-local/autoupdate.log</string>
+</dict></plist>
+PLIST
+}
+
+# The owner's per-user auto-update agents (the gui LaunchAgent, a Background copy), booted out and removed — the system
+# daemon is the one ticking copy. $1 user, $2 uid, $3 home. Never fails.
+autoupdate_remove_user_agents() {
+  local uid="$2" home="$3" f
+  for f in "$home/Library/LaunchAgents/$AUTOUPDATE_LABEL.plist" "$home/.memex-local/launchd-bg/$AUTOUPDATE_LABEL.plist"; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    log "autoupdate: removing the per-user agent $f — the system daemon is the one ticking copy"
+    run rm -f "$f" 2>/dev/null || true
+  done
+  launchctl print "gui/$uid/$AUTOUPDATE_LABEL" >/dev/null 2>&1 && { run launchctl bootout "gui/$uid/$AUTOUPDATE_LABEL" >/dev/null 2>&1 || true; }
+  launchctl print "user/$uid/$AUTOUPDATE_LABEL" >/dev/null 2>&1 && { run launchctl bootout "user/$uid/$AUTOUPDATE_LABEL" >/dev/null 2>&1 || true; }
+  return 0
+}
+
+# AUTO-UPDATE ON A JOINED MAC (1.17.0). `memex-local autoupdate on` cannot load a LaunchAgent without a console session,
+# and its --system form needs a person to type sudo on every Mac — so a restarted headless Mac ran no tick, and an action
+# on its host lane failed after its wait naming "autoupdate agent is off". Here, as root, for a JOINED Mac (fleet.yaml)
+# whose owner has not opted out (~/.memex-local/autoupdate.off) and whose memex-local is installed: the system daemon is
+# written (when absent or different), the owner's gui agent removed (one ticking copy), and the daemon loaded. Nothing of
+# the user's tree runs as root: the daemon runs the CLI AS the owner. Reading `autoupdate`.
+step_autoupdate_daemon() {
+  local user="$1" home uid group want
+  home="$(user_home "$user")"
+  [ -f "$home/.memex-local/fleet.yaml" ] || return 0
+  if [ -f "$home/.memex-local/autoupdate.off" ]; then
+    log "autoupdate: $user opted out (autoupdate.off) — no daemon installed"; write_reading autoupdate off "opted out by $user"; return 0
+  fi
+  [ -x "$BREW_PREFIX/bin/memex-local" ] || { log "autoupdate: memex-local is not installed yet — the next run installs the daemon"; write_reading autoupdate skipped "memex-local not installed"; return 0; }
+  uid="$(id -u "$user" 2>/dev/null)" || return 0
+  group="$(id -gn "$user" 2>/dev/null || echo staff)"
+  # an installed daemon is kept as it is (`memex-local autoupdate on --system` may carry the owner's channel or local
+  # home): it is only loaded when launchd does not list it, and never taken over from another account
+  if [ -f "$AUTOUPDATE_DAEMON_PLIST" ]; then
+    if [ "$(sed -n 's|.*<key>UserName</key><string>\([^<]*\)</string>.*|\1|p' "$AUTOUPDATE_DAEMON_PLIST" | head -1)" != "$user" ]; then
+      log "autoupdate: $AUTOUPDATE_DAEMON_PLIST runs as another account — left alone (sudo memex-local autoupdate off --system, then the next run installs it for $user)"
+      write_reading autoupdate differs "the installed daemon is not $user's"; return 1
+    fi
+    # one ticking copy in this branch too: memex-local never arms the gui agent beside the daemon, but a copy left from
+    # before the daemon existed would tick at the next console login
+    autoupdate_remove_user_agents "$user" "$uid" "$home"
+    launchctl print "system/$AUTOUPDATE_LABEL" >/dev/null 2>&1 && { write_reading autoupdate ok "system/$AUTOUPDATE_LABEL as $user"; return 0; }
+    log "autoupdate: $AUTOUPDATE_DAEMON_PLIST is installed but not loaded — loading it"
+    if run launchctl bootstrap system "$AUTOUPDATE_DAEMON_PLIST"; then write_reading autoupdate ok "system/$AUTOUPDATE_LABEL as $user (reloaded)"; return 0; fi
+    log "autoupdate: FAILED to load system/$AUTOUPDATE_LABEL"; write_reading autoupdate failed "bootstrap system"; return 1
+  fi
+  want="$(autoupdate_daemon_plist "$user" "$group" "$home")"
+  log "autoupdate: installing system/$AUTOUPDATE_LABEL as $user — the memex-local tick runs from boot with nobody logged in"
+  if [ "${FLEET_BOOTSTRAP_DRY_RUN:-}" = "1" ]; then printf 'DRY-RUN: write %s; launchctl bootstrap system\n' "$AUTOUPDATE_DAEMON_PLIST"; return 0; fi
+  # launchd opens the log as root before it drops to UserName: create it as the user first, or the user's own runs
+  # could no longer append to it
+  run sudo -u "$user" /bin/sh -c 'mkdir -p "$1/.memex-local" && touch "$1/.memex-local/autoupdate.log"' _ "$home" 2>/dev/null || true
+  { mkdir -p "$(dirname "$AUTOUPDATE_DAEMON_PLIST")" && printf '%s\n' "$want" > "$AUTOUPDATE_DAEMON_PLIST.tmp" && chmod 644 "$AUTOUPDATE_DAEMON_PLIST.tmp" \
+      && { chown root:wheel "$AUTOUPDATE_DAEMON_PLIST.tmp" 2>/dev/null || true; } && mv -f "$AUTOUPDATE_DAEMON_PLIST.tmp" "$AUTOUPDATE_DAEMON_PLIST"; } \
+    || { log "autoupdate: FAILED to write $AUTOUPDATE_DAEMON_PLIST"; write_reading autoupdate failed "plist"; return 1; }
+  # one ticking copy: the gui agent goes (a later console login would otherwise load it beside the daemon)
+  autoupdate_remove_user_agents "$user" "$uid" "$home"
+  launchctl bootout "system/$AUTOUPDATE_LABEL" >/dev/null 2>&1 || true
+  launchctl enable "system/$AUTOUPDATE_LABEL" >/dev/null 2>&1 || true
+  if launchctl bootstrap system "$AUTOUPDATE_DAEMON_PLIST" && launchctl print "system/$AUTOUPDATE_LABEL" >/dev/null 2>&1; then
+    write_reading autoupdate ok "system/$AUTOUPDATE_LABEL as $user"; return 0
+  fi
+  log "autoupdate: FAILED to load system/$AUTOUPDATE_LABEL (it loads at the next boot)"; write_reading autoupdate failed "bootstrap system"; return 1
+}
+
+# `load-agents` — the boot LaunchDaemon's run: the owner's Background agents, nothing else (no network, no install).
+load_agents_main() {
+  [ "$(id -u)" = "0" ] || [ "${FLEET_BOOTSTRAP_DRY_RUN:-}" = "1" ] || { log "load-agents: must run as root"; exit 2; }
+  local user
+  user="$(console_user)" || user="$(fleet_owner)" || { log "load-agents: no console user and no joined owner — nothing to load"; exit 0; }
+  acquire_run_lock 600 || { log "load-agents: a bootstrap run holds the run lock — it loads the agents itself"; exit 0; }
+  log "load-agents: at boot, for $user"
+  step_background_agents "$user"
+}
+
 step_jobs_reconcile() {
   local user="$1" mlocal="$2" home rec vm=no follow=no idle=no prio=no did="" failed=0 optin pending owed
   home="$(user_home "$user")"
@@ -1804,6 +1972,9 @@ main() {
   finish_stage "$user"
   # after memex (which writes the copies), and whatever it said: a reboot with nobody logged in left them unloaded
   step_background_agents "$user" || deferred_failed=1
+  # what brings them back after the NEXT reboot without waiting for this hourly run, and the tick of the host lane
+  step_boot_agents || deferred_failed=1
+  step_autoupdate_daemon "$user" || deferred_failed=1
   # an hourly run that finds the Mac joined removes a leftover poller (never from inside the poller: that is its own job)
   if [ -z "${FLEET_IN_POLLER:-}" ] && [ -f "$(user_home "$user")/.memex-local/fleet.yaml" ]; then remove_join_poller "joined"; fi
   [ "$deferred_failed" = 0 ] || failed=1
@@ -1812,5 +1983,5 @@ main() {
 }
 
 if [ "${FLEET_BOOTSTRAP_LIB:-}" != "1" ]; then
-  case "${1:-}" in poll-join) poll_join_main ;; *) main "$@" ;; esac
+  case "${1:-}" in poll-join) poll_join_main ;; load-agents) load_agents_main ;; *) main "$@" ;; esac
 fi
