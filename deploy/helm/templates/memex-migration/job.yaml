@@ -53,6 +53,20 @@ spec:
         app.kubernetes.io/instance: "{{ .Release.Name }}"
     spec:
       restartPolicy: "Never"
+{{- /* 🚨 The migration runs on the PORTAL's declared nodes (portal.nodeSelector, the record's
+       portalNodeSelector). With no selector the pod went to any untainted node, the system pool
+       included, and the scheduler kept choosing ONE system node whose node-local CNS endpoint
+       refused every sandbox (cilium-cni → localhost:10090): it ran no pods, so it looked emptiest.
+       Every roll of control on 2026-12-20 (4.0.16265 … 4.0.16279) failed at "Run the database
+       migration" with the pod Pending in PodInitializing until the Job deadline, while the portal
+       pool served normally. The migration needs exactly what the portal needs (the database's
+       network path, the vault-synced Secret), so it belongs where the portal runs, and off the pool
+       that carries the cluster's own add-ons. Empty (the default) renders no key, as before.
+       hosting-migrate copies THIS Job from the release's manifest, so a roll's migration follows. */}}
+{{- with (.Values.portal).nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+{{- end }}
 {{- /* The same pull credential the portal Deployment carries (portal.imagePullSecret): the
        migration image is the OTHER platform image, pulled from the same registry. Rendered only
        when set. MeshWeaver#3353. */}}
