@@ -475,6 +475,16 @@ not complete fails the operation and nothing is restarted. `memex-local update`,
 `instances follow-images`: the same migrate-then-restart for every running instance (a stopped one migrates at its
 `start`).
 
+**The instances follow the first instance.** The first instance also moves by itself: its in-pod self-update rolls it
+onto an explicit version tag, and nothing used to re-render the further instances. One of them kept running an older
+build behind a `:latest` that `IfNotPresent` never re-pulls, until the package catalogue refused every package for its
+platform floor. So the executor compares each running instance's portal image with the first instance's every
+`MEMEX_INSTANCES_FOLLOW_S` (default 600 s; `0` turns it off) while it is idle. For an instance that differs it files an
+ordinary `update` job (`local-instance-<name>-follow-<time>`, requestedBy `memex-local`), which runs the same
+migrate-then-restart, and its result lands in `results/`. Nothing is filed when the first instance's image cannot be
+read, for a stopped instance, or while such a job is still waiting. `memex-local instances follow-first` runs one pass
+by hand.
+
 **Refused** (nothing changed, exit 3): a name not `^[a-z][a-z0-9-]{1,22}[a-z0-9]$`, a reserved one (`memex
 control build e2e www api default monitoring ingress-nginx kube-system`, `kube-*`), a package not
 `<Source>/<Package>` or more than 40, a remove without `--confirm <name>`, and a create/start whose CPU or memory
