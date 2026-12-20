@@ -671,6 +671,28 @@ if [ -d "$DB_CHART" ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# The shared AKS overlay names no model and no tier (MeshWeaver.Deploy#689). Its DeepSeek samples on a
+# CHANGE_ME endpoint reached an instance whose record declared one model and no tiers: four sample
+# AI__Tiers__* values (utility → HTTP 404 DeploymentNotFound), three undeclared catalogue models, and a
+# Roll refused by its drop guard. Models and tiers are an installation's DECLARED values, never a
+# default; a key that seeds either, under config.*, is refused here.
+# ---------------------------------------------------------------------------
+if seeded="$(python3 - "$REPO/deploy/aks/values.aks.yaml" <<'PY'
+import re, sys, yaml
+doc = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
+seed = re.compile(r"^(AI__Tiers__.+|[A-Za-z]+__Models__\d+|ModelTier__.+)$", re.IGNORECASE)
+hits = [f"config.{comp}.{k}" for comp, keys in (doc.get("config") or {}).items() if isinstance(keys, dict)
+        for k in keys if seed.match(str(k))]
+print("\n".join(hits))
+sys.exit(1 if hits else 0)
+PY
+)"; then
+  ok "values.aks.yaml seeds no model and no tier — an instance's models are its own declared values"
+else
+  report "values.aks.yaml seeds models or tiers (a sample becomes an instance's value — #689):"; sed 's/^/    /' <<< "$seeded"
+fi
+
+# ---------------------------------------------------------------------------
 # The boot page (templates/memex-portal/boot-page.yaml): what a browser sees while the portal has no
 # ready endpoint. Three renders over the memex-local layers, the shape that enables it: enabled
 # (objects + the Ingress default backend + the 503 contract in the nginx config), disabled (nothing
