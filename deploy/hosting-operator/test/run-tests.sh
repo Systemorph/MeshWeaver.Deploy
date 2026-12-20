@@ -4602,13 +4602,13 @@ _mg_out="$(_mg_run env HOSTING_MIGRATE_SNAPSHOT_AFTER=0 HOSTING_MIGRATE_SNAPSHOT
 _mgd_err="$(grep -m1 '^hosting-migrate: ERROR:' <<< "$_mg_out")"
 if [ "$_mg_rc" -eq 1 ] \
    && grep_in "$_mgd_err" -q 'Cause: Job Failed: DeadlineExceeded — Job was active longer than specified deadline' \
-   && grep_in "$_mgd_err" -Fq "pod ${_mg_job}-dl001 (phase Pending) stuck in init container wait-for-postgres: running (as last seen "; then
-  ok "a Job past its deadline names WHERE its reaped pod was stuck, from the last snapshot"
+   && grep_in "$_mgd_err" -Fq "pod ${_mg_job}-dl001 (phase Pending, node aks-system-1234-vmss000000) stuck in init container wait-for-postgres: running (as last seen "; then
+  ok "a Job past its deadline names WHERE its reaped pod was stuck — container AND node — from the last snapshot"
 else
   bad "a deadline-killed Job's ERROR line names where the pod was stuck" "rc=${_mg_rc} error line: ${_mgd_err} out: ${_mg_out}"
 fi
 if grep_in "$_mg_out" -q 'reaped, or never created) — as last seen while waiting' \
-   && grep_in "$_mg_out" -Fq "  pod ${_mg_job}-dl001: phase Pending" \
+   && grep_in "$_mg_out" -Fq "  pod ${_mg_job}-dl001: phase Pending on node aks-system-1234-vmss000000" \
    && grep_in "$_mg_out" -Fq '    init container wait-for-postgres: running' \
    && grep_in "$_mg_out" -Fq "pod/${_mg_job}-dl001 Normal Pulled" \
    && grep_in "$_mg_out" -Fq "  last lines of pod/${_mg_job}-dl001, read " \
