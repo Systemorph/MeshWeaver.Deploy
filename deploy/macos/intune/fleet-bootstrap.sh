@@ -75,7 +75,7 @@
 # every command that would change the machine instead of running it.
 set -uo pipefail
 
-readonly FLEET_BOOTSTRAP_VERSION="1.17.0"
+readonly FLEET_BOOTSTRAP_VERSION="1.17.1"
 readonly BREW_PREFIX="${FLEET_BREW_PREFIX:-/opt/homebrew}"
 readonly TAILSCALED_LABEL="com.meshweaver.fleet.tailscaled"
 readonly TAILSCALED_PLIST="${FLEET_LAUNCHDAEMONS_DIR:-/Library/LaunchDaemons}/${TAILSCALED_LABEL}.plist"
@@ -130,6 +130,15 @@ log() {
   if mkdir -p "$LOG_DIR" 2>/dev/null; then
     ( umask 077; printf '%s\n' "$line" >> "$LOG_DIR/fleet-bootstrap.log" ) 2>/dev/null || true
   fi
+}
+
+# A failed run tells Intune WHY on stderr: the device-management agent keeps stderr of a failed script and shows it
+# in the console, while stdout alone reads there as 'Unknown' (MeshWeaver.Deploy#667 — the loader's half is in
+# fleet-loader.sh, this is the bootstrap's: the loader execs the bootstrap, so its exit IS the script's).
+fail_to_stderr() {
+  { printf 'fleet-bootstrap %s: FAILED (exit %s) — %s\n' "$FLEET_BOOTSTRAP_VERSION" "$1" "${LAST_LOG:-no step logged}"
+    # only THIS run's lines: the log is kept across runs, and a FAILED line from an earlier run is no reason for this one
+    tail -n "+$(( ${RUN_LOG_FROM:-0} + 1 ))" "$LOG_DIR/fleet-bootstrap.log" 2>/dev/null | grep -E 'FAILED|failed' | tail -n 5; } >&2
 }
 
 # Runs a command that CHANGES the machine — or prints it under FLEET_BOOTSTRAP_DRY_RUN=1.
@@ -1927,6 +1936,8 @@ poll_join_main() {
 }
 
 main() {
+  # where this run's lines start in the kept log (fail_to_stderr reports from here on)
+  RUN_LOG_FROM="$({ wc -l < "$LOG_DIR/fleet-bootstrap.log"; } 2>/dev/null | tr -d ' ')"; RUN_LOG_FROM="${RUN_LOG_FROM:-0}"
   [ "$(id -u)" = "0" ] || [ "${FLEET_BOOTSTRAP_DRY_RUN:-}" = "1" ] || { log "must run as root (the device-management layer runs it as system)"; exit 2; }
   local user machine failed=0
   if ! user="$(console_user)"; then
@@ -1960,7 +1971,7 @@ main() {
   # the owner's answers are required BEFORE anything is installed — an unanswered one fails the run, loudly
   if ! track participation read_participation; then
     log "a step FAILED — the profile must carry the owner's answers (AcceptJobs, AcceptTokens); the next run retries"
-    finish_stage "$user"; exit 1
+    finish_stage "$user"; fail_to_stderr 1; exit 1
   fi
   track homebrew step_homebrew "$user" || failed=1
   [ "$failed" = 0 ] && { track devtools step_devtools || failed=1; }
@@ -1978,7 +1989,7 @@ main() {
   # an hourly run that finds the Mac joined removes a leftover poller (never from inside the poller: that is its own job)
   if [ -z "${FLEET_IN_POLLER:-}" ] && [ -f "$(user_home "$user")/.memex-local/fleet.yaml" ]; then remove_join_poller "joined"; fi
   [ "$deferred_failed" = 0 ] || failed=1
-  [ "$failed" = 0 ] && log "done (everything this run could do)" || log "a step FAILED — the next run retries from it"
+  [ "$failed" = 0 ] && log "done (everything this run could do)" || { log "a step FAILED — the next run retries from it"; fail_to_stderr "$failed"; }
   exit "$failed"
 }
 

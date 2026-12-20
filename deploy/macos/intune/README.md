@@ -257,7 +257,9 @@ endpoint carries none of these routes), read against the Microsoft Graph beta re
 | `assign.devicesOf` (declared group keys; their `devices[].serial`) | `GET …/importedAppleDeviceIdentities`, `POST …/enrollmentProfiles/{id}/updateDeviceProfileAssignment` `{"deviceIds": [serials]}` | per serial: `OK` (with its `enrollmentState` and `isSupervised`), `DRIFT` (no or another profile), `PENDING` (ABM has not assigned the serial to this MDM server) | ONE call for every drifting serial |
 
 **A missing token is never red.** Until the owner has exchanged the token, every enrollment-program line is `AWAITING`
-(counted as pending, exit 0) and nothing else in the spec changes its verdict. A credential that cannot READ the
+(counted as pending, exit 0) and nothing else in the spec changes its verdict. The token line names every token Intune
+DOES hold (a token's name is not a secret), and calls out one whose name differs from the declared one only in dashes or
+whitespace (an em dash typed as a hyphen): the match stays exact — rename one side — but the mismatch is never silent (#670). A credential that cannot READ the
 enrollment program is different and IS red (`ERROR … needs DeviceManagementServiceConfig.Read.All`): a check that read
 nothing never reads as one that found nothing. Validation refuses a setting that is not a `depMacOSEnrollmentProfile`
 property, a non-boolean boolean, `isDefault` in `settings` (declare `default`), more than one default, and
