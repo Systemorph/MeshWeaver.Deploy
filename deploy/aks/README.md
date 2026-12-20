@@ -292,6 +292,17 @@ az aks command invoke -g <rg> -n <cluster> --command "kubectl get pods -A"
 az aks command invoke -g <rg> -n <cluster> --command "bash deploy.sh" --file .
 ```
 
+> 🚨 **An empty answer is not an empty result.** `az aks command invoke` returns once its own
+> polling gives up, and if the transient pod has not STARTED by then it prints a result with
+> `provisioningState: Running`, `startedAt: null`, `exitCode: null` and `logs: null` — exit status 0.
+> A wrapper that prints only `logs` turns that into `None`, which reads exactly like "the query
+> matched nothing". Measured 2026-12-20 (Deploy #694): a day of Loki readings fleet-wide came back
+> `None` while Loki itself was serving (the log watcher, which queries Loki in-cluster, kept filing
+> from its answers); the command pod of one read was still `started at: None, status: Running`
+> 13 minutes after submission. Read `provisioningState` and `exitCode` before `logs`, fetch a late
+> answer with `az aks command result -i <id>` instead of re-submitting (each submission is another
+> pod on the system pool), and never treat a null `logs` as a reading.
+
 It needs the `Azure Kubernetes Service Cluster User` role plus
 `Microsoft.ContainerService/managedClusters/runcommand/action`, and nothing on
 the network side.
