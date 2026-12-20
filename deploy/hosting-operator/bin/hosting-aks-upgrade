@@ -168,6 +168,24 @@ kube_read() { # what… -- kubectl args
   printf '%s' "$out"
 }
 
+# 🚨 A kubectl/az DOCUMENT never reaches jq through argv (MeshWeaver.Deploy#711). Linux refuses an
+# execve whose single argument exceeds MAX_ARG_STRLEN (128 KiB) with E2BIG, and a namespace's pod list
+# (kubectl's indented JSON, full pod objects) crossed it on memexaks-cluster: jq never ran, the row was
+# empty, and `facts` printed an empty `aks_facts=` and exited 0. json_file writes one document to a
+# file under the run's scratch directory; the caller hands it to jq with --slurpfile (bound as a
+# one-element array — read it as `$x[0]`).
+scratch="$(mktemp -d)"
+trap 'hosting::on_exit; rm -rf "$scratch"' EXIT
+# An EMPTY document is refused: slurped, it would bind `$x[0]` to null, and jq's null-tolerant paths would
+# compose a row of nulls with exit 0. The refusal ends json_file's subshell, so the caller's jq is handed no
+# path and fails, which the caller's `|| hosting::die` turns into a named stop.
+json_file() { # name document → path
+  local f="$scratch/$1.json"
+  [ -n "$2" ] || hosting::die "the document $1 is empty — nothing was read into it"
+  printf '%s' "$2" > "$f" || hosting::die "could not write the scratch document $1"
+  printf '%s' "$f"
+}
+
 cluster_json() {
   az_read "cluster ${cluster}" aks show -g "$rg" -n "$cluster" | jq -c '{
     name, resourceGroup, location,
@@ -213,14 +231,14 @@ health_of() {
 portals_json() {
   local nodes="$1" deployments ns rows="[]" deployment selector pods ingress hosts health h code via
   deployments="$(kube_read "portal deployments" get deployments --all-namespaces -o json \
-    | jq -c '[.items[] | select(.metadata.name == "memex-portal-deployment")]')"
+    | jq -c '[.items[] | select(.metadata.name == "memex-portal-deployment")]')" || exit 1
   for ns in $(printf '%s' "$deployments" | jq -r '.[].metadata.namespace' | sort -u); do
     hosting::safe_name namespace "$ns"
     deployment="$(printf '%s' "$deployments" | jq -c --arg ns "$ns" '.[] | select(.metadata.namespace == $ns)')"
     selector="$(printf '%s' "$deployment" | jq -r '.spec.selector.matchLabels // {} | to_entries | map("\(.key)=\(.value)") | join(",")')"
     [ -n "$selector" ] || hosting::die "deployment ${ns}/memex-portal-deployment has no matchLabels selector — its pods cannot be told from anything else's"
-    pods="$(kube_read "the portal pods in ${ns}" -n "$ns" get pods -l "$selector" -o json)"
-    ingress="$(kube_read "the ingresses in ${ns}" -n "$ns" get ingress -o json)"
+    pods="$(kube_read "the portal pods in ${ns}" -n "$ns" get pods -l "$selector" -o json)" || exit 1
+    ingress="$(kube_read "the ingresses in ${ns}" -n "$ns" get ingress -o json)" || exit 1
     hosts="$(printf '%s' "$ingress" | jq -r '[.items[].spec.rules[]?.host // empty] | unique | .[]')"
     health="[]"
     for h in $hosts; do
@@ -235,11 +253,14 @@ portals_json() {
       fi
       code="$(health_of "$h" "$via")"
       health="$(jq -c --arg h "$h" --arg c "$code" --arg v "$via" \
-        '. + [{host: $h, status: ($c | tonumber), via: (if $v == "" then "dns" else $v end)}]' <<<"$health")"
+        '. + [{host: $h, status: ($c | tonumber), via: (if $v == "" then "dns" else $v end)}]' <<<"$health")" \
+        || hosting::die "could not record the /health row of ${h}"
     done
-    rows="$(jq -c --argjson d "$deployment" --argjson p "$pods" --argjson n "$nodes" --argjson hl "$health" '
+    rows="$(jq -c --slurpfile d "$(json_file "deployment-$ns" "$deployment")" --slurpfile p "$(json_file "pods-$ns" "$pods")" \
+      --slurpfile n "$(json_file "nodes-$ns" "$nodes")" --slurpfile hl "$(json_file "health-$ns" "$health")" '
       def portal(c): ([c[]? | select(.name == "memex-portal")][0] // c[0]);
-      ($n | map({(.name): .pool}) | add // {}) as $poolOf
+      ($d[0]) as $d | ($p[0]) as $p | ($n[0]) as $n | ($hl[0]) as $hl
+      | ($n | map({(.name): .pool}) | add // {}) as $poolOf
       | ($d.spec.template.spec.containers | portal(.)) as $tc
       | . + [{
           namespace: $d.metadata.namespace, deployment: $d.metadata.name,
@@ -257,7 +278,7 @@ portals_json() {
             terminating: (.metadata.deletionTimestamp != null),
             node: (.spec.nodeName // null), pool: $poolOf[.spec.nodeName // ""],
             ageSeconds: (if .status.startTime then ([0, ((now - (.status.startTime | fromdateiso8601)) | floor)] | max) else 0 end)}]
-        }]' <<<"$rows")"
+        }]' <<<"$rows")" || hosting::die "could not compose the portal row of namespace ${ns} — its pods were not read into the facts"
   done
   printf '%s' "$rows"
 }
@@ -322,7 +343,9 @@ runner_pool() { # nodes runner → pool name or ""
 # Prints one line per problem, each prefixed WAIT (may settle inside the budget) or FAIL (Kubernetes
 # itself has given up on it). Empty = healthy.
 gate_problems() { # cluster pools nodes portals
-  jq -rn --argjson c "$1" --argjson pl "$2" --argjson n "$3" --argjson p "$4" '
+  jq -rn --slurpfile c "$(json_file gate-cluster "$1")" --slurpfile pl "$(json_file gate-pools "$2")" \
+    --slurpfile n "$(json_file gate-nodes "$3")" --slurpfile p "$(json_file gate-portals "$4")" '
+    ($c[0]) as $c | ($pl[0]) as $pl | ($n[0]) as $n | ($p[0]) as $p |
     ( if $c.provisioningState != "Succeeded" then ["WAIT cluster \($c.name) is \($c.provisioningState) — an operation is in flight"] else [] end )
     + [ $pl[] | select(.provisioningState != "Succeeded") | "WAIT node pool \(.name) is \(.provisioningState)" ]
     + [ $n[] | select(.ready | not) | "WAIT node \(.name) (pool \(.pool)) is NOT Ready" ]
@@ -351,8 +374,9 @@ gate_problems() { # cluster pools nodes portals
 run_gate() {
   local c pl n p problems fatal
   while :; do
-    c="$(cluster_json)"; pl="$(pools_json)"; n="$(nodes_json)"; p="$(portals_json "$n")"
-    problems="$(gate_problems "$c" "$pl" "$n" "$p")"
+    c="$(cluster_json)" || exit 1; pl="$(pools_json)" || exit 1; n="$(nodes_json)" || exit 1
+    p="$(portals_json "$n")" || exit 1
+    problems="$(gate_problems "$c" "$pl" "$n" "$p")" || hosting::die "could not evaluate the health gate over what was read"
     if [ -z "$problems" ]; then
       hosting::log "healthy: $(jq -r 'length' <<<"$p") portal(s) converged and answering /health 200; $(jq -r 'length' <<<"$n") node(s) Ready and schedulable; no operation in flight"
       hosting::say aks_gate healthy
@@ -390,14 +414,22 @@ case "$sub" in
       [.values[]? | . as $v | ($v.patchVersions // {}) | to_entries[]
        | {version: .key, upgrades: (.value.upgrades // []), supportPlans: ($v.capabilities.supportPlan // []), preview: ($v.isPreview // false)}
        | select((.version | split(".")[1] | tonumber) >= $m)] | sort_by(.version | split(".") | map(tonumber))' <<<"$vraw")"
-    pl="$(pools_json)"; n="$(nodes_json)"; p="$(portals_json "$n")"; pdbs="$(pdbs_json)"
-    dep="$(deprecated_json)"; man="$(manifests_json)"; runner="$(runner_json)"
-    facts="$(jq -cn --argjson c "$c" --argjson u "$upgrades" --argjson v "$versions" --argjson pl "$pl" \
-      --argjson n "$n" --argjson p "$p" --argjson pdb "$pdbs" --argjson d "$dep" --argjson m "$man" --argjson r "$runner" \
+    pl="$(pools_json)" || exit 1; n="$(nodes_json)" || exit 1; p="$(portals_json "$n")" || exit 1
+    pdbs="$(pdbs_json)" || exit 1; dep="$(deprecated_json)" || exit 1; man="$(manifests_json)" || exit 1
+    runner="$(runner_json)" || exit 1
+    facts="$(jq -cn --slurpfile c "$(json_file f-cluster "$c")" --slurpfile u "$(json_file f-upgrades "$upgrades")" \
+      --slurpfile v "$(json_file f-versions "$versions")" --slurpfile pl "$(json_file f-pools "$pl")" \
+      --slurpfile n "$(json_file f-nodes "$n")" --slurpfile p "$(json_file f-portals "$p")" \
+      --slurpfile pdb "$(json_file f-pdbs "$pdbs")" --slurpfile d "$(json_file f-deprecated "$dep")" \
+      --slurpfile m "$(json_file f-manifests "$man")" --slurpfile r "$(json_file f-runner "$runner")" \
       --argjson vr "$versions_read" --arg ve "$versions_error" \
-      '{schema: 1, readAt: (now | todate), cluster: $c, controlPlaneUpgrades: $u, versions: $v,
+      '($c[0]) as $c | ($u[0]) as $u | ($v[0]) as $v | ($pl[0]) as $pl | ($n[0]) as $n | ($p[0]) as $p
+       | ($pdb[0]) as $pdb | ($d[0]) as $d | ($m[0]) as $m | ($r[0]) as $r |
+       {schema: 1, readAt: (now | todate), cluster: $c, controlPlaneUpgrades: $u, versions: $v,
         versionsRead: $vr, versionsError: (if $ve == "" then null else $ve end), pools: $pl,
-        nodes: $n, portals: $p, pdbs: $pdb, deprecatedApis: $d, manifestApis: $m, runner: $r}')"
+        nodes: $n, portals: $p, pdbs: $pdb, deprecatedApis: $d, manifestApis: $m, runner: $r}')" \
+      || hosting::die "could not compose the cluster facts from what was read — no aks_facts is reported for a cluster nobody read"
+    [ -n "$facts" ] || hosting::die "the cluster facts composed to nothing — no aks_facts is reported for a cluster nobody read"
     hosting::log "cluster ${cluster}: Kubernetes ${current} ($(jq -r '.provisioningState' <<<"$c")), tier $(jq -r '.tier' <<<"$c"), support plan $(jq -r '.supportPlan' <<<"$c")"
     hosting::log "control-plane upgrades offered: $(jq -r 'join(", ")' <<<"$upgrades")"
     jq -r '.[] | "  pool \(.name): \(.mode), \(.count) node(s), \(.version), \(.provisioningState), maxSurge \(.maxSurge // "not set")"' <<<"$pl"
