@@ -5524,8 +5524,35 @@ readonly OLLAMA_TUNING_ENV=(OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0)
 # A launchd login agent running `ollama serve` (bound to loopback unless it must not be): it starts at
 # login and restarts on exit, which the nohup'd process it replaces never did (a rebooted Mac had no model).
 # The FALLBACK — `brew services start ollama` is preferred (start_ollama).
+# The ollama binary a LaunchAgent may name: a STABLE path, never the per-process tool selection (tools_activate's
+# $TMPDIR/memex-tools.XXXXXX, which `command -v` answers first and the CLI's exit removes). A fleet Mac's agent pointed
+# there: after any restart launchd answered `78: EX_CONFIG` and nothing served models (control triage, 2026-12-06). The
+# resolver's own path is the copy it chose — Homebrew's bin/ link (stable across `brew upgrade`) or the vendored one.
+ollama_stable_bin() {
+  local line kind path
+  if line="$(tool_resolve ollama 2>/dev/null)"; then
+    IFS=$'\t' read -r _ kind path _ <<<"$line"
+    case "$kind" in existing|vendored) ;; *) path="" ;; esac
+  fi
+  [ -n "${path:-}" ] || path="$(command -v ollama 2>/dev/null)" || return 1
+  case "$path" in "${MEMEX_TOOLS_SELECTED:-/nonexistent}"/*|*/memex-tools.*/*) path="$(readlink "$path" 2>/dev/null)" || return 1 ;; esac
+  case "$path" in /*) ;; *) return 1 ;; esac
+  case "$path" in */memex-tools.*/*) return 1 ;; esac
+  printf '%s' "$path"
+}
+
+# 0 when memex-local's Ollama agent names a program that is missing or lives in a temporary tool selection.
+ollama_agent_program_stale() {
+  [ -f "$OLLAMA_PLIST_DST" ] || return 1
+  local prog
+  prog="$(python3 -I -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["ProgramArguments"][0])' "$OLLAMA_PLIST_DST" 2>/dev/null)" || return 1
+  case "$prog" in */memex-tools.*/*) return 0 ;; esac
+  [ -x "$prog" ] || return 0
+  return 1
+}
+
 install_ollama_agent() {                 # $1 = bind address (default 127.0.0.1 — never LAN-wide unless it must be)
-  local bin; bin="$(command -v ollama)" || die "ollama is not on PATH — brew install ollama"
+  local bin; bin="$(ollama_stable_bin)" || die "ollama is not on PATH at a stable path — brew install ollama"
   mkdir -p "$HOME/Library/LaunchAgents" "$LOCAL_HOME"
   cat > "$OLLAMA_PLIST_DST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -5622,12 +5649,14 @@ setup_ollama() {
     start_ollama
   else
     info "ollama already serving on :11434"
-    # memex-local's own agent written before the tuning env existed: rewrite it (same bind) and restart.
-    if [ -f "$OLLAMA_PLIST_DST" ] && ! grep -q 'OLLAMA_KV_CACHE_TYPE' "$OLLAMA_PLIST_DST" 2>/dev/null; then
+    # memex-local's own agent written before the tuning env existed, or naming a binary that is gone or lives in a
+    # temporary tool selection (it serves now, but no restart would bring it back): rewrite it (same bind) and restart.
+    if [ -f "$OLLAMA_PLIST_DST" ] && { ! grep -q 'OLLAMA_KV_CACHE_TYPE' "$OLLAMA_PLIST_DST" 2>/dev/null || ollama_agent_program_stale; }; then
       local bind; bind="$(grep -Eo '<string>[0-9.]+:11434</string>' "$OLLAMA_PLIST_DST" | head -1 | sed -E 's#<string>([0-9.]+):11434</string>#\1#')" || bind=""
-      info "memex-local's Ollama agent predates the tuning (${OLLAMA_TUNING_ENV[*]}) — rewriting it and restarting Ollama"
+      if ollama_agent_program_stale; then info "memex-local's Ollama agent names a binary that does not survive a restart — rewriting it onto $(ollama_stable_bin || echo '?') and restarting Ollama"
+      else info "memex-local's Ollama agent predates the tuning (${OLLAMA_TUNING_ENV[*]}) — rewriting it and restarting Ollama"; fi
       install_ollama_agent "${bind:-127.0.0.1}"
-      ollama_wait_ready || warn "ollama did not come back on :11434 after the tuning restart"
+      ollama_wait_ready || warn "ollama did not come back on :11434 after the rewrite"
     fi
     # An Ollama that is ALREADY running is not trusted to be on loopback: an earlier memex-local bound
     # every interface, and a hand-started or brew-services Ollama may carry OLLAMA_HOST=0.0.0.0.

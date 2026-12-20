@@ -485,6 +485,15 @@ def first_instance_config():
     return data, client_secret
 
 
+def deployed_portal_image(ns):
+    """The portal image the deployment in namespace <ns> runs, or "" when it cannot be read."""
+    dep = kget_json("-n", ns, "get", "deployment", "memex-portal-deployment")
+    for c in ((dep or {}).get("spec", {}).get("template", {}).get("spec", {}).get("containers") or []):
+        if c.get("name") == "memex-portal" or "memex-portal-ai" in c.get("image", ""):
+            return c.get("image", "")
+    return ""
+
+
 def first_instance_images():
     portal = migration = ""
     dep = kget_json("-n", FIRST_NAMESPACE, "get", "deployment", "memex-portal-deployment")
@@ -1326,6 +1335,52 @@ def recover():
                 finalize(stem, "lost — the executor restarted mid-job; re-submit")
 
 
+# FOLLOW THE FIRST INSTANCE (control triage, 2026-12-06). A further instance runs the images the first instance runs
+# (first_instance_images, read at every create/update/start). But the first instance moves on by itself — its in-pod
+# self-update rolls it onto an explicit version tag — and nothing re-rendered the further instances: one kept running
+# 4.0.14961 behind a `:latest` that IfNotPresent never re-pulls, while the first ran 4.0.15031, until the package
+# catalogue refused every package for its platform floor (32 of 32). So the executor compares, every FOLLOW_S while
+# idle, each RUNNING instance's portal image with the first instance's, and files an ordinary `update` job for one that
+# differs — the same migrate-then-restart path, its result in results/ like any other job. Nothing is filed when the
+# first instance's image cannot be read (never a guess onto a fallback tag), for a stopped instance (it follows at its
+# start), or while a follow job for that instance is still waiting or running.
+FOLLOW_S = float(os.environ.get("MEMEX_INSTANCES_FOLLOW_S", "600"))
+FOLLOW_REQUESTER = "memex-local"
+
+
+def follow_job_pending(name):
+    prefix = "local-instance-%s-follow-" % name
+    for d in ("jobs", "running"):
+        try:
+            if any(n.startswith(prefix) and n.endswith(".json") for n in os.listdir(bridge(d))):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def follow_first():
+    """One comparison pass. Returns the names an update job was filed for."""
+    first = deployed_portal_image(FIRST_NAMESPACE)
+    if not first:
+        return []
+    filed = []
+    for n in instance_names():
+        if (load_spec(n) or {}).get("stopped"):
+            continue
+        img = deployed_portal_image(namespace(n))
+        if not img or img == first or follow_job_pending(n):
+            continue
+        jid = "local-instance-%s-follow-%d" % (n, int(time.time()))
+        job = {"schema": SCHEMA, "jobId": jid, "operation": "update", "name": n, "spec": {},
+               "requestedBy": FOLLOW_REQUESTER, "requestedAt": now()}
+        os.makedirs(bridge("jobs"), exist_ok=True)
+        write_json_atomic(bridge("jobs", jid + ".json"), job, 0o644)
+        say("instance %s runs %s, the first instance %s — filed %s (migrate, then restart onto it)" % (n, img, first, jid))
+        filed.append(n)
+    return filed
+
+
 def agent(once):
     for d in ("jobs", "running", "results"):
         os.makedirs(bridge(d), exist_ok=True)
@@ -1347,9 +1402,15 @@ def agent(once):
     stamp = os.path.getmtime(me)
     recover()
     child, child_id = None, None
-    last_jobs = last_inv = 0.0
+    last_jobs = last_inv = last_follow = 0.0
     while True:
         t = time.time()
+        if child is None and FOLLOW_S > 0 and t - last_follow >= FOLLOW_S:
+            last_follow = t
+            try:
+                follow_first()
+            except Exception as e:  # noqa: BLE001 — the loop outlives a bad comparison
+                say("follow-first not run: %s: %s" % (type(e).__name__, e))
         if child is not None and child.poll() is not None:
             finalize(child_id, child.returncode)
             child, child_id = None, None
@@ -1400,7 +1461,8 @@ USAGE = """usage: memex-local instances <command>
   list [--json]
   agent {on|off|status|run|run-once}
   renew-certs
-  follow-images     (memex-local update runs it: migrate, then restart, every running instance onto the new images)"""
+  follow-images     (memex-local update runs it: migrate, then restart, every running instance onto the new images)
+  follow-first      (the executor runs it while idle: file an update for an instance whose image differs from the first's)"""
 
 
 def parse_flags(argv, allowed):
@@ -1486,6 +1548,12 @@ def cli(argv):
             if run_job({"operation": "update", "name": n, "spec": {}, "confirm": None}, Progress()) != 0:
                 rc = 1
         return rc
+    if cmd == "follow-first":
+        # one pass of the executor's comparison (it runs every MEMEX_INSTANCES_FOLLOW_S while idle): an update job is
+        # FILED for each running instance whose portal image differs from the first instance's; the executor runs it
+        filed = follow_first()
+        print("filed an update for: %s" % ", ".join(filed) if filed else "every running instance runs the first instance's image")
+        return 0
     if cmd == "renew-certs":
         p = Progress()
         for n in instance_names():
