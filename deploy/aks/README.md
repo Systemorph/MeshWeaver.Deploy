@@ -292,6 +292,17 @@ az aks command invoke -g <rg> -n <cluster> --command "kubectl get pods -A"
 az aks command invoke -g <rg> -n <cluster> --command "bash deploy.sh" --file .
 ```
 
+> 🚨 **An empty answer is not an empty result.** `az aks command invoke` returns once its own
+> polling gives up, and if the transient pod has not STARTED by then it prints a result with
+> `provisioningState: Running`, `startedAt: null`, `exitCode: null` and `logs: null` — exit status 0.
+> A wrapper that prints only `logs` turns that into `None`, which reads exactly like "the query
+> matched nothing". Measured 2026-12-20 (Deploy #694): a day of Loki readings fleet-wide came back
+> `None` while Loki itself was serving (the log watcher, which queries Loki in-cluster, kept filing
+> from its answers); the command pod of one read was still `started at: None, status: Running`
+> 13 minutes after submission. Read `provisioningState` and `exitCode` before `logs`, fetch a late
+> answer with `az aks command result -i <id>` instead of re-submitting (each submission is another
+> pod on the system pool), and never treat a null `logs` as a reading.
+
 It needs the `Azure Kubernetes Service Cluster User` role plus
 `Microsoft.ContainerService/managedClusters/runcommand/action`, and nothing on
 the network side.
@@ -508,6 +519,18 @@ Both are now the **chart's** job, and re-applying them is not merely redundant:
 What the patch file still holds that the chart does not is the zone-spread
 `topologySpreadConstraints`. If you want that, put it in your values overlay or a
 chart change — do not hand-patch the Deployment.
+
+**The per-node bound needs a declared portal node selector** (MeshWeaver.Deploy#699/#700).
+The chart's hostname `topologySpreadConstraints` (maxSkew 1, `DoNotSchedule`), which caps
+how many pods of one release share a node, renders **only when `portal.nodeSelector` is
+set**. On the deployment record that is `portalNodeSelector` (for example
+`workload: silos`). Without a selector, every untainted node of every pool counts as a
+domain. Small nodes that can never host a portal then hold no portal pod, so the surge
+pod may only go to one of them, stays Pending, and no roll completes. An instance that
+declares no selector keeps the preferred anti-affinity alone, so its pods per node are not
+capped. An estate that takes the chart from `main` declares `portalNodeSelector` on each
+record, and `portal.nodeSelector` in its overlay, to get the bound. A top-level
+`nodeSelector` in an overlay is not read by the chart.
 
 > **Secrets**: never commit a real password. The CSI Secrets Store add-on is
 > enabled in `aks.bicep` — wire `secrets.memex_*` to Key Vault via a
