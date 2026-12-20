@@ -176,8 +176,12 @@ kube_read() { # what… -- kubectl args
 # one-element array — read it as `$x[0]`).
 scratch="$(mktemp -d)"
 trap 'hosting::on_exit; rm -rf "$scratch"' EXIT
+# An EMPTY document is refused: slurped, it would bind `$x[0]` to null, and jq's null-tolerant paths would
+# compose a row of nulls with exit 0. The refusal ends json_file's subshell, so the caller's jq is handed no
+# path and fails, which the caller's `|| hosting::die` turns into a named stop.
 json_file() { # name document → path
   local f="$scratch/$1.json"
+  [ -n "$2" ] || hosting::die "the document $1 is empty — nothing was read into it"
   printf '%s' "$2" > "$f" || hosting::die "could not write the scratch document $1"
   printf '%s' "$f"
 }

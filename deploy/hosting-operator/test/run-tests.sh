@@ -4912,6 +4912,15 @@ if [ "$_au_rc" -ne 0 ] && ! grep_in "$_au_out" -q "aks_gate=healthy"; then
 else
   bad "the gate does not call a cluster healthy over an uncomposed row (#711)" "rc=${_au_rc} out=$(printf '%s' "$_au_out" | tail -5)"
 fi
+# …and an EMPTY pod list (a read that answered nothing) is not slurped into a row of nulls.
+_au_new
+: > "$_au_fix/pods-memex.json"
+_au_out="$(_au facts)"; _au_rc=$?
+if [ "$_au_rc" -ne 0 ] && ! grep_in "$_au_out" -q "aks_facts=" && grep_in "$_au_out" -q "is empty — nothing was read into it"; then
+  ok "an EMPTY pod list stops facts by name — never a portal row of nulls (#711)"
+else
+  bad "an EMPTY pod list stops facts by name (#711)" "rc=${_au_rc} out=$(printf '%s' "$_au_out" | tail -5)"
+fi
 
 # the pre-flight gate
 _au_new
