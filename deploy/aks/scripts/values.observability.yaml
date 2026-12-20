@@ -118,6 +118,19 @@ loki:
   #    render intact and the render check passes it. The Loki binary is what rejects it
   #    (`field ingestor not found in type loki.ConfigWrapper`), which is why that half exists.
   config:
+    # 5. THE gRPC MESSAGE CAP BETWEEN QUERIER AND QUERY FRONTEND (Deploy #688). The single binary
+    #    still runs both and hands every query result from one to the other over gRPC, and Loki's
+    #    server caps BOTH directions at 4,194,304 bytes by default (`loki -help`, 2.9.3: recv AND send). A result over it is refused
+    #    with ResourceExhausted, RETRIED, and the client sees only a timeout — so one large page
+    #    turns into repeated full-size work inside the very process that then misses its liveness
+    #    probe. Measured 2026-12-02: a one-minute portal-namespace query_range at limit 5000 (~9.4 MB)
+    #    hung past 170 s, while the same minute in 2 s slices answered in ~50 ms each, and Loki's
+    #    own size-refusal count matched the log watcher's failed collections hour by hour.
+    #    64 MiB holds a 5,000-line page of the fleet's longest lines with headroom; it bounds ONE
+    #    message, not resident memory (the 3Gi limit above is unaffected by an unused cap).
+    server:
+      grpc_server_max_recv_msg_size: 67108864
+      grpc_server_max_send_msg_size: 67108864
     compactor:
       retention_enabled: true
     limits_config:
@@ -248,6 +261,62 @@ prometheus:
                 description: >-
                   Either every watched pod is genuinely silent, or the pipeline is broken upstream of
                   Loki. mw-log-watcher cannot tell those apart from an empty query result.
+
+        # 🚨 ALERT ON THE LOG STORE'S DISK BEFORE IT FILLS (Deploy #675). Retention is age-based
+        # only (14 days, above) — Loki enforces NO size cap, so ingestion growth fills the volume
+        # silently. On 2026-11-19 it did: `mkdir /data/loki/boltdb-shipper-cache/index_20776: no
+        # space left on device`, every query_range answered 500, and the cause was named a week
+        # later because nothing watched the volume. kubelet_volume_stats_* come from the kubelet
+        # metrics the chart's default `kubernetes-nodes` job already scrapes, so this needs no new
+        # scrape and does not read FROM Loki — it stays loud while Loki is down.
+        # 🚨 NOT VERIFIED AGAINST THE LIVE PROMETHEUS (it could not be read when this was written):
+        # the only evidence a rule is armed is GET /api/v1/rules naming it, and the only evidence
+        # its series exist is a query of kubelet_volume_stats_available_bytes for storage-loki-0.
+        - name: log-store
+          rules:
+            - alert: LokiStoreDiskLow
+              expr: >-
+                kubelet_volume_stats_available_bytes{namespace="monitoring",persistentvolumeclaim="storage-loki-0"}
+                / kubelet_volume_stats_capacity_bytes{namespace="monitoring",persistentvolumeclaim="storage-loki-0"}
+                < 0.15
+              for: 15m
+              labels:
+                severity: warning
+              annotations:
+                summary: The Loki store has less than 15% free — shorten retention or grow the claim now
+                description: >-
+                  Loki enforces only age-based retention, so a growing ingestion rate fills its volume
+                  silently. At 0% the index cache cannot be written, every query answers 500 and the
+                  boltdb index can be left truncated (2026-11-19). Grow storage-loki-0 or shorten
+                  loki.config.limits_config.retention_period through a governed observability release.
+            - alert: LokiStoreDiskFull
+              expr: >-
+                kubelet_volume_stats_available_bytes{namespace="monitoring",persistentvolumeclaim="storage-loki-0"}
+                / kubelet_volume_stats_capacity_bytes{namespace="monitoring",persistentvolumeclaim="storage-loki-0"}
+                < 0.05
+              for: 5m
+              labels:
+                severity: critical
+              annotations:
+                summary: The Loki store is nearly full — queries fail and the index may be corrupted next
+                description: >-
+                  Below 5% free the next index-cache write can fail with `no space left on device`.
+                  Act before it reaches zero: a full volume corrupted the store on 2026-11-19 and
+                  needed a governed reset.
+            - alert: LokiStoreFillsWithinTwoDays
+              # Trend, not level: fires while there is still room, when the last 6 h of growth
+              # projects the free space to zero within 48 h.
+              expr: >-
+                predict_linear(kubelet_volume_stats_available_bytes{namespace="monitoring",persistentvolumeclaim="storage-loki-0"}[6h], 172800)
+                < 0
+              for: 1h
+              labels:
+                severity: warning
+              annotations:
+                summary: At the current ingestion rate the Loki store fills within two days
+                description: >-
+                  Linear projection of the last six hours of free space on storage-loki-0 reaches zero
+                  within 48 hours. Retention is age-based only, so this will not resolve by itself.
 
         # 🚨 ALERT ON A REPLICA THAT DEGRADES WHILE STAYING READY (MeshWeaver#2194, items 4-5).
         # 2026-08-25, ns memex-cloud: two portal pods climbed 2.7 GB → 17.2 and 20.4 GB over four
