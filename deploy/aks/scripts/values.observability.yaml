@@ -248,16 +248,26 @@ prometheus:
     # NODE memory pressure, and the kubelet answers that by evicting its neighbours.
     # With the limit, the same growth is an OOMKill of this one container, restarted in place;
     # the request reserves its share on the node so the scheduler does not overcommit the pool.
-    # Sized against the system node, not against Prometheus's last working set (which was never
-    # read): 4Gi beside Loki's 3Gi limit still leaves the node's system daemons their room.
-    # If Prometheus OOMKills at 4Gi, the fix is fewer series (read `prometheus_tsdb_head_series`
-    # and the top metric names by series count), not a higher limit on the system pool.
+    # 📏 RAISED TO 10Gi ON 2026-12-21 (Systemorph/Memex#1399): at 4Gi it could not start. After the
+    # 07:21Z apply the new pod (loki-prometheus-server-85994c476b-sns5j, vmss000001) was OOMKilled
+    # 12 times in 40 minutes (exit 137, CrashLoopBackOff, Ops/Actions/nodeevents-monitoring-1399-
+    # after-1408-20261221). On start Prometheus replays its WAL, and that WAL holds the head of the
+    # ~11 GB process that died on 12-18. A server that cannot finish the replay never serves the
+    # fewer-series fix either. 10Gi fits beside the rest of vmss000001: that node's working set is
+    # 2.7-3.0 GiB without Prometheus (AKS node_memory_working_set_bytes, 12-21), and a D4s_v3 on
+    # 1.34 with maxPods 60 has ~14.6 GiB allocatable. The 6Gi request reserves most of it, so the
+    # scheduler does not stack other pods into the replay's room. The limit still makes overgrowth
+    # an OOMKill of this container, never node pressure. Fewer series remains the real cure: read
+    # `prometheus_tsdb_head_series` and the top metric names once it answers, then lower this.
+    # If it OOMKills at 10Gi too, the WAL is past what the system pool can replay, and the cure is
+    # clearing the TSDB (metrics are disposable — install-observability.sh's "full volume" path),
+    # which is an owner decision.
     resources:
       requests:
         cpu: 250m
-        memory: 2Gi
+        memory: 6Gi
       limits:
-        memory: 4Gi
+        memory: 10Gi
     # Bound the TSDB before the 8 GiB volume fills. Time retention alone can stall:
     # its cutoff advances with the newest compacted block, and compaction needs
     # free disk. Keep 25% available for WAL/head growth and temporary compaction
