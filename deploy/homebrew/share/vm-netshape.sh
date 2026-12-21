@@ -128,36 +128,59 @@ measure_link() {
 }
 
 # The script that runs INSIDE the VM as root (mw-netshape apply|stop). POSIX sh; the rates are baked in.
+#
+# ONE cap over EVERY default-route device, IPv4 and IPv6 (MeshWeaver.Deploy#655): a Colima VM with the extra `col0`
+# interface sends its IPv6 there, not through the IPv4 uplink, so a shaper on the IPv4 device alone left IPv6 uncapped
+# and unmarked. Each uplink device's egress and ingress are redirected into one ifb per direction (ifb-mw-up,
+# ifb-mw), and the HTB tree lives on the ifb — so the cap is a TOTAL across devices, never one cap per device.
 render() {
   local up="$1" down="$2"
   cat <<SCRIPT
 #!/bin/sh
 # mw-netshape — written by memex-local (deploy/homebrew/share/vm-netshape.sh). Do not edit: 'memex-local net apply'
-# rewrites it. Fleet traffic yields to the owner's: internet-bound traffic is capped at ${up} kbit/s up and
-# ${down} kbit/s down (0 = uncapped) and marked DSCP ${DSCP_CLASS}; traffic to the Mac itself is exempt.
+# rewrites it. Fleet traffic yields to the owner's: internet-bound traffic (IPv4 and IPv6, every default-route device)
+# is capped at ${up} kbit/s up and ${down} kbit/s down in total (0 = uncapped) and marked DSCP ${DSCP_CLASS}; traffic
+# to the Mac itself (the on-link subnets, IPv6 link-local and multicast) is exempt.
 set -u
 UP_KBIT=${up}
 DOWN_KBIT=${down}
 IFB=ifb-mw
-DEV="\$(ip -4 route show default | awk '{ for (i = 1; i < NF; i++) if (\$i == "dev") { print \$(i + 1); exit } }')"
-[ -n "\$DEV" ] || { echo "mw-netshape: no default route" >&2; exit 1; }
-# The on-link subnet of the uplink device: the Mac (gateway, port forwards, kube API). Never shaped, never marked.
-LOCALNET="\$(ip -4 route show dev "\$DEV" scope link | awk '\$0 ~ /proto kernel/ { print \$1; exit }')"
-[ -n "\$LOCALNET" ] || LOCALNET=192.168.5.0/24
+IFB_UP=ifb-mw-up
+# Every device a default route leaves through, IPv4 and IPv6 (one per line, no duplicates).
+DEVS="\$( { ip -4 route show default; ip -6 route show default; } 2>/dev/null \\
+  | awk '{ for (i = 1; i < NF; i++) if (\$i == "dev") { print \$(i + 1); break } }' | sort -u)"
+[ -n "\$DEVS" ] || { echo "mw-netshape: no default route" >&2; exit 1; }
+DEV4="\$(ip -4 route show default | awk '{ for (i = 1; i < NF; i++) if (\$i == "dev") { print \$(i + 1); exit } }')"
+HAS6="\$(ip -6 route show default 2>/dev/null | head -n 1)"
+# The on-link subnets of the uplink devices: the Mac (gateway, port forwards, kube API). Never shaped, never marked.
+LOCALNET4=""; LOCALNET6="fe80::/10 ff00::/8"
+for d in \$DEVS; do
+  LOCALNET4="\$LOCALNET4 \$(ip -4 route show dev "\$d" scope link 2>/dev/null | awk '\$0 ~ /proto kernel/ { print \$1 }' | tr '\\n' ' ')"
+  LOCALNET6="\$LOCALNET6 \$(ip -6 route show dev "\$d" 2>/dev/null | awk '\$0 ~ /proto kernel/ && \$1 !~ /^fe80:/ && \$1 ~ /\\// { print \$1 }' | tr '\\n' ' ')"
+done
+[ -n "\$(echo \$LOCALNET4)" ] || [ -z "\$DEV4" ] || LOCALNET4=192.168.5.0/24
 
 clear() {
-  tc qdisc del dev "\$DEV" root 2>/dev/null
-  tc qdisc del dev "\$DEV" ingress 2>/dev/null
+  for d in \$DEVS; do
+    tc qdisc del dev "\$d" root 2>/dev/null       # the layout before #655: HTB on the IPv4 device itself
+    tc qdisc del dev "\$d" ingress 2>/dev/null
+    tc qdisc del dev "\$d" clsact 2>/dev/null
+  done
   ip link del "\$IFB" 2>/dev/null
+  ip link del "\$IFB_UP" 2>/dev/null
   if iptables -t mangle -S MW-NETSHAPE >/dev/null 2>&1; then
     while iptables -t mangle -D POSTROUTING -j MW-NETSHAPE 2>/dev/null; do :; done
     iptables -t mangle -F MW-NETSHAPE; iptables -t mangle -X MW-NETSHAPE
+  fi
+  if command -v ip6tables >/dev/null 2>&1 && ip6tables -t mangle -S MW-NETSHAPE >/dev/null 2>&1; then
+    while ip6tables -t mangle -D POSTROUTING -j MW-NETSHAPE 2>/dev/null; do :; done
+    ip6tables -t mangle -F MW-NETSHAPE; ip6tables -t mangle -X MW-NETSHAPE
   fi
   return 0
 }
 
 # One HTB tree: 1:10 the Mac (line rate), 1:20 everything else (the cap). \$1 device, \$2 cap kbit, \$3 the u32 match
-# field for the Mac's subnet (dst on egress, src on ingress).
+# field for the Mac's subnets (dst on egress, src on ingress).
 shape() {
   tc qdisc add dev "\$1" root handle 1: htb default 20 r2q 100 || return 1
   tc class add dev "\$1" parent 1: classid 1:1 htb rate 10gbit || return 1
@@ -167,32 +190,59 @@ shape() {
   tc class add dev "\$1" parent 1:1 classid 1:20 htb rate "\${2}kbit" ceil "\${2}kbit" burst 64k cburst 64k prio 1 || return 1
   tc qdisc add dev "\$1" parent 1:10 handle 10: fq_codel || return 1
   tc qdisc add dev "\$1" parent 1:20 handle 20: fq_codel || return 1
-  tc filter add dev "\$1" parent 1: protocol ip prio 1 u32 match ip "\$3" "\$LOCALNET" flowid 1:10 || return 1
+  for n in \$LOCALNET4; do
+    tc filter add dev "\$1" parent 1: protocol ip prio 1 u32 match ip "\$3" "\$n" flowid 1:10 || return 1
+  done
+  for n in \$LOCALNET6; do
+    tc filter add dev "\$1" parent 1: protocol ipv6 prio 3 u32 match ip6 "\$3" "\$n" flowid 1:10 || return 1
+  done
   tc filter add dev "\$1" parent 1: protocol arp prio 2 u32 match u32 0 0 flowid 1:10 || return 1
 }
 
+# Every uplink device hands \$1 (egress | ingress) to the ifb \$2: one queue, one cap, whichever device a packet uses.
+redirect() {
+  for d in \$DEVS; do
+    tc filter add dev "\$d" "\$1" protocol all prio 1 u32 match u32 0 0 action mirred egress redirect dev "\$2" || return 1
+  done
+}
+
+# DSCP ${DSCP_CLASS} on every packet leaving an uplink device for the internet (pod traffic included: mangle POSTROUTING
+# sees forwarded packets). \$1 iptables | ip6tables, then the exempt subnets.
+mark() {
+  t="\$1"; shift
+  \$t -t mangle -N MW-NETSHAPE 2>/dev/null || \$t -t mangle -F MW-NETSHAPE || return 1
+  for n in "\$@"; do \$t -t mangle -A MW-NETSHAPE -d "\$n" -j RETURN || return 1; done
+  for d in \$DEVS; do \$t -t mangle -A MW-NETSHAPE -o "\$d" -j DSCP --set-dscp-class ${DSCP_CLASS} || return 1; done
+  \$t -t mangle -C POSTROUTING -j MW-NETSHAPE 2>/dev/null || \$t -t mangle -A POSTROUTING -j MW-NETSHAPE || return 1
+}
+
 case "\${1:-apply}" in
-  stop) clear; echo "mw-netshape: removed from \$DEV"; exit 0 ;;
+  stop) clear; echo "mw-netshape: removed from" \$DEVS; exit 0 ;;
   apply) ;;
   *) echo "usage: mw-netshape apply|stop" >&2; exit 2 ;;
 esac
 
 clear
 rc=0
-if [ "\$UP_KBIT" -gt 0 ]; then shape "\$DEV" "\$UP_KBIT" dst || rc=1; fi
-if [ "\$DOWN_KBIT" -gt 0 ]; then
+if [ "\$UP_KBIT" -gt 0 ] || [ "\$DOWN_KBIT" -gt 0 ]; then
   modprobe ifb numifbs=0 2>/dev/null
-  { ip link add "\$IFB" type ifb && ip link set "\$IFB" up \\
-    && tc qdisc add dev "\$DEV" handle ffff: ingress \\
-    && tc filter add dev "\$DEV" parent ffff: protocol all prio 1 u32 match u32 0 0 action mirred egress redirect dev "\$IFB" \\
-    && shape "\$IFB" "\$DOWN_KBIT" src; } || rc=1
+  for d in \$DEVS; do tc qdisc add dev "\$d" clsact || rc=1; done
 fi
-# DSCP ${DSCP_CLASS} on every packet leaving for the internet (pod traffic included: mangle POSTROUTING sees forwarded packets).
-iptables -t mangle -N MW-NETSHAPE 2>/dev/null || iptables -t mangle -F MW-NETSHAPE
-iptables -t mangle -A MW-NETSHAPE -o "\$DEV" ! -d "\$LOCALNET" -j DSCP --set-dscp-class ${DSCP_CLASS} || rc=1
-iptables -t mangle -C POSTROUTING -j MW-NETSHAPE 2>/dev/null || iptables -t mangle -A POSTROUTING -j MW-NETSHAPE || rc=1
-[ "\$rc" -eq 0 ] || { echo "mw-netshape: a tc/iptables step failed on \$DEV — traffic is NOT fully shaped" >&2; exit 1; }
-echo "mw-netshape: \$DEV up \${UP_KBIT} kbit/s, down \${DOWN_KBIT} kbit/s (0 = uncapped), DSCP ${DSCP_CLASS}; \$LOCALNET exempt"
+if [ "\$UP_KBIT" -gt 0 ]; then
+  { ip link add "\$IFB_UP" type ifb && ip link set "\$IFB_UP" up && shape "\$IFB_UP" "\$UP_KBIT" dst && redirect egress "\$IFB_UP"; } || rc=1
+fi
+if [ "\$DOWN_KBIT" -gt 0 ]; then
+  { ip link add "\$IFB" type ifb && ip link set "\$IFB" up && shape "\$IFB" "\$DOWN_KBIT" src && redirect ingress "\$IFB"; } || rc=1
+fi
+# shellcheck disable=SC2086 # word-splitting the subnet lists is the point
+[ -z "\$(echo \$LOCALNET4)" ] || mark iptables \$LOCALNET4 || rc=1
+if [ -n "\$HAS6" ]; then
+  # shellcheck disable=SC2086
+  { command -v ip6tables >/dev/null 2>&1 && mark ip6tables \$LOCALNET6; } \\
+    || { echo "mw-netshape: IPv6 has a default route but ip6tables could not mark it" >&2; rc=1; }
+fi
+[ "\$rc" -eq 0 ] || { echo "mw-netshape: a tc/iptables step failed on" \$DEVS "— traffic is NOT fully shaped" >&2; exit 1; }
+echo "mw-netshape:" \$DEVS "up \${UP_KBIT} kbit/s, down \${DOWN_KBIT} kbit/s in total (0 = uncapped), DSCP ${DSCP_CLASS};" \$LOCALNET4 \$LOCALNET6 "exempt"
 SCRIPT
 }
 
@@ -296,7 +346,7 @@ remove() {
 status() {
   local f; f="$(config_file)"
   if [ -f "$f" ]; then sed -n 's/.*|| \(MEMEX_NET_[A-Z_]*=.*\)$/  recorded: \1/p' "$f"; else echo "  no recorded rates ($f)"; fi
-  vm sh -c "systemctl is-active ${UNIT}.service; sudo /usr/sbin/tc -s class show dev \$(ip -4 route show default | awk '{print \$5; exit}') 2>/dev/null | grep -A2 'class htb 1:20'; sudo /usr/sbin/tc -s class show dev ifb-mw 2>/dev/null | grep -A2 'class htb 1:20'" 2>/dev/null \
+  vm sh -c "systemctl is-active ${UNIT}.service; sudo /usr/sbin/tc -s class show dev ifb-mw-up 2>/dev/null | grep -A2 'class htb 1:20'; sudo /usr/sbin/tc -s class show dev ifb-mw 2>/dev/null | grep -A2 'class htb 1:20'" 2>/dev/null \
     | sed 's/^/  /' || echo "  the VM (profile $PROFILE) is not reachable"
 }
 
