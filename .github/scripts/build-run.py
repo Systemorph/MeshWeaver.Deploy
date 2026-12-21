@@ -282,7 +282,18 @@ CODE_IN_MSG = re.compile(r"^(?P<code>[A-Z]{2,}\d{2,})\b[:\s]*(?P<rest>.*)$")
 # 🚨 NOT a test: a tool's own `Failed to …` sentence. NuGet prints `  Failed to download package 'X' from '…'` on a
 # transient download timeout it then retries, and that line was counted as a failed test named "to download package …"
 # (MeshWeaver.Deploy#658). No fully-qualified test name begins with the word `to`/`while`.
-VSTEST = re.compile(r"^\s*(?P<o>Passed|Failed|Skipped)\s+(?!(?:to|while)\s)(?P<test>[^\s\[][^\[]*?)\s*(?:\[(?P<d>[^\]]*)\])?\s*$")
+# 🚨 A RESULT CARRIES ITS DURATION: vstest prints every outcome as `<Outcome> <test> [<duration>]`, and that bracket is
+# what tells a result from a log message that merely starts with the word. ASP.NET Core's connection manager logs
+# `      Failed disposing connection <id>.` when a test host tears a socket down; with the bracket optional it was
+# counted as a failed test named "disposing connection <id>." — five of them turned an exit-0 portal-hosts stage red
+# (MeshWeaver.Deploy#738). The duration must READ as one (`12 ms`, `< 1 ms`, `1 s`, `2m 3s`), never any bracket.
+_DURATION = r"<?\s*\d[\d.]*\s*(?:ms|s|m|h)(?:\s+\d[\d.]*\s*(?:ms|s|m|h))*"
+# vstest leaves the bracket out when the duration is ZERO (its console logger formats none for a default TimeSpan),
+# which is what a skipped test usually reports. A bare line therefore still counts, but only when its name is
+# one fully-qualified identifier (`Ns.Class.Method`, optionally with `(args)`). A log sentence has spaces before any
+# parenthesis, and `disposing connection <id>.` is not a dotted name.
+VSTEST = re.compile(r"^\s*(?P<o>Passed|Failed|Skipped)\s+(?!(?:to|while)\s)(?:(?P<test>[^\s\[].*?)\s*\[(?P<d>"
+                    + _DURATION + r")\]|(?P<bare>[A-Za-z_][\w`]*(?:\.[\w`<>+-]+)+(?:\(.*\))?))\s*$")
 # xunit (v2/v3 console): `    Ns.Class.Test [FAIL]`
 XUNIT = re.compile(r"^\s*(?P<test>\S[^\[]*?)\s+\[(?P<o>FAIL|PASS|SKIP)\]\s*$")
 SUMMARY = re.compile(r"^\s*((Passed|Failed|Skipped)!\s+-|Total tests:|=== TEST EXECUTION SUMMARY ===|Test Run (Successful|Failed|Aborted))")
@@ -501,7 +512,7 @@ class OutputParser:
 
         m = VSTEST.match(line)
         if m and not SUMMARY.match(line):
-            return self._test(m.group("o"), m.group("test"), m.group("d"))
+            return self._test(m.group("o"), m.group("test") or m.group("bare"), m.group("d"))
         m = XUNIT.match(line)
         if m:
             return self._test(m.group("o"), m.group("test"), None)
@@ -8509,6 +8520,37 @@ def self_test() -> int:
     check("vstest/a NuGet 'Failed to …' line is not a test result",
           nu.tests == {"passed": 0, "failed": 0, "skipped": 0} and not any(e["kind"] == "test-finished" for e in nu_out),
           (nu.tests, nu_out))
+    # An ASP.NET Core log message is not a result either (MeshWeaver.Deploy#738): the connection manager's
+    # `Failed disposing connection <id>.` — exactly as a portal-hosts stage printed it — was counted five times as a
+    # failed test whose suite read "disposing connection <id>". No duration bracket, no result.
+    al = OutputParser("/work/run2/src", "portal-hosts")
+    al_out: list[dict] = []
+    for ln in ["fail: Microsoft.AspNetCore.Http.Connections.Internal.HttpConnectionManager[4]",
+               "      Failed disposing connection BIzlLv_OEh8WjzBxN2plNw.",
+               "      System.ObjectDisposedException: Cannot access a disposed object.",
+               "  Failed disposing connection rMNXTRAgtS1YD_FRtSi27g.",
+               "Failed disposing connection _ZSENhkhI3vCJuu5XMAk3Q.",
+               "  Failed reading the frame [socket closed]",
+               "  Passed MeshWeaver.DeviceRelay.Test.RelaySocketTest.Connects [40 ms]"]:
+        al_out += al.feed(ln)
+    al_out += al.finish()
+    check("vstest/an ASP.NET 'Failed disposing connection <id>.' log line is not a test result",
+          al.tests == {"passed": 1, "failed": 0, "skipped": 0}
+          and [e["test"] for e in al_out if e["kind"] == "test-finished"] == ["MeshWeaver.DeviceRelay.Test.RelaySocketTest.Connects"],
+          (al.tests, al_out))
+    # vstest prints no bracket for a zero duration — a bare result with a qualified name still counts
+    bz = OutputParser("/w", "portal-hosts")
+    bzo = bz.feed("  Skipped MeshWeaver.Hosting.Test.QueueTest.Later") + bz.feed('  Failed Ns.T.Case(x: "a b")') + bz.finish()
+    check("vstest/a zero-duration result printed without a bracket still counts",
+          bz.tests == {"passed": 0, "failed": 1, "skipped": 1}
+          and [e["test"] for e in bzo if e["kind"] == "test-finished"] == ["MeshWeaver.Hosting.Test.QueueTest.Later", 'Ns.T.Case(x: "a b")'],
+          (bz.tests, bzo))
+    # …while a real failure whose (theory) name carries spaces and brackets still counts, duration and all
+    th = OutputParser("/w", "portal-hosts")
+    tho = th.feed('  Failed Ns.T.Case(input: "a [b] c") [2m 3s]') + th.finish()
+    check("vstest/a theory result with spaces and brackets in its name is still a result",
+          th.tests["failed"] == 1 and tho and tho[0]["test"] == 'Ns.T.Case(input: "a [b] c")' and tho[0]["durationMs"] == 123000,
+          (th.tests, tho))
     # Two LANES interleaved (Deploy#47): lane 1's failure message arrives AFTER lane 2 started its own suite,
     # and lane 2's results arrive while lane 1's failure is still pending. Each result keeps its own lane's
     # suite and its own failure detail.
