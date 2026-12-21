@@ -323,6 +323,7 @@ done
 sleep 2
 wget -q -T 60 -O /tmp/q.json "http://127.0.0.1:3100/loki/api/v1/query_range?query=%7Bjob%3D%22probe%22%7D&limit=5000&start=$(( (now-120)*1000000000 ))&end=$(( (now+60)*1000000000 ))" || { echo PROBE_QUERY_FAILED; grep -i 'larger than max' /tmp/loki.log | tail -n 3; }
 echo PROBE_LINES=$(grep -o 'probe-line-' /tmp/q.json 2>/dev/null | wc -l)
+echo PROBE_REFUSALS=$(grep -ci 'larger than max' /tmp/loki.log)
 '''
 
 
@@ -338,8 +339,17 @@ def verify_message_limit(config_text, app_version):
     if "PROBE_READY" not in output:
         return [f"the message-size probe could not start {image} on the rendered config, so "
                 f"Loki's answer size was not checked. This is a failure, not a skip:\n" + tail]
+    if "PROBE_PUSH_FAILED" in output:
+        return [f"the message-size probe could not push its lines into {image}, so nothing was "
+                f"ingested and Loki's answer size was not checked. This is a failure of the probe, "
+                f"not evidence about the gRPC limit:\n" + tail]
     match = re.search(r"PROBE_LINES=\s*(\d+)", output)
     returned = int(match[1]) if match else 0
+    refused = re.search(r"PROBE_REFUSALS=\s*[1-9]", output) is not None
+    if returned != PROBE_LINE_COUNT and not refused:
+        return [f"Loki on the rendered config returned {returned} of {PROBE_LINE_COUNT} lines and "
+                f"logged no `larger than max` refusal, so this is not the gRPC message limit; "
+                f"read the probe's log:\n" + tail]
     if returned != PROBE_LINE_COUNT:
         return [f"Loki on the rendered config returned {returned} of {PROBE_LINE_COUNT} lines of a "
                 f"query_range whose answer exceeds 4 MiB -- it refuses answers over its gRPC message "
@@ -347,6 +357,35 @@ def verify_message_limit(config_text, app_version):
                 f"default 4194304; Deploy#688):\n" + tail]
     return []
 
+
+GRPC_DEFAULT_MESSAGE_LIMIT = 4194304
+
+def verify_message_limit_control(config_text, app_version):
+    """NEGATIVE CONTROL of the probe (Deploy#688): the same rendered config with both server gRPC
+    limits pinned to Loki's default MUST be refused. A probe that passes there could never fail,
+    and its pass on the real config would prove nothing."""
+    control = yaml.safe_load(config_text) or {}
+    server = control.get("server") or {}
+    control["server"] = server
+    server["grpc_server_max_recv_msg_size"] = GRPC_DEFAULT_MESSAGE_LIMIT
+    server["grpc_server_max_send_msg_size"] = GRPC_DEFAULT_MESSAGE_LIMIT
+    image = loki_image(app_version)
+    result = run(
+        ["docker", "run", "-i", "--rm", "--user", "0", "--label", "probe-message-limit-control",
+         "--entrypoint", "sh", image, "-c", MESSAGE_PROBE],
+        stdin=yaml.safe_dump(control))
+    output = (result.stdout + result.stderr).strip()
+    tail = "\n".join(f"      {line}" for line in output.splitlines()[-6:])
+    if "PROBE_READY" not in output or "PROBE_PUSH_FAILED" in output:
+        return [f"the message-size probe's negative control could not run on {image}, so the "
+                f"probe was not shown able to fail. This is a failure, not a skip:\n" + tail]
+    if re.search(r"PROBE_REFUSALS=\s*[1-9]", output) is None:
+        return [f"the message-size probe was NOT refused on the rendered config with both server "
+                f"gRPC limits pinned to Loki's default {GRPC_DEFAULT_MESSAGE_LIMIT}, so it cannot "
+                f"detect Deploy#688 and its pass on the real config proves nothing:\n" + tail]
+    print(f"Negative control: at the default {GRPC_DEFAULT_MESSAGE_LIMIT} bytes Loki refused the "
+          f"probe's answer:\n" + tail)
+    return []
 
 def main():
     chart, version, *values_paths = sys.argv[1:]
@@ -431,6 +470,7 @@ def main():
         app_version = loki_app_version(chart, version)
         findings += verify_with_binary(rendered_text["loki"], app_version)
         findings += verify_message_limit(rendered_text["loki"], app_version)
+        findings += verify_message_limit_control(rendered_text["loki"], app_version)
 
     if findings:
         print(f"::error::{len(findings)} observability configuration finding(s):")

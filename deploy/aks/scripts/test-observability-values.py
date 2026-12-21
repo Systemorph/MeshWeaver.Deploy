@@ -17,6 +17,7 @@ technique as test-observability-storage.py. What it CANNOT tell you is whether t
 renders these keys or the real Loki binary still accepts them; that is the gate itself, in CI.
 """
 import base64
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -93,7 +94,8 @@ def manifest(loki_config=None, promtail_config=None, omit_loki=False,
 
 class CheckerVerdictTest(unittest.TestCase):
     def run_checker(self, values, *, rendered=None, binary_valid=True, binary_exit=0,
-                    app_version='2.9.3', probe_lines=3000, probe_ready=True):
+                    app_version='2.9.3', probe_lines=3000, probe_ready=True,
+                    probe_refusals=0, probe_push_failed=False, control_refusals=1):
         values = {'prometheus': self.CLEAN['prometheus'], **values}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -117,8 +119,10 @@ class CheckerVerdictTest(unittest.TestCase):
                   run)
                     piped=$(cat)
                     [ -n "$piped" ] || {{ echo "stub: nothing was piped in" >&2; exit 3; }}
-                    case "$*" in *probe-message-limit*)
-                      {'echo PROBE_READY;' if probe_ready else 'echo stub loki never became ready;'} echo PROBE_LINES={probe_lines}; exit 0 ;;
+                    case "$*" in *probe-message-limit-control*)
+                      echo PROBE_READY; echo PROBE_LINES=0; echo PROBE_REFUSALS={control_refusals}; exit 0 ;;
+                      *probe-message-limit*)
+                      {'echo PROBE_READY;' if probe_ready else 'echo stub loki never became ready;'} echo PROBE_LINES={probe_lines}; echo PROBE_REFUSALS={probe_refusals}; {'echo PROBE_PUSH_FAILED;' if probe_push_failed else ''} exit 0 ;;
                     esac
                     {'echo "level=info msg=\\"config is valid\\""' if binary_valid else 'echo "failed parsing config: field ingestor not found in type loki.ConfigWrapper" >&2'}
                     exit {binary_exit} ;;
@@ -176,7 +180,7 @@ class CheckerVerdictTest(unittest.TestCase):
 
     def test_answer_over_message_limit_fails(self):
         """Deploy#688: Loki refusing a query_range answer over its gRPC limit must be red."""
-        result = self.run_checker(self.CLEAN, probe_lines=0)
+        result = self.run_checker(self.CLEAN, probe_lines=0, probe_refusals=1)
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('gRPC message', result.stdout)
 
@@ -186,11 +190,54 @@ class CheckerVerdictTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('returned 2999 of 3000 lines', result.stdout)
 
+    def test_failed_push_is_not_read_as_a_refusal(self):
+        """A probe whose push was rejected ingested nothing: red, and never blamed on the gRPC limit."""
+        result = self.run_checker(self.CLEAN, probe_lines=0, probe_push_failed=True)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('could not push', result.stdout)
+        self.assertNotIn('refuses answers over its gRPC message', result.stdout)
+
+    def test_short_answer_without_refusal_is_not_blamed_on_the_limit(self):
+        """A short count with no `larger than max` in Loki's log has another cause: say so."""
+        result = self.run_checker(self.CLEAN, probe_lines=0, probe_refusals=0)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('logged no `larger than max` refusal', result.stdout)
+        self.assertNotIn('refuses answers over its gRPC message', result.stdout)
+
+    def test_probe_not_refused_at_the_default_limit_fails(self):
+        """NEGATIVE CONTROL of the probe: unrefused at Loki's default 4194304 it could never fail."""
+        result = self.run_checker(self.CLEAN, control_refusals=0)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('cannot detect Deploy#688', result.stdout)
+
     def test_probe_that_never_starts_fails(self):
         """A Loki that never answered /ready checked nothing: red, not a skip."""
         result = self.run_checker(self.CLEAN, probe_ready=False)
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('could not start', result.stdout)
+
+    def test_probe_push_body_is_valid_json(self):
+        """Review of #726: run the probe's OWN awk and parse what it pushes. The docker stub never
+        executes MESSAGE_PROBE, so without this a malformed push body would pass offline."""
+        checker = Path(__file__).resolve().with_name('check-observability-values.py')
+        spec = importlib.util.spec_from_file_location('check_observability_values', checker)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        builders = [line.strip() for line in module.MESSAGE_PROBE.splitlines()
+                    if line.strip().startswith('awk ')]
+        self.assertEqual(len(builders), 1, module.MESSAGE_PROBE)
+        command = builders[0].rsplit(' > ', 1)[0]
+        result = subprocess.run(['sh', '-c', 'now=1797500000; c=1; ' + command],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        body = json.loads(result.stdout)
+        self.assertEqual(len(body['streams']), 1)
+        self.assertEqual(body['streams'][0]['stream'], {'job': 'probe'})
+        values = body['streams'][0]['values']
+        self.assertEqual(len(values), 1000)
+        self.assertEqual({stamp[:-9] for stamp, _ in values}, {'1797499940'})
+        self.assertTrue(values[0][1].startswith('probe-line-1000 '))
+        self.assertTrue(all(len(line) > 2000 for _, line in values))
 
     def test_missing_loki_document_fails(self):
         """No Secret/loki means nothing was validated — that is a failure, not an empty pass."""
