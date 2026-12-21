@@ -236,7 +236,7 @@ PORTAL_HOSTS_JQ='[.items[]
 # Every portal Deployment on the cluster (the chart names it memex-portal-deployment), its template
 # image against what its pods SERVE, and its hosts' /health.
 portals_json() {
-  local nodes="$1" deployments ns rows="[]" deployment selector pods ingress hosts health h code via
+  local nodes="$1" deployments ns rows="[]" deployment selector pods ingress hosts portal_hosts other_hosts health h code via
   deployments="$(kube_read "portal deployments" get deployments --all-namespaces -o json \
     | jq -c '[.items[] | select(.metadata.name == "memex-portal-deployment")]')" || exit 1
   for ns in $(printf '%s' "$deployments" | jq -r '.[].metadata.namespace' | sort -u); do
@@ -250,10 +250,17 @@ portals_json() {
     # Ingress that is not a redirect. A namespace also carries other services' Ingresses (the tailnet
     # coordinator, a webhook intake, the registry) and redirect-only hosts; their /health is not the
     # portal's, and a 403/404/301 from one of them refused every plan for a healthy fleet.
-    hosts="$(printf '%s' "$ingress" | jq -r "$PORTAL_HOSTS_JQ")"
-    printf '%s' "$ingress" | jq -r --argjson portal "$(printf '%s' "$ingress" | jq -c "[$PORTAL_HOSTS_JQ]")" \
-      '[.items[].spec.rules[]?.host // empty] | unique | map(select(. as $h | $portal | index($h) | not)) | .[]' \
-      | while IFS= read -r h; do hosting::log "health    ${h}: not served by the portal (another backend, or a redirect) — not probed" >&2; done
+    portal_hosts="$(printf '%s' "$ingress" | jq -c "[$PORTAL_HOSTS_JQ]")" \
+      || hosting::die "could not read which Ingress hosts in ${ns} the portal serves"
+    hosts="$(jq -r '.[]' <<<"$portal_hosts")"
+    other_hosts="$(printf '%s' "$ingress" | jq -r --argjson portal "$portal_hosts" \
+      '[.items[].spec.rules[]?.host // empty] | unique | map(select(. as $h | $portal | index($h) | not)) | .[]')"
+    for h in $other_hosts; do hosting::log "health    ${h}: not served by the portal (another backend, or a redirect) — not probed" >&2; done
+    # A namespace whose Ingresses name hosts but none routed to the portal is a renamed backend or a broken
+    # filter, never "nothing to probe": a gate with no /health row would call an unread portal healthy.
+    if [ -z "$hosts" ] && [ -n "$other_hosts" ]; then
+      hosting::die "no Ingress host in ${ns} routes to memex-portal-service (hosts: $(printf '%s' "$other_hosts" | tr '\n' ' ')) — the portal's /health cannot be read, so nothing is called healthy"
+    fi
     health="[]"
     for h in $hosts; do
       hosting::safe_host host "$h"

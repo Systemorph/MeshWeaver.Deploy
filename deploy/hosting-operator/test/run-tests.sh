@@ -5020,6 +5020,13 @@ if [ "$_au_rc" -eq 0 ] && grep_in "$_au_out" -q "::hosting:: aks_gate=healthy" \
 else
   bad "only the portal's own hosts are probed" "rc=${_au_rc} curl: $(cat "$_au_state/curl.log" 2>/dev/null) / ${_au_out}"
 fi
+# …and a namespace whose Ingresses name hosts but NONE routes to the portal (a renamed backend) is red, never
+# "nothing to probe → healthy"
+_au_new
+jq '.items[0].spec.rules[0].http.paths[0].backend.service.name = "renamed-portal-service"' "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+refuses "a namespace with Ingress hosts but none routed to the portal is refused, not called healthy" "routes to memex-portal-service" \
+  env PATH="$AU_STUBS:$PATH" HOSTING_AKS_FIXTURE="$_au_fix" HOSTING_AKS_STATE="$_au_state" HOSTING_UPGRADE_STATE="$_au_state" \
+  hosting-aks-upgrade gate --strict --resource-group memex-aks-rg --cluster example-aks
 # negative control: a portal-served host that is unhealthy still refuses
 _au_new
 jq '.items += [{metadata: {name: "memex-portal-grpc"}, spec: {rules: [{host: "grpc.example.test", http: {paths: [{path: "/", backend: {service: {name: "memex-portal-service"}}}]}}]}}]' \
