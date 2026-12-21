@@ -93,7 +93,7 @@ def manifest(loki_config=None, promtail_config=None, omit_loki=False,
 
 class CheckerVerdictTest(unittest.TestCase):
     def run_checker(self, values, *, rendered=None, binary_valid=True, binary_exit=0,
-                    app_version='2.9.3', probe_lines=3000):
+                    app_version='2.9.3', probe_lines=3000, probe_ready=True):
         values = {'prometheus': self.CLEAN['prometheus'], **values}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -118,7 +118,7 @@ class CheckerVerdictTest(unittest.TestCase):
                     piped=$(cat)
                     [ -n "$piped" ] || {{ echo "stub: nothing was piped in" >&2; exit 3; }}
                     case "$*" in *probe-message-limit*)
-                      echo PROBE_READY; echo PROBE_LINES={probe_lines}; exit 0 ;;
+                      {'echo PROBE_READY;' if probe_ready else 'echo stub loki never became ready;'} echo PROBE_LINES={probe_lines}; exit 0 ;;
                     esac
                     {'echo "level=info msg=\\"config is valid\\""' if binary_valid else 'echo "failed parsing config: field ingestor not found in type loki.ConfigWrapper" >&2'}
                     exit {binary_exit} ;;
@@ -179,6 +179,18 @@ class CheckerVerdictTest(unittest.TestCase):
         result = self.run_checker(self.CLEAN, probe_lines=0)
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('gRPC message', result.stdout)
+
+    def test_partial_answer_over_message_limit_fails(self):
+        """One line short of the probe's stream is a refused answer too, never a near-pass."""
+        result = self.run_checker(self.CLEAN, probe_lines=2999)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('returned 2999 of 3000 lines', result.stdout)
+
+    def test_probe_that_never_starts_fails(self):
+        """A Loki that never answered /ready checked nothing: red, not a skip."""
+        result = self.run_checker(self.CLEAN, probe_ready=False)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('could not start', result.stdout)
 
     def test_missing_loki_document_fails(self):
         """No Secret/loki means nothing was validated — that is a failure, not an empty pass."""

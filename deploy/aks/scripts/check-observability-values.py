@@ -299,24 +299,29 @@ def verify_with_binary(config_text, app_version):
 # (8283584 vs. 4194304)` on /logproto.Querier/Query, retried five times, then a 500 to the client.
 # `-verify-config` cannot see that; only asking the binary for a large answer can. The probe runs
 # the pinned image on the RENDERED config, pushes PROBE_LINE_COUNT lines of ~2 KiB (about 6 MiB)
-# and requires query_range to return every one of them.
+# and requires query_range to return every one of them. Every line carries the SAME second
+# (distinct nanoseconds), so the query frontend's split by time interval, whose boundaries are
+# whole seconds, can never cut the answer into parts below the limit: each run asks for one
+# message over 4 MiB. Every wget has a read timeout (-T) because a refused answer never reaches
+# the frontend, which then waits; busybox's default of 900 s would outlast the job's 20-minute
+# cap and cancel the run instead of printing Loki's own `larger than max` line.
 PROBE_LINE_COUNT = 3000
 MESSAGE_PROBE = r'''cat > /tmp/r.yaml
 loki -config.file=/tmp/r.yaml >/tmp/loki.log 2>&1 &
 i=0
-until wget -q -O- http://127.0.0.1:3100/ready 2>/dev/null | grep -q ready; do
+until wget -q -T 5 -O- http://127.0.0.1:3100/ready 2>/dev/null | grep -q ready; do
   i=$((i+1)); [ $i -gt 120 ] && { echo PROBE_NOT_READY; tail -n 20 /tmp/loki.log; exit 0; }
   sleep 1
 done
 echo PROBE_READY
 now=$(date +%s)
 for c in 0 1 2; do
-  awk -v now=$now -v c=$c 'BEGIN{pad=sprintf("%2000s","");gsub(/ /,"x",pad);printf "{\"streams\":[{\"stream\":{\"job\":\"probe\"},\"values\":[";for(i=0;i<1000;i++){n=c*1000+i;printf "%s[\"%d%09d\",\"probe-line-%d %s\"]",(i?",":""),now-60+int(n/100),n,n,pad};printf "]}]}"}' > /tmp/p.json
-  wget -q -O- --header 'Content-Type: application/json' --post-file=/tmp/p.json http://127.0.0.1:3100/loki/api/v1/push || echo PROBE_PUSH_FAILED
+  awk -v now=$now -v c=$c 'BEGIN{pad=sprintf("%2000s","");gsub(/ /,"x",pad);printf "{\"streams\":[{\"stream\":{\"job\":\"probe\"},\"values\":[";for(i=0;i<1000;i++){n=c*1000+i;printf "%s[\"%d%09d\",\"probe-line-%d %s\"]",(i?",":""),now-60,n,n,pad};printf "]}]}"}' > /tmp/p.json
+  wget -q -T 30 -O- --header 'Content-Type: application/json' --post-file=/tmp/p.json http://127.0.0.1:3100/loki/api/v1/push || echo PROBE_PUSH_FAILED
   sleep 1
 done
 sleep 2
-wget -q -O /tmp/q.json "http://127.0.0.1:3100/loki/api/v1/query_range?query=%7Bjob%3D%22probe%22%7D&limit=5000&start=$(( (now-120)*1000000000 ))&end=$(( (now+60)*1000000000 ))" || { echo PROBE_QUERY_FAILED; grep -i 'larger than max' /tmp/loki.log | tail -n 3; }
+wget -q -T 60 -O /tmp/q.json "http://127.0.0.1:3100/loki/api/v1/query_range?query=%7Bjob%3D%22probe%22%7D&limit=5000&start=$(( (now-120)*1000000000 ))&end=$(( (now+60)*1000000000 ))" || { echo PROBE_QUERY_FAILED; grep -i 'larger than max' /tmp/loki.log | tail -n 3; }
 echo PROBE_LINES=$(grep -o 'probe-line-' /tmp/q.json 2>/dev/null | wc -l)
 '''
 
