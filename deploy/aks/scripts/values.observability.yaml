@@ -259,9 +259,9 @@ prometheus:
     # scheduler does not stack other pods into the replay's room. The limit still makes overgrowth
     # an OOMKill of this container, never node pressure. Fewer series remains the real cure: read
     # `prometheus_tsdb_head_series` and the top metric names once it answers, then lower this.
-    # If it OOMKills at 10Gi too, the WAL is past what the system pool can replay, and the cure is
-    # clearing the TSDB (metrics are disposable — install-observability.sh's "full volume" path),
-    # which is an owner decision.
+    # It DID OOMKill at 10Gi: the 11:09Z pod (loki-prometheus-server-84fdcd8749-ltlvx) was killed at
+    # anon-rss 10.46 GB, still in "Replaying WAL", five restarts by 11:17Z
+    # (Ops/Actions/nodeevents-monitoring-1399-rs-warnings-20261221). See storagePath below.
     resources:
       requests:
         cpu: 250m
@@ -280,8 +280,19 @@ prometheus:
     persistentVolume:
       enabled: true
       size: 8Gi
+    # 🆕 A FRESH TSDB BESIDE THE OLD ONE, DELETING NOTHING (2026-12-21, Systemorph/Memex#1399). The
+    # TSDB at the volume root (/data: blocks up to 2026-12-18 00:00Z plus a WAL of the ~11 GB head
+    # that died on 12-18) cannot be replayed inside 10Gi, and a Prometheus that never finishes the
+    # replay leaves the fleet's promotion gate blind (Ops/Promotion/v4 CouldNotEvaluate since
+    # 12-19 07:01Z). Pointing --storage.tsdb.path at a NEW directory on the same claim starts an
+    # empty TSDB. The old one stays on the disk, untouched, so this is not a delete. Removing this key
+    # points back at it. Clearing /data's old blocks and WAL for good is the owner's decision. Until
+    # that happens, the old ~5.4 GB shares this 8 GiB volume, hence the 2GB budget below.
+    storagePath: /data/tsdb-20261221
     extraArgs:
-      storage.tsdb.retention.size: 6GB
+      # 2GB, not 6GB, while the old TSDB (~5.4 GB on 12-21) still sits at the volume root:
+      # 5.4 + 2 GB stays inside 8 GiB (8.59 GB). Back to 6GB once the old TSDB is cleared.
+      storage.tsdb.retention.size: 2GB
   alertmanager:
     nodeSelector:
       agentpool: system

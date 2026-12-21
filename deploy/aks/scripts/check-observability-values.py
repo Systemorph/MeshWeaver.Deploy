@@ -121,9 +121,17 @@ def verify_prometheus_storage(documents, values):
 
     if not path or not path.startswith('/'):
         findings.append('Prometheus storage.tsdb.path must be an absolute path')
-    mounts = [m for m in container.get('volumeMounts', [])
-              if path and path.startswith('/')
-              and str(m.get('mountPath', '')).rstrip('/') == path.rstrip('/')]
+    # The TSDB may sit AT a mount or in a directory BELOW it (`server.storagePath`, Memex#1399: a fresh
+    # TSDB beside the one whose WAL cannot be replayed). The deepest mount holding the path is the one
+    # the data lands on; `/database` is not under `/data`.
+    def holds(mount_path):
+        root = str(mount_path or '').rstrip('/')
+        here = path.rstrip('/')
+        return bool(root) and (here == root or here.startswith(root + '/'))
+    holding = [m for m in container.get('volumeMounts', [])
+               if path and path.startswith('/') and holds(m.get('mountPath'))]
+    deepest = max((len(str(m.get('mountPath', '')).rstrip('/')) for m in holding), default=-1)
+    mounts = [m for m in holding if len(str(m.get('mountPath', '')).rstrip('/')) == deepest]
     volumes = [v for v in pod.get('volumes', [])
                if len(mounts) == 1 and v.get('name') == mounts[0].get('name')]
     claim = (volumes[0].get('persistentVolumeClaim', {}).get('claimName')
