@@ -275,6 +275,40 @@ class CheckerVerdictTest(unittest.TestCase):
             '--storage.tsdb.retention.size=6GB']))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_prometheus_path_below_the_mount_is_on_the_pvc(self):
+        result = self.run_checker(self.CLEAN, rendered=manifest(prometheus_args=[
+            '--storage.tsdb.path=/data/tsdb-20261221', '--storage.tsdb.retention.time=15d',
+            '--storage.tsdb.retention.size=6GB']))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_prometheus_path_sharing_only_a_prefix_is_not_on_the_pvc(self):
+        result = self.run_checker(self.CLEAN, rendered=manifest(prometheus_args=[
+            '--storage.tsdb.path=/database', '--storage.tsdb.retention.time=15d',
+            '--storage.tsdb.retention.size=6GB']))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('PVC', result.stdout)
+
+    def test_prometheus_path_climbing_out_of_the_mount_fails(self):
+        for path in ('/data/../etc', '/data//tsdb', '/data/./tsdb'):
+            with self.subTest(path=path):
+                result = self.run_checker(self.CLEAN, rendered=manifest(prometheus_args=[
+                    f'--storage.tsdb.path={path}', '--storage.tsdb.retention.time=15d',
+                    '--storage.tsdb.retention.size=6GB']))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn('normalized', result.stdout)
+
+    def test_prometheus_path_below_an_emptydir_mount_is_not_on_the_pvc(self):
+        documents = list(yaml.safe_load_all(manifest(prometheus_args=[
+            '--storage.tsdb.path=/data/scratch/tsdb', '--storage.tsdb.retention.time=15d',
+            '--storage.tsdb.retention.size=6GB'])))
+        deployment = next(d for d in documents if d['kind'] == 'Deployment')
+        pod = deployment['spec']['template']['spec']
+        pod['containers'][0]['volumeMounts'].append({'name': 'scratch', 'mountPath': '/data/scratch'})
+        pod['volumes'].append({'name': 'scratch', 'emptyDir': {}})
+        result = self.run_checker(self.CLEAN, rendered=yaml.safe_dump_all(documents))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('PVC', result.stdout)
+
     def test_prometheus_fractional_and_binary_units_are_valid(self):
         # The pinned Prometheus binary's alecthomas/units ParseUnit accepts fractional
         # values and both GB and GiB as binary quantities; keep our guard aligned.
