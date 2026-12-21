@@ -40,6 +40,21 @@ loki:
   #    taints (verified 2026-08-12), so a plain nodeSelector is enough — no tolerations needed.
   nodeSelector:
     agentpool: system
+  # 🚨 NODE QUARANTINE — the same exclusion as prometheus.server.affinity below, for the same node
+  # (Systemorph/Memex#1399). loki-0 still runs on aks-system-84391003-vmss000000 because its sandbox
+  # predates the node's CNS fault; any re-apply of this release restarts it (a config checksum change),
+  # and the replacement would be scheduled onto the node with the fewest requests, which is the one
+  # that cannot give it a pod IP. Loki would then stay ContainerCreating and mw-log-watcher would go
+  # blind. DROP THIS BLOCK together with Prometheus's once the owner has repaired that node.
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: NotIn
+                values:
+                  - aks-system-84391003-vmss000000
 
   # 3. DURABLE STORE. With the default emptyDir, ANY reschedule — eviction, node upgrade, a chart
   #    upgrade — silently wipes every log the cluster has. This is the single change that would have

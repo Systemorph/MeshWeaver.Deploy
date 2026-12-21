@@ -210,6 +210,22 @@ def verify_prometheus_placement(documents, values):
     return findings
 
 
+def verify_loki_placement(documents, values):
+    """A declared Loki affinity must reach the StatefulSet's pod template (Memex#1399)."""
+    want = (values.get('loki') or {}).get('affinity') or {}
+    if not want:
+        return []
+    sets = [d for d in documents if d.get('kind') == 'StatefulSet'
+            and d.get('metadata', {}).get('name') == 'loki']
+    if len(sets) != 1:
+        return [f'loki.affinity is declared, but the render holds {len(sets)} StatefulSet/loki '
+                f'(expected exactly one) — the placement is not verified']
+    got = sets[0].get('spec', {}).get('template', {}).get('spec', {}).get('affinity') or {}
+    if got != want:
+        return [f'rendered Loki affinity {got!r} does not match the declared loki.affinity {want!r}']
+    return []
+
+
 def verify_alert_rules(documents, values):
     """Every alert the values declare must arrive in the rendered Prometheus rule file, unaltered.
 
@@ -436,6 +452,7 @@ def main():
     findings += verify_prometheus_storage(documents, effective_values)
     findings += verify_prometheus_memory(documents, effective_values)
     findings += verify_prometheus_placement(documents, effective_values)
+    findings += verify_loki_placement(documents, effective_values)
     findings += verify_alert_rules(documents, effective_values)
 
     # The binary half. Unconditional: it does not ask whether anyone set `loki.config`, because the
