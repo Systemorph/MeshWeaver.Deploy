@@ -42,6 +42,12 @@ PROMETHEUS_SERVER = {
     'retention': '15d',
     'extraArgs': {'storage.tsdb.retention.size': '6GB'},
     'persistentVolume': {'enabled': True, 'size': '8Gi'},
+    'resources': {'requests': {'cpu': '250m', 'memory': '2Gi'}, 'limits': {'memory': '4Gi'}},
+    'nodeSelector': {'agentpool': 'system'},
+    'affinity': {'nodeAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': {
+        'nodeSelectorTerms': [{'matchExpressions': [{
+            'key': 'kubernetes.io/hostname', 'operator': 'NotIn',
+            'values': ['aks-system-84391003-vmss000000']}]}]}}},
 }
 
 
@@ -55,7 +61,8 @@ def rules(*alerts):
 
 def manifest(loki_config=None, promtail_config=None, omit_loki=False,
              prometheus_args=None, prometheus_size='8Gi', omit_prometheus=False,
-             rendered_rules=None, omit_rules=False):
+             prometheus_resources=None, rendered_rules=None, omit_rules=False,
+             prometheus_placement=None):
     documents = []
     if rendered_rules is None and not omit_rules:
         # The render of CLEAN: its one declared alert arrives in the rule file.
@@ -79,11 +86,16 @@ def manifest(loki_config=None, promtail_config=None, omit_loki=False,
         documents.extend([
             {'kind': 'Deployment', 'metadata': {'name': 'loki-prometheus-server'},
              'spec': {'template': {'spec': {
+                 **({k: PROMETHEUS_SERVER[k] for k in ('nodeSelector', 'affinity')}
+                    if prometheus_placement is None else prometheus_placement),
                  'containers': [{'name': 'prometheus-server',
                                  'args': prometheus_args if prometheus_args is not None else [
                                      '--storage.tsdb.path=/data',
                                      '--storage.tsdb.retention.time=15d',
                                      '--storage.tsdb.retention.size=6GB'],
+                                 'resources': (PROMETHEUS_SERVER['resources']
+                                               if prometheus_resources is None
+                                               else prometheus_resources),
                                  'volumeMounts': [{'name': 'storage-volume', 'mountPath': '/data'}]}],
                  'volumes': [{'name': 'storage-volume', 'persistentVolumeClaim': {
                      'claimName': 'loki-prometheus-server'}}],
@@ -293,6 +305,50 @@ class CheckerVerdictTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('positive', result.stdout)
 
+    def test_prometheus_without_memory_limit_fails(self):
+        """The 2026-12-18 shape: no limit, so growth became node pressure on the system pool."""
+        values = json.loads(json.dumps(self.CLEAN))
+        del values['prometheus']['server']['resources']['limits']
+        result = self.run_checker(values, rendered=manifest(prometheus_resources={
+            'requests': {'cpu': '250m', 'memory': '2Gi'}}))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('limits.memory', result.stdout)
+
+    def test_prometheus_limit_that_does_not_render_fails(self):
+        """Declared but not reaching the container (a mis-nested key) is as unbounded as none."""
+        result = self.run_checker(self.CLEAN, rendered=manifest(prometheus_resources={}))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('does not match', result.stdout)
+
+    def test_prometheus_request_above_limit_fails(self):
+        values = json.loads(json.dumps(self.CLEAN))
+        values['prometheus']['server']['resources'] = {
+            'requests': {'memory': '6Gi'}, 'limits': {'memory': '4Gi'}}
+        result = self.run_checker(values, rendered=manifest(
+            prometheus_resources=values['prometheus']['server']['resources']))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('must not exceed', result.stdout)
+
+    # Placement (Memex#1399): Prometheus sat ContainerCreating on a system node with a dead pod network.
+    def test_prometheus_affinity_that_does_not_render_fails(self):
+        result = self.run_checker(self.CLEAN, rendered=manifest(
+            prometheus_placement={'nodeSelector': {'agentpool': 'system'}}))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('rendered Prometheus affinity', result.stdout)
+
+    def test_prometheus_node_selector_that_does_not_render_fails(self):
+        result = self.run_checker(self.CLEAN, rendered=manifest(
+            prometheus_placement={'affinity': PROMETHEUS_SERVER['affinity']}))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('rendered Prometheus nodeSelector', result.stdout)
+
+    def test_prometheus_off_the_system_pool_fails(self):
+        values = json.loads(json.dumps(self.CLEAN))
+        values['prometheus']['server']['nodeSelector'] = {'workload': 'silos'}
+        result = self.run_checker(values, rendered=manifest(prometheus_placement={
+            'nodeSelector': {'workload': 'silos'}, 'affinity': PROMETHEUS_SERVER['affinity']}))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('must keep `agentpool: system`', result.stdout)
 
     # The alert half (Deploy #675): a declared rule that does not render is watching nothing.
     def with_rules(self, *alerts):
