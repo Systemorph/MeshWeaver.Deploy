@@ -5001,6 +5001,41 @@ else
   bad "a malformed published address never reaches curl" "curl: $(cat "$_au_state/curl.log" 2>/dev/null) / ${_au_out}"
 fi
 
+# 🚨 #685: only the hosts the PORTAL serves are probed. A namespace also holds other services' Ingresses (a
+# webhook intake answering 403, the tailnet coordinator, the registry) and redirect-only hosts (301); a non-200
+# from one of those refused every plan for a healthy fleet.
+_au_new
+jq '.items += [
+      {metadata: {name: "hooks"}, spec: {rules: [{host: "hooks.example.test", http: {paths: [{path: "/", backend: {service: {name: "webhook-intake"}}}]}}]}},
+      {metadata: {name: "old-name", annotations: {"nginx.ingress.kubernetes.io/permanent-redirect": "https://memex.example.test"}},
+       spec: {rules: [{host: "old.example.test", http: {paths: [{path: "/", backend: {service: {name: "memex-portal-service"}}}]}}]}}]' \
+  "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+echo 403 > "$_au_fix/health/hooks.example.test"; echo 301 > "$_au_fix/health/old.example.test"
+_au_out="$(_au gate --strict)"; _au_rc=$?
+if [ "$_au_rc" -eq 0 ] && grep_in "$_au_out" -q "::hosting:: aks_gate=healthy" \
+   && grep -q 'https://memex.example.test/health' "$_au_state/curl.log" 2>/dev/null \
+   && ! grep -q -e 'hooks.example.test' -e 'old.example.test' "$_au_state/curl.log" \
+   && grep_in "$_au_out" -q "hooks.example.test: not served by the portal" && grep_in "$_au_out" -q "old.example.test: not served by the portal"; then
+  ok "only the portal's own hosts are probed: another service's Ingress and a redirect host are skipped, and SAID"
+else
+  bad "only the portal's own hosts are probed" "rc=${_au_rc} curl: $(cat "$_au_state/curl.log" 2>/dev/null) / ${_au_out}"
+fi
+# …and a namespace whose Ingresses name hosts but NONE routes to the portal (a renamed backend) is red, never
+# "nothing to probe → healthy"
+_au_new
+jq '.items[0].spec.rules[0].http.paths[0].backend.service.name = "renamed-portal-service"' "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+refuses "a namespace with Ingress hosts but none routed to the portal is refused, not called healthy" "routes to memex-portal-service" \
+  env PATH="$AU_STUBS:$PATH" HOSTING_AKS_FIXTURE="$_au_fix" HOSTING_AKS_STATE="$_au_state" HOSTING_UPGRADE_STATE="$_au_state" \
+  hosting-aks-upgrade gate --strict --resource-group memex-aks-rg --cluster example-aks
+# negative control: a portal-served host that is unhealthy still refuses
+_au_new
+jq '.items += [{metadata: {name: "memex-portal-grpc"}, spec: {rules: [{host: "grpc.example.test", http: {paths: [{path: "/", backend: {service: {name: "memex-portal-service"}}}]}}]}}]' \
+  "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+echo 503 > "$_au_fix/health/grpc.example.test"
+refuses "negative control: a second PORTAL host answering 503 still refuses the gate" "health answers 503" \
+  env PATH="$AU_STUBS:$PATH" HOSTING_AKS_FIXTURE="$_au_fix" HOSTING_AKS_STATE="$_au_state" HOSTING_UPGRADE_STATE="$_au_state" \
+  hosting-aks-upgrade gate --strict --resource-group memex-aks-rg --cluster example-aks
+
 # the hops
 _au_new
 refuses_hard "control-plane refuses a --version that is not MAJOR.MINOR.PATCH" "is not a Kubernetes version" \
