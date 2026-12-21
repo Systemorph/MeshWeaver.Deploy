@@ -75,7 +75,7 @@
 # every command that would change the machine instead of running it.
 set -uo pipefail
 
-readonly FLEET_BOOTSTRAP_VERSION="1.17.1"
+readonly FLEET_BOOTSTRAP_VERSION="1.17.2"
 readonly BREW_PREFIX="${FLEET_BREW_PREFIX:-/opt/homebrew}"
 readonly TAILSCALED_LABEL="com.meshweaver.fleet.tailscaled"
 readonly TAILSCALED_PLIST="${FLEET_LAUNCHDAEMONS_DIR:-/Library/LaunchDaemons}/${TAILSCALED_LABEL}.plist"
@@ -1567,6 +1567,17 @@ autoupdate_daemon_plist() {
 PLIST
 }
 
+# The UserName a LaunchDaemon plist runs as, whatever its formatting (Deploy #724): plutil reads the plist itself, so a
+# multi-line or re-indented <key>/<string> pair is the same answer; the sed fallback (no plutil) tolerates whitespace
+# and line breaks between the two. Prints nothing when there is no readable UserName — the caller tells that apart.
+plist_user_name() {
+  local f="$1" u=""
+  if command -v plutil >/dev/null 2>&1; then u="$(plutil -extract UserName raw -o - "$f" 2>/dev/null || true)"; fi
+  [ -n "$u" ] || u="$(tr -d '\n' < "$f" 2>/dev/null | sed -n 's|.*<key>[[:space:]]*UserName[[:space:]]*</key>[[:space:]]*<string>[[:space:]]*\([^<[:space:]]*\)[[:space:]]*</string>.*|\1|p' | head -1)"
+  u="${u#"${u%%[![:space:]]*}"}"; u="${u%"${u##*[![:space:]]}"}"
+  printf '%s' "$u"
+}
+
 # The owner's per-user auto-update agents (the gui LaunchAgent, a Background copy), booted out and removed — the system
 # daemon is the one ticking copy. $1 user, $2 uid, $3 home. Never fails.
 autoupdate_remove_user_agents() {
@@ -1600,8 +1611,14 @@ step_autoupdate_daemon() {
   # an installed daemon is kept as it is (`memex-local autoupdate on --system` may carry the owner's channel or local
   # home): it is only loaded when launchd does not list it, and never taken over from another account
   if [ -f "$AUTOUPDATE_DAEMON_PLIST" ]; then
-    if [ "$(sed -n 's|.*<key>UserName</key><string>\([^<]*\)</string>.*|\1|p' "$AUTOUPDATE_DAEMON_PLIST" | head -1)" != "$user" ]; then
-      log "autoupdate: $AUTOUPDATE_DAEMON_PLIST runs as another account — left alone (sudo memex-local autoupdate off --system, then the next run installs it for $user)"
+    local daemon_user
+    daemon_user="$(plist_user_name "$AUTOUPDATE_DAEMON_PLIST")"
+    if [ -z "$daemon_user" ]; then
+      log "autoupdate: $AUTOUPDATE_DAEMON_PLIST names no UserName that could be read — left alone (sudo memex-local autoupdate off --system, then the next run installs it for $user)"
+      write_reading autoupdate differs "the installed daemon's UserName could not be read"; return 1
+    fi
+    if [ "$daemon_user" != "$user" ]; then
+      log "autoupdate: $AUTOUPDATE_DAEMON_PLIST runs as another account ($daemon_user) — left alone (sudo memex-local autoupdate off --system, then the next run installs it for $user)"
       write_reading autoupdate differs "the installed daemon is not $user's"; return 1
     fi
     # one ticking copy in this branch too: memex-local never arms the gui agent beside the daemon, but a copy left from
@@ -1635,7 +1652,10 @@ step_autoupdate_daemon() {
 load_agents_main() {
   [ "$(id -u)" = "0" ] || [ "${FLEET_BOOTSTRAP_DRY_RUN:-}" = "1" ] || { log "load-agents: must run as root"; exit 2; }
   local user
-  user="$(console_user)" || user="$(fleet_owner)" || { log "load-agents: no console user and no joined owner — nothing to load"; exit 0; }
+  # the joined OWNER first (Deploy #724): a person who is not the owner, sitting at the console of a joined Mac, must not
+  # get their agents loaded in the owner's place. console_user never succeeds empty (it fails on '', root, loginwindow),
+  # so it is only the fallback for a Mac that has not joined.
+  user="$(fleet_owner)" || user="$(console_user)" || { log "load-agents: no joined owner and no console user — nothing to load"; exit 0; }
   acquire_run_lock 600 || { log "load-agents: a bootstrap run holds the run lock — it loads the agents itself"; exit 0; }
   log "load-agents: at boot, for $user"
   step_background_agents "$user"
