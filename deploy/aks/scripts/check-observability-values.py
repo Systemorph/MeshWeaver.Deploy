@@ -153,7 +153,10 @@ def verify_alert_rules(documents, values):
     """
     declared_file = (values.get('prometheus', {}).get('serverFiles', {}) or {}).get('alerting_rules.yml')
     if not declared_file:
-        return []
+        # Deploy #720: an absent rule file is the same failure as one that holds no alert — the
+        # stack would watch nothing — so it is a finding, never a silent pass on nothing examined.
+        return ['prometheus.serverFiles.alerting_rules.yml is absent from the values — the stack '
+                'would run with no alert at all, and there is nothing here to verify armed']
     def by_name(rule_file, side):
         """Alerts keyed by name; a name that appears twice is a finding, never last-wins."""
         found, dupes = {}, []

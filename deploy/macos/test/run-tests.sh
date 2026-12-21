@@ -573,6 +573,11 @@ OUT="$(env PATH="$AB/bin:$PATH" FLEET_BOOTSTRAP_DRY_RUN=1 FLEET_CONSOLE_USER=roo
 case "$RC:$OUT" in 0:*"load-agents: at boot, for $ME"*"DRY-RUN: launchctl bootstrap user/$MYUID $AB/home/.memex-local/launchd-bg/com.memex.local.backlease.plist"*) ok "'load-agents' (the boot daemon's run) loads the joined owner's Background copies into user/<uid> with nobody logged in" ;;
   *) bad "load-agents" "rc=$RC $OUT" ;; esac
 case "$OUT" in *"tailscale"*|*"homebrew"*|*"memex: "*) bad "load-agents runs nothing but the agents" "$OUT" ;; *) ok "…and nothing else (no network, no install, no join)" ;; esac
+# Deploy #724: a person who is NOT the owner at the console of a joined Mac does not get their agents loaded instead
+OUT="$(env PATH="$AB/bin:$PATH" FLEET_BOOTSTRAP_DRY_RUN=1 FLEET_CONSOLE_USER=someone-else FLEET_OWNER_USER="$ME" FLEET_USER_HOME="$AB/home" FLEET_STATE_DIR="$AB/state" FLEET_LOG_DIR="$AB/logs" \
+  FLEET_USERS_DIR="$T/nousers" FLEET_MANAGED_PREFS="$T/none" bash "$FB" load-agents 2>&1)"; RC=$?
+case "$RC:$OUT" in 0:*"load-agents: at boot, for $ME"*) ok "'load-agents' on a joined Mac loads the OWNER's agents even when someone else sits at the console" ;;
+  *) bad "load-agents owner first" "rc=$RC $OUT" ;; esac
 # the auto-update daemon for a joined owner
 DPL="$AB/ld/com.memex.local.autoupdate.plist"; GPL="$AB/home/Library/LaunchAgents/com.memex.local.autoupdate.plist"
 rm -f "$AB/home/.memex-local/fleet.yaml"
@@ -589,11 +594,19 @@ python3 -I -c 'import plistlib,sys; d=plistlib.load(open(sys.argv[1],"rb")); sys
   && ok "a joined Mac gets the auto-update tick as a system daemon running memex-local AS the owner, loaded now; the gui agent is removed (one ticking copy)" || bad "autoupdate daemon" "$(cat "$DPL" 2>&1) $(cat "$AB/calls")"
 before="$(cat "$DPL")"; abrun "step_autoupdate_daemon $ME"
 [ "$(cat "$DPL")" = "$before" ] && ! grep -q 'bootstrap system' "$AB/calls" && ok "loaded and in place: the next run changes nothing" || bad "autoupdate idempotent" "$(cat "$AB/calls")"
-rm -f "$AB/au-loaded"; printf '%s\n' "${before/autoupdate.log/autoupdate.log}" | sed 's|<key>LOGNAME</key>|<key>MEMEX_CHANNEL</key><string>stable</string><key>LOGNAME</key>|' > "$DPL"; own="$(cat "$DPL")"
+rm -f "$AB/au-loaded"; printf '%s\n' "$before" | sed 's|<key>LOGNAME</key>|<key>MEMEX_CHANNEL</key><string>stable</string><key>LOGNAME</key>|' > "$DPL"; own="$(cat "$DPL")"
 : > "$GPL"; mkdir -p "$AB/home/.memex-local/launchd-bg"; : > "$AB/home/.memex-local/launchd-bg/com.memex.local.autoupdate.plist"
 abrun "step_autoupdate_daemon $ME"
 [ "$(cat "$DPL")" = "$own" ] && grep -q "^launchctl bootstrap system $DPL" "$AB/calls" && ok "the owner's own --system daemon (its channel kept) is never rewritten — only loaded when launchd does not list it" || bad "own daemon kept" "$(cat "$AB/calls")"
 [ ! -e "$GPL" ] && [ ! -e "$AB/home/.memex-local/launchd-bg/com.memex.local.autoupdate.plist" ] && ok "…and a per-user agent left beside it (gui or Background) is removed there too: one ticking copy" || bad "kept branch removes user agents" "$OUT"
+# Deploy #724: the owner's own daemon, its UserName pair re-formatted over several lines, is still the owner's
+rm -f "$AB/au-loaded"; python3 -I -c 'import sys; p=sys.argv[1]; s=open(p).read(); k="<key>UserName</key><string>"+sys.argv[2]+"</string>"; assert k in s; open(p,"w").write(s.replace(k,"<key>UserName</key>\n    <string>"+sys.argv[2]+"</string>\n"))' "$DPL" "$ME"
+abrun "step_autoupdate_daemon $ME"
+case "$OUT" in *"another account"*|*"could not be read"*) bad "multi-line UserName is the owner's" "$OUT" ;; *"RC=0"*) ok "the owner's daemon with its UserName over several lines is recognised as the owner's (format drift is no failure)" ;; *) bad "multi-line UserName" "$OUT" ;; esac
+rm -f "$AB/au-loaded"; printf '%s\n' "$own" | sed 's|<key>UserName</key><string>[^<]*</string>||' > "$DPL"
+abrun "step_autoupdate_daemon $ME"
+case "$OUT" in *"names no UserName that could be read"*"RC=1"*) ! grep -q 'bootstrap system' "$AB/calls" && ok "a daemon with no readable UserName is left alone and the reading says so, not 'another account'" || bad "unreadable UserName loaded" "$(cat "$AB/calls")" ;; *) bad "unreadable UserName" "$OUT" ;; esac
+printf '%s\n' "$own" > "$DPL"
 rm -f "$AB/au-loaded"; sed "s|<string>$ME</string>|<string>someone-else</string>|" "$DPL" > "$DPL.x" && mv "$DPL.x" "$DPL"; other="$(cat "$DPL")"
 abrun "step_autoupdate_daemon $ME"
 case "$OUT" in *"another account"*"RC=1"*) [ "$(cat "$DPL")" = "$other" ] && ! grep -q 'bootstrap system' "$AB/calls" && ok "a daemon of another account is left alone and the step fails, naming why" || bad "other account changed" "$(cat "$AB/calls")" ;; *) bad "other account" "$OUT" ;; esac

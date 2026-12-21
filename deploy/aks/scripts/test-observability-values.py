@@ -55,8 +55,11 @@ def rules(*alerts):
 
 def manifest(loki_config=None, promtail_config=None, omit_loki=False,
              prometheus_args=None, prometheus_size='8Gi', omit_prometheus=False,
-             rendered_rules=None):
+             rendered_rules=None, omit_rules=False):
     documents = []
+    if rendered_rules is None and not omit_rules:
+        # The render of CLEAN: its one declared alert arrives in the rule file.
+        rendered_rules = rules(ALERT)
     if rendered_rules is not None:
         documents.append({'kind': 'ConfigMap', 'metadata': {'name': 'loki-prometheus-server'},
                           'data': {'alerting_rules.yml': yaml.safe_dump(rendered_rules)}})
@@ -132,7 +135,8 @@ class CheckerVerdictTest(unittest.TestCase):
 
     # The values the repository actually ships, in shape: every leaf reaches the render.
     CLEAN = {'loki': {'config': LOKI_CONFIG},
-             'prometheus': {'enabled': True, 'server': PROMETHEUS_SERVER}}
+             'prometheus': {'enabled': True, 'server': PROMETHEUS_SERVER,
+                            'serverFiles': {'alerting_rules.yml': rules(ALERT)}}}
 
     def test_clean_values_pass(self):
         """POSITIVE CONTROL. Without this, a checker that failed everything would pass this file."""
@@ -308,7 +312,7 @@ class CheckerVerdictTest(unittest.TestCase):
         self.assertIn('`LokiStoreDiskLow` is declared but absent', result.stdout)
 
     def test_no_rule_file_in_render_fails(self):
-        result = self.run_checker(self.with_rules(ALERT))
+        result = self.run_checker(self.with_rules(ALERT), rendered=manifest(omit_rules=True))
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('none of them is verified armed', result.stdout)
 
@@ -331,6 +335,23 @@ class CheckerVerdictTest(unittest.TestCase):
                                   rendered=manifest(rendered_rules=rules(ALERT, diverged)))
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('appears more than once in the declared rule file', result.stdout)
+
+    def test_duplicated_alert_name_on_rendered_side_only_fails(self):
+        """One declared copy, two rendered: the rendered-side duplicate check alone must catch it."""
+        diverged = dict(ALERT, expr='free / capacity < 0.5')
+        result = self.run_checker(self.with_rules(ALERT),
+                                  rendered=manifest(rendered_rules=rules(ALERT, diverged)))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('appears more than once in the rendered rule file', result.stdout)
+        self.assertNotIn('appears more than once in the declared rule file', result.stdout)
+
+    def test_absent_alerting_rules_file_fails(self):
+        """Deleting the whole rule file from the values must not escape the check (Deploy #720)."""
+        values = json.loads(json.dumps(self.CLEAN))
+        del values['prometheus']['serverFiles']
+        result = self.run_checker(values, rendered=manifest(omit_rules=True))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('alerting_rules.yml is absent from the values', result.stdout)
 
 if __name__ == '__main__':
     unittest.main()
