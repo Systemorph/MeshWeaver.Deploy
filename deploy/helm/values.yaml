@@ -814,8 +814,9 @@ migration:
   image: "ghcr.io/systemorph/memex-migration:latest"
   # The migration run's wall-clock BUDGET in minutes — every versioned repair and every always-on
   # phase together. The runner fails RED, naming the step, when one outlives it
-  # (MIGRATION_BUDGET_MINUTES), and the Job's activeDeadlineSeconds is this plus one minute so
-  # Kubernetes enforces the same number from outside. 🚨 Ten minutes is the default on purpose and
+  # (MIGRATION_BUDGET_MINUTES), and the Job's activeDeadlineSeconds is this plus the rehearsal's
+  # budget, the startup allowance and one minute, so Kubernetes enforces it from outside only
+  # after every in-process budget has had its chance to name the step (MeshWeaver.Deploy#650). 🚨 Ten minutes is the default on purpose and
   # more is an EXPLICIT decision in the deployment's overlay: a migration that needs longer is not
   # a migration to make room for, it is one to rewrite as bulk work (one set-based statement per
   # partition, never a request per row). Measured 2026-09-07: a row-at-a-time embedding backfill
@@ -827,6 +828,15 @@ migration:
   # that knows the mode (MeshWeaver.Plugins#1489 or later); an older image would run the whole
   # migration twice, so set this to false only for such an image.
   rehearse: true
+  # The rehearsal's OWN budget in minutes (its MIGRATION_BUDGET_MINUTES). It is part of the Job's
+  # activeDeadlineSeconds, so the rehearsal can never eat the run container's budget
+  # (MeshWeaver.Deploy#650). With nothing pending the rehearsal is one read (MeshWeaver#7809);
+  # with repairs pending it initialises the schema and counts, measured 2:21-3:32 on control.
+  rehearsalBudgetMinutes: 5
+  # Seconds the Job's deadline allows for scheduling, the image pull and wait-for-postgres before
+  # the first container's budget clock starts. activeDeadlineSeconds = budgetMinutes*60
+  # + rehearsalBudgetMinutes*60 (when rehearse) + this + 60 s of grace for the process to report.
+  startupAllowanceSeconds: 120
 
 # ---- Startup probe budget ------------------------------------------------------------------------
 # periodSeconds × failureThreshold is the HARD ceiling on how long a pod may take to serve /health

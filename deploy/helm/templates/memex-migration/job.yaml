@@ -39,12 +39,22 @@ spec:
   {{- /* 🚨 The migration has a BUDGET, enforced twice from one number (maintainer, 2026-09-07).
          Inside the process MIGRATION_BUDGET_MINUTES (below) makes the runner fail RED, naming
          the step, when a repair or phase outlives it; outside, activeDeadlineSeconds makes
-         Kubernetes kill the Job at the same budget plus one minute of grace for the process to
+         Kubernetes kill the Job once that budget (plus the parts below) and one minute of grace for the process to
          report. Default 10 minutes. A deployment that needs more sets migration.budgetMinutes
          EXPLICITLY in its overlay — the whole point is that nobody gets more by accident.
          The Job that made the rule: memex-cloud, 3.0.0-ci.8009, 4 h 30 min into a row-at-a-time
          embedding backfill, its deploy long since reported failed, nothing naming the cause. */}}
-  activeDeadlineSeconds: {{ add (mul (int .Values.migration.budgetMinutes) 60) 60 }}
+  {{- /* 🚨 …and the deadline must cover EVERYTHING the pod does before the run container's own
+         budget clock starts (MeshWeaver.Deploy#650): scheduling, the pull, wait-for-postgres and
+         the rehearsal init container. At budget + 60 s, a rehearsal or a slow start of more than a
+         minute let Kubernetes kill the pod first (control, 2026-10-31: the run container started
+         2+ min after the Job, the deadline fired at create+660 s, no step named). So the rehearsal
+         has its OWN budget (migration.rehearsalBudgetMinutes, enforced in-process as its
+         MIGRATION_BUDGET_MINUTES) and the start has a declared allowance
+         (migration.startupAllowanceSeconds); the deadline is their sum plus the run budget plus
+         the minute of grace. Each part fails red in-process, naming its step, before the deadline. */}}
+  {{- $rehearsalSeconds := ternary (mul (int .Values.migration.rehearsalBudgetMinutes) 60) 0 (and .Values.migration.rehearse true) }}
+  activeDeadlineSeconds: {{ add (mul (int .Values.migration.budgetMinutes) 60) $rehearsalSeconds (int .Values.migration.startupAllowanceSeconds) 60 }}
   template:
     metadata:
       labels:
@@ -111,7 +121,7 @@ spec:
             - name: "MIGRATION_MODE"
               value: "rehearse"
             - name: "MIGRATION_BUDGET_MINUTES"
-              value: {{ .Values.migration.budgetMinutes | int | quote }}
+              value: {{ .Values.migration.rehearsalBudgetMinutes | int | quote }}
             {{- with (include "memex.trustedCa.env" $) }}{{- . | nindent 12 }}{{- end }}
           envFrom:
             - configMapRef:
