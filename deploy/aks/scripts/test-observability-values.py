@@ -350,6 +350,30 @@ class CheckerVerdictTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('must keep `agentpool: system`', result.stdout)
 
+    def test_declared_loki_affinity_that_renders_passes(self):
+        values = json.loads(json.dumps(self.CLEAN))
+        values['loki']['affinity'] = PROMETHEUS_SERVER['affinity']
+        sts = {'kind': 'StatefulSet', 'metadata': {'name': 'loki'},
+               'spec': {'template': {'spec': {'affinity': PROMETHEUS_SERVER['affinity']}}}}
+        result = self.run_checker(values, rendered=manifest() + '\n---\n' + yaml.safe_dump(sts))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_declared_loki_affinity_that_does_not_render_fails(self):
+        values = json.loads(json.dumps(self.CLEAN))
+        values['loki']['affinity'] = PROMETHEUS_SERVER['affinity']
+        sts = {'kind': 'StatefulSet', 'metadata': {'name': 'loki'},
+               'spec': {'template': {'spec': {}}}}
+        result = self.run_checker(values, rendered=manifest() + '\n---\n' + yaml.safe_dump(sts))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('rendered Loki affinity', result.stdout)
+
+    def test_declared_loki_affinity_without_statefulset_fails(self):
+        values = json.loads(json.dumps(self.CLEAN))
+        values['loki']['affinity'] = PROMETHEUS_SERVER['affinity']
+        result = self.run_checker(values)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('StatefulSet/loki', result.stdout)
+
     # The alert half (Deploy #675): a declared rule that does not render is watching nothing.
     def with_rules(self, *alerts):
         values = json.loads(json.dumps(self.CLEAN))
