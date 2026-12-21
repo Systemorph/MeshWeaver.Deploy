@@ -288,8 +288,12 @@ CODE_IN_MSG = re.compile(r"^(?P<code>[A-Z]{2,}\d{2,})\b[:\s]*(?P<rest>.*)$")
 # counted as a failed test named "disposing connection <id>." — five of them turned an exit-0 portal-hosts stage red
 # (MeshWeaver.Deploy#738). The duration must READ as one (`12 ms`, `< 1 ms`, `1 s`, `2m 3s`), never any bracket.
 _DURATION = r"<?\s*\d[\d.]*\s*(?:ms|s|m|h)(?:\s+\d[\d.]*\s*(?:ms|s|m|h))*"
-VSTEST = re.compile(r"^\s*(?P<o>Passed|Failed|Skipped)\s+(?!(?:to|while)\s)(?P<test>[^\s\[].*?)\s*\[(?P<d>"
-                    + _DURATION + r")\]\s*$")
+# vstest leaves the bracket out when the duration is ZERO (its console logger formats none for a default TimeSpan),
+# which is what a skipped test usually reports. A bare line therefore still counts, but only when its name is
+# one fully-qualified identifier (`Ns.Class.Method`, optionally with `(args)`). A log sentence has spaces before any
+# parenthesis, and `disposing connection <id>.` is not a dotted name.
+VSTEST = re.compile(r"^\s*(?P<o>Passed|Failed|Skipped)\s+(?!(?:to|while)\s)(?:(?P<test>[^\s\[].*?)\s*\[(?P<d>"
+                    + _DURATION + r")\]|(?P<bare>[A-Za-z_][\w`]*(?:\.[\w`<>+-]+)+(?:\(.*\))?))\s*$")
 # xunit (v2/v3 console): `    Ns.Class.Test [FAIL]`
 XUNIT = re.compile(r"^\s*(?P<test>\S[^\[]*?)\s+\[(?P<o>FAIL|PASS|SKIP)\]\s*$")
 SUMMARY = re.compile(r"^\s*((Passed|Failed|Skipped)!\s+-|Total tests:|=== TEST EXECUTION SUMMARY ===|Test Run (Successful|Failed|Aborted))")
@@ -508,7 +512,7 @@ class OutputParser:
 
         m = VSTEST.match(line)
         if m and not SUMMARY.match(line):
-            return self._test(m.group("o"), m.group("test"), m.group("d"))
+            return self._test(m.group("o"), m.group("test") or m.group("bare"), m.group("d"))
         m = XUNIT.match(line)
         if m:
             return self._test(m.group("o"), m.group("test"), None)
@@ -8534,6 +8538,13 @@ def self_test() -> int:
           al.tests == {"passed": 1, "failed": 0, "skipped": 0}
           and [e["test"] for e in al_out if e["kind"] == "test-finished"] == ["MeshWeaver.DeviceRelay.Test.RelaySocketTest.Connects"],
           (al.tests, al_out))
+    # vstest prints no bracket for a zero duration — a bare result with a qualified name still counts
+    bz = OutputParser("/w", "portal-hosts")
+    bzo = bz.feed("  Skipped MeshWeaver.Hosting.Test.QueueTest.Later") + bz.feed('  Failed Ns.T.Case(x: "a b")') + bz.finish()
+    check("vstest/a zero-duration result printed without a bracket still counts",
+          bz.tests == {"passed": 0, "failed": 1, "skipped": 1}
+          and [e["test"] for e in bzo if e["kind"] == "test-finished"] == ["MeshWeaver.Hosting.Test.QueueTest.Later", 'Ns.T.Case(x: "a b")'],
+          (bz.tests, bzo))
     # …while a real failure whose (theory) name carries spaces and brackets still counts, duration and all
     th = OutputParser("/w", "portal-hosts")
     tho = th.feed('  Failed Ns.T.Case(input: "a [b] c") [2m 3s]') + th.finish()
