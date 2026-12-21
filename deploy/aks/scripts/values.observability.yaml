@@ -202,6 +202,47 @@ prometheus:
   server:
     nodeSelector:
       agentpool: system
+    # 🚨 NODE QUARANTINE — keep Prometheus off a system node whose pod network is dead (2026-12-21).
+    # Since 2026-12-19 system node aks-system-84391003-vmss000000 starts NO pod: its node-local Azure
+    # CNS (localhost:10090) refuses every sandbox IP request, so cilium-cni fails
+    # `FailedCreatePodSandBox`, while the node itself stays Ready. Because nothing runs there it has
+    # the fewest requests, and the scheduler's least-allocated score sends every new pod to it:
+    # Prometheus has sat ContainerCreating on it since 2026-12-19 07:01Z (read
+    # Ops/Actions/nodeevents-monitoring-1399-prometheus-20261221), the fleet watch has had no
+    # replica counts since, and the line-4 promotion gate reads CouldNotEvaluate. A memory bound
+    # alone does not move it; this exclusion does, and Recreate (the chart's server strategy)
+    # replaces the stuck pod on the other system node. The node itself is repaired by the owner
+    # (restart CNS, or cordon + reimage — Systemorph/Memex#1399). DROP THIS BLOCK once that node
+    # starts pods again: with two healthy system nodes it only halves where Prometheus may run.
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: kubernetes.io/hostname
+                  operator: NotIn
+                  values:
+                    - aks-system-84391003-vmss000000
+    # 🚨 A MEMORY BOUND, SO PROMETHEUS FAILS ALONE. Until 2026-12-19 the server declared no resources
+    # at all: BestEffort, no limit, on the two-node system pool (4 vCPU / 16 GiB each) that also
+    # carries Loki, Grafana, CoreDNS and the `az aks command invoke` pods. On 2026-12-15..18 one
+    # system node's free memory fell 6.7 GB -> 0.2 GB with Prometheus its largest tenant, and when
+    # it died at ~03:00Z on 12-18 that node got 11 GB back at once; the other system node was
+    # rebooted twice by AKS, the replacement Prometheus pods were evicted ~2,860 times, and Loki and
+    # the portals' readiness reads went down with the pool. Without a limit, Prometheus's growth is
+    # NODE memory pressure, and the kubelet answers that by evicting its neighbours.
+    # With the limit, the same growth is an OOMKill of this one container, restarted in place;
+    # the request reserves its share on the node so the scheduler does not overcommit the pool.
+    # Sized against the system node, not against Prometheus's last working set (which was never
+    # read): 4Gi beside Loki's 3Gi limit still leaves the node's system daemons their room.
+    # If Prometheus OOMKills at 4Gi, the fix is fewer series (read `prometheus_tsdb_head_series`
+    # and the top metric names by series count), not a higher limit on the system pool.
+    resources:
+      requests:
+        cpu: 250m
+        memory: 2Gi
+      limits:
+        memory: 4Gi
     # Bound the TSDB before the 8 GiB volume fills. Time retention alone can stall:
     # its cutoff advances with the newest compacted block, and compaction needs
     # free disk. Keep 25% available for WAL/head growth and temporary compaction

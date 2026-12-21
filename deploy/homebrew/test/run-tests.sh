@@ -3837,7 +3837,11 @@ ns() { env -u MEMEX_NET_UP_KBIT -u MEMEX_NET_DOWN_KBIT -u MEMEX_NET_SHARE_PCT -u
 [ "$(ns caps 500 800 10 '' '')" = "2000 2000" ] && ok "a share below the floor is floored (2000 kbit/s: a bad probe must not throttle the line)" || bad "floor" "$(ns caps 500 800 10 '' '')"
 R="$(env MEMEX_LOCAL_HOME="$NSHOME" MEMEX_NET_UP_KBIT=3000 MEMEX_NET_DOWN_KBIT=20000 bash "$NS" --render)"
 sh -n <<<"$R" && ok "the in-VM script parses as POSIX sh" || bad "render parse" ""
-case "$R" in *'UP_KBIT=3000'*'DOWN_KBIT=20000'*'match ip "$3" "$LOCALNET" flowid 1:10'*'stop) clear'*'mirred egress redirect dev "$IFB"'*'--set-dscp-class CS1'*) ok "the in-VM script caps both directions, exempts the Mac's subnet, marks DSCP CS1 and can remove itself" ;; *) bad "render content" "$R" ;; esac
+case "$R" in *'UP_KBIT=3000'*'DOWN_KBIT=20000'*'match ip "$3" "$n" flowid 1:10'*'mirred egress redirect dev "$2"'*'--set-dscp-class CS1'*'stop) clear'*) ok "the in-VM script caps both directions, exempts the Mac's subnet, marks DSCP CS1 and can remove itself" ;; *) bad "render content" "$R" ;; esac
+# #655: IPv6 left through col0 uncapped and unmarked. Every default-route device (IPv4 AND IPv6) feeds ONE ifb per
+# direction, so the cap is a total; IPv6 is marked too. The netns test (netshape-netns-test.sh, Linux CI as root)
+# runs this script against real devices.
+case "$R" in *'ip -6 route show default'*'match ip6 "$3" "$n" flowid 1:10'*'redirect egress "$IFB_UP"'*'redirect ingress "$IFB"'*'mark ip6tables'*) ok "the in-VM script shapes and marks IPv6 too, through one ifb per direction over every default-route device" ;; *) bad "render IPv6" "$R" ;; esac
 OUT="$(env MEMEX_LOCAL_HOME="$NSHOME" MEMEX_NET_UP_KBIT=fast bash "$NS" --render 2>&1)" && bad "a non-numeric rate was accepted" "$OUT" || ok "a rate that is not a whole number is refused"
 OUT="$(env MEMEX_LOCAL_HOME="$NSHOME" bash "$NS" --apply --profile 'Bad Name' 2>&1)" && bad "a bad profile was accepted" "$OUT" || ok "the shaper refuses a profile that is not a Colima profile name"
 mkdir -p "$NSHOME/.ml"; printf '[ -n "${MEMEX_NET_LINK_UP_KBIT:-}" ] || MEMEX_NET_LINK_UP_KBIT=20000\n[ -n "${MEMEX_NET_LINK_DOWN_KBIT:-}" ] || MEMEX_NET_LINK_DOWN_KBIT=100000\n' > "$NSHOME/.ml/netshape-build.env"
