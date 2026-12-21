@@ -226,6 +226,13 @@ health_of() {
   [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
   printf '%s' "$code"
 }
+# The hosts an Ingress list routes to the portal: rules whose paths name memex-portal-service as their
+# backend, on Ingresses that carry no redirect annotation. One host per line, sorted, unique.
+PORTAL_HOSTS_JQ='[.items[]
+  | select((.metadata.annotations // {}) | keys | map(test("/(permanent|temporal)-redirect$")) | any | not)
+  | .spec.rules[]?
+  | select([.http.paths[]?.backend.service.name] | index("memex-portal-service"))
+  | .host // empty] | unique | .[]'
 # Every portal Deployment on the cluster (the chart names it memex-portal-deployment), its template
 # image against what its pods SERVE, and its hosts' /health.
 portals_json() {
@@ -239,7 +246,14 @@ portals_json() {
     [ -n "$selector" ] || hosting::die "deployment ${ns}/memex-portal-deployment has no matchLabels selector — its pods cannot be told from anything else's"
     pods="$(kube_read "the portal pods in ${ns}" -n "$ns" get pods -l "$selector" -o json)" || exit 1
     ingress="$(kube_read "the ingresses in ${ns}" -n "$ns" get ingress -o json)" || exit 1
-    hosts="$(printf '%s' "$ingress" | jq -r '[.items[].spec.rules[]?.host // empty] | unique | .[]')"
+    # 🚨 Only the hosts the PORTAL serves (#685): a rule whose paths route to memex-portal-service, on an
+    # Ingress that is not a redirect. A namespace also carries other services' Ingresses (the tailnet
+    # coordinator, a webhook intake, the registry) and redirect-only hosts; their /health is not the
+    # portal's, and a 403/404/301 from one of them refused every plan for a healthy fleet.
+    hosts="$(printf '%s' "$ingress" | jq -r "$PORTAL_HOSTS_JQ")"
+    printf '%s' "$ingress" | jq -r --argjson portal "$(printf '%s' "$ingress" | jq -c "[$PORTAL_HOSTS_JQ]")" \
+      '[.items[].spec.rules[]?.host // empty] | unique | map(select(. as $h | $portal | index($h) | not)) | .[]' \
+      | while IFS= read -r h; do hosting::log "health    ${h}: not served by the portal (another backend, or a redirect) — not probed" >&2; done
     health="[]"
     for h in $hosts; do
       hosting::safe_host host "$h"
