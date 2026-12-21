@@ -288,6 +288,15 @@ class CheckerVerdictTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('PVC', result.stdout)
 
+    def test_prometheus_path_climbing_out_of_the_mount_fails(self):
+        for path in ('/data/../etc', '/data//tsdb', '/data/./tsdb'):
+            with self.subTest(path=path):
+                result = self.run_checker(self.CLEAN, rendered=manifest(prometheus_args=[
+                    f'--storage.tsdb.path={path}', '--storage.tsdb.retention.time=15d',
+                    '--storage.tsdb.retention.size=6GB']))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn('normalized', result.stdout)
+
     def test_prometheus_path_below_an_emptydir_mount_is_not_on_the_pvc(self):
         documents = list(yaml.safe_load_all(manifest(prometheus_args=[
             '--storage.tsdb.path=/data/scratch/tsdb', '--storage.tsdb.retention.time=15d',

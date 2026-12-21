@@ -28,6 +28,7 @@ Exit 0 = every leaf examined arrives unaltered AND the rendered Loki config is v
 Exit 1 = an orphaned/altered key, an invalid config, or too little examined to report a pass.
 """
 import base64
+import posixpath
 from decimal import Decimal
 import os
 import re
@@ -121,6 +122,10 @@ def verify_prometheus_storage(documents, values):
 
     if not path or not path.startswith('/'):
         findings.append('Prometheus storage.tsdb.path must be an absolute path')
+    elif posixpath.normpath(path) != (path.rstrip('/') or '/'):
+        # `/data/../etc` starts with `/data/` and lands off the claim: compare normalized paths only.
+        findings.append('Prometheus storage.tsdb.path must be a normalized path (no `..`, `.` or `//`)')
+        path = None
     # The TSDB may sit AT a mount or in a directory BELOW it (`server.storagePath`, Memex#1399: a fresh
     # TSDB beside the one whose WAL cannot be replayed). The deepest mount holding the path is the one
     # the data lands on; `/database` is not under `/data`.
