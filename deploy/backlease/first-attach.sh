@@ -102,7 +102,7 @@ if [ -n "$secrets_from" ]; then
   [ -z "$vault$worker$pull$instkey" ] || { echo "ERROR: --secrets-from replaces --vault/--worker-secret/--pull-secret/--instance-key-secret — give one or the other" >&2; exit 2; }
   for f in worker pull; do
     [ -f "$secrets_from/$f" ] && [ ! -L "$secrets_from/$f" ] || { echo "ERROR: --secrets-from: $secrets_from/$f is missing" >&2; exit 2; }
-    [ "$(stat -f%Lp "$secrets_from/$f" 2>/dev/null || stat -c%a "$secrets_from/$f")" = 600 ] || { echo "ERROR: --secrets-from: $secrets_from/$f must be mode 0600" >&2; exit 2; }
+    [ "$(stat -c%a "$secrets_from/$f" 2>/dev/null || stat -f%Lp "$secrets_from/$f")" = 600 ] || { echo "ERROR: --secrets-from: $secrets_from/$f must be mode 0600" >&2; exit 2; }
   done
 fi
 if [ -n "$set_from" ]; then

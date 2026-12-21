@@ -6,8 +6,10 @@
 #   1. NEGATIVE CONTROL: the chart defaults (portal.nodeSelector: {}) render the portal Deployment with
 #      NO nodeSelector key at all, so a release that does not declare one renders as before;
 #   2. a declared selector renders on the portal Deployment's pod spec exactly as declared;
-#   3. two labels render as two labels, and the selector lands on the PORTAL Deployment only, never on
-#      another workload of the release.
+#   3. two labels render as two labels, and the selector lands on the PORTAL Deployment and the release's
+#      MIGRATION Job (which needs what the portal needs, and which a roll's hosting-migrate copies from the
+#      release's manifest), never on another workload of the release;
+#   4. NEGATIVE CONTROL for 3: with the defaults the migration Job carries no nodeSelector key either.
 #
 # NO SKIP-TRAPDOOR: helm, python3 and PyYAML are asserted; a render that yields no portal Deployment is RED.
 set -uo pipefail
@@ -62,19 +64,32 @@ fi
 # ---- 2. one label ------------------------------------------------------------------------------
 out="$(render -f "$TD/values.portal-node-selector.yaml")" || { report "the one-label fixture does not render: $out"; out=""; }
 got="$(printf '%s' "$out" | inspect)"
-if [ "$got" = '{"others": [], "portal": {"workload": "silos"}}' ]; then
-  ok "a declared selector renders on the portal pod spec as declared"
+if [ "$got" = '{"others": ["Job/memex-migration-1"], "portal": {"workload": "silos"}}' ]; then
+  ok "a declared selector renders on the portal pod spec as declared, and on the migration Job"
 else
-  report "one label: expected {workload: silos} on the portal only, got: $got"
+  report "one label: expected {workload: silos} on the portal and the migration Job only, got: $got"
 fi
 
 # ---- 3. two labels -----------------------------------------------------------------------------
 out="$(render -f "$TD/values.portal-node-selector.yaml" --set portal.nodeSelector.zone=a)" || { report "the two-label render failed: $out"; out=""; }
 got="$(printf '%s' "$out" | inspect)"
-if [ "$got" = '{"others": [], "portal": {"workload": "silos", "zone": "a"}}' ]; then
-  ok "two labels render as two labels, on the portal only"
+if [ "$got" = '{"others": ["Job/memex-migration-1"], "portal": {"workload": "silos", "zone": "a"}}' ]; then
+  ok "two labels render as two labels, on the portal and the migration Job only"
 else
-  report "two labels: expected {workload: silos, zone: a} on the portal only, got: $got"
+  report "two labels: expected {workload: silos, zone: a} on the portal and the migration Job only, got: $got"
+fi
+
+# ---- 4. the migration Job with the defaults ----------------------------------------------------
+out="$(render)" || { report "the chart defaults do not render: $out"; out=""; }
+got="$(printf '%s' "$out" | python3 -c '
+import sys, yaml
+jobs = [d for d in yaml.safe_load_all(sys.stdin.read()) if isinstance(d, dict) and d.get("kind") == "Job"
+        and (d.get("metadata") or {}).get("name", "").startswith("memex-migration")]
+print("NOJOB" if len(jobs) != 1 else ("ABSENT" if "nodeSelector" not in jobs[0]["spec"]["template"]["spec"] else "PRESENT"))')"
+if [ "$got" = "ABSENT" ]; then
+  ok "the defaults render the migration Job with no nodeSelector key"
+else
+  report "the defaults: expected no nodeSelector on the migration Job, got: $got"
 fi
 
 [ "$fail" = 0 ] && echo "PASS: portal nodeSelector" || echo "FAIL: portal nodeSelector"

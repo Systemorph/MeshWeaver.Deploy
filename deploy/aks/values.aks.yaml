@@ -342,29 +342,19 @@ config:
     # portal self-updates its catalog, so every one needs the convergence policy.
     Modules__AutoRecycleOnStaleBuild: "true"
     Mcp__BaseUrl: "http://memex-portal-service:8080"
-    # ---- AI model providers (templated by the chart) ------------------------
-    # These seed the system model catalog on deploy (BuiltInLanguageModelProvider
-    # scans {Section}:Models/:Endpoint → nodeType:LanguageModel nodes the picker shows).
-    # Only the AzureFoundry (open-weight /models) provider is configured via Helm.
-    # Section name "AzureFoundry" is what the code binds (NOT "AzureAIS" — dead section).
-    # Anthropic/Claude is intentionally NOT wired here — add it node-based later (a
-    # ModelProvider node with the /anthropic endpoint). Key is in secrets.memex_portal
-    # below (source from Key Vault via the CSI add-on). Full guide: Doc/AI/ModelProviderSetup.
-    AzureFoundry__Endpoint: "https://CHANGE_ME_foundry_account.services.ai.azure.com/models"
-    AzureFoundry__Models__0: "DeepSeek-V4-Pro"
-    AzureFoundry__Models__1: "DeepSeek-V3-0324"
-    AzureFoundry__Models__2: "DeepSeek-V4-Flash"
-    # MoonshotAI Kimi — newest general Kimi on the Foundry account
-    # (no K3 in the catalog as of 2026-07; K2.7-Code exists for code-heavy use).
-    # Deployment cap 20K TPM = the account's full Kimi-K2.6 quota.
-    AzureFoundry__Models__3: "Kimi-K2.6"
-    # Tier → model map, keyed by the tier NODE ids (Doc/AI/ModelTiers). Open-weight DeepSeek ladder, all on one
-    # Foundry account. This replaces the deprecated ModelTier__Heavy/Standard/Light/Utility keys (Plugins#4882):
-    # coding = Heavy, reasoning = Standard, chat = Light, utility = Utility, same models.
-    AI__Tiers__coding: "DeepSeek-V4-Pro"
-    AI__Tiers__reasoning: "DeepSeek-V3-0324"
-    AI__Tiers__chat: "DeepSeek-V4-Flash"
-    AI__Tiers__utility: "DeepSeek-V4-Flash"
+    # ---- AI model providers and tiers: NOT here (MeshWeaver.Deploy#689) -------------------------
+    # This overlay is shared reference material, so it names NO model, NO model catalogue entry and NO
+    # tier. A sample here is a value: any layering that includes this file hands an instance models
+    # its Foundry account does not deploy (HTTP 404 DeploymentNotFound on the utility tier), a
+    # Provider partition listing models the record never declared, and four AI__Tiers__* keys that a
+    # later Roll's drop guard refuses to remove. An instance's models and tiers are DECLARED on its
+    # Deployment record (`ai.*` → HelmValues renders AzureFoundry__* and AI__Tiers__{tier id}), or,
+    # for a hand-run install, in its own overlay. The shape, for that overlay only:
+    #   AzureFoundry__Endpoint: "https://<foundry-account>.services.ai.azure.com/models"
+    #   AzureFoundry__Models__0: "<a model DEPLOYED on that account>"
+    #   AI__Tiers__chat: "<that model>"        # one key per tier the instance seeds; absent = no seed
+    # The key (AzureFoundry__ApiKey) stays in secrets.memex_portal, sourced from Key Vault.
+    # check-chart-invariants.sh refuses a model or tier key in this file. Guide: Doc/AI/ModelProviderSetup.
     # Per-user Claude Code config root → the RWX /mnt/users share (mounted by the portal deployment).
     # Lets each user connect Claude Code under their own dir; pairs with the PTY login fix.
     ClaudeCode__ConfigDirRoot: "/mnt/users"

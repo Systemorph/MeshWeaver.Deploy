@@ -43,13 +43,30 @@ PROMETHEUS_SERVER = {
     'extraArgs': {'storage.tsdb.retention.size': '6GB'},
     'persistentVolume': {'enabled': True, 'size': '8Gi'},
     'resources': {'requests': {'cpu': '250m', 'memory': '2Gi'}, 'limits': {'memory': '4Gi'}},
+    'nodeSelector': {'agentpool': 'system'},
+    'affinity': {'nodeAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': {
+        'nodeSelectorTerms': [{'matchExpressions': [{
+            'key': 'kubernetes.io/hostname', 'operator': 'NotIn',
+            'values': ['aks-system-84391003-vmss000000']}]}]}}},
 }
+
+
+ALERT = {'alert': 'LokiStoreDiskLow', 'expr': 'free / capacity < 0.15', 'for': '15m',
+         'labels': {'severity': 'warning'}}
+
+
+def rules(*alerts):
+    return {'groups': [{'name': 'g', 'rules': list(alerts)}]}
 
 
 def manifest(loki_config=None, promtail_config=None, omit_loki=False,
              prometheus_args=None, prometheus_size='8Gi', omit_prometheus=False,
-             prometheus_resources=None):
+             prometheus_resources=None, rendered_rules=None,
+             prometheus_placement=None):
     documents = []
+    if rendered_rules is not None:
+        documents.append({'kind': 'ConfigMap', 'metadata': {'name': 'loki-prometheus-server'},
+                          'data': {'alerting_rules.yml': yaml.safe_dump(rendered_rules)}})
     if not omit_loki:
         documents.append({
             'kind': 'Secret', 'metadata': {'name': 'loki'},
@@ -66,6 +83,8 @@ def manifest(loki_config=None, promtail_config=None, omit_loki=False,
         documents.extend([
             {'kind': 'Deployment', 'metadata': {'name': 'loki-prometheus-server'},
              'spec': {'template': {'spec': {
+                 **({k: PROMETHEUS_SERVER[k] for k in ('nodeSelector', 'affinity')}
+                    if prometheus_placement is None else prometheus_placement),
                  'containers': [{'name': 'prometheus-server',
                                  'args': prometheus_args if prometheus_args is not None else [
                                      '--storage.tsdb.path=/data',
@@ -306,6 +325,68 @@ class CheckerVerdictTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('must not exceed', result.stdout)
 
+    # Placement (Memex#1399): Prometheus sat ContainerCreating on a system node with a dead pod network.
+    def test_prometheus_affinity_that_does_not_render_fails(self):
+        result = self.run_checker(self.CLEAN, rendered=manifest(
+            prometheus_placement={'nodeSelector': {'agentpool': 'system'}}))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('rendered Prometheus affinity', result.stdout)
+
+    def test_prometheus_node_selector_that_does_not_render_fails(self):
+        result = self.run_checker(self.CLEAN, rendered=manifest(
+            prometheus_placement={'affinity': PROMETHEUS_SERVER['affinity']}))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('rendered Prometheus nodeSelector', result.stdout)
+
+    def test_prometheus_off_the_system_pool_fails(self):
+        values = json.loads(json.dumps(self.CLEAN))
+        values['prometheus']['server']['nodeSelector'] = {'workload': 'silos'}
+        result = self.run_checker(values, rendered=manifest(prometheus_placement={
+            'nodeSelector': {'workload': 'silos'}, 'affinity': PROMETHEUS_SERVER['affinity']}))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('must keep `agentpool: system`', result.stdout)
+
+    # The alert half (Deploy #675): a declared rule that does not render is watching nothing.
+    def with_rules(self, *alerts):
+        values = json.loads(json.dumps(self.CLEAN))
+        values['prometheus']['serverFiles'] = {'alerting_rules.yml': rules(*alerts)}
+        return values
+
+    def test_declared_alert_that_renders_passes(self):
+        """POSITIVE CONTROL for the alert check."""
+        result = self.run_checker(self.with_rules(ALERT), rendered=manifest(rendered_rules=rules(ALERT)))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('every declared alert renders as declared', result.stdout)
+
+    def test_declared_alert_absent_from_render_fails(self):
+        result = self.run_checker(self.with_rules(ALERT), rendered=manifest(rendered_rules=rules()))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('`LokiStoreDiskLow` is declared but absent', result.stdout)
+
+    def test_no_rule_file_in_render_fails(self):
+        result = self.run_checker(self.with_rules(ALERT))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('none of them is verified armed', result.stdout)
+
+    def test_altered_alert_expression_fails(self):
+        altered = dict(ALERT, expr='free / capacity < 0.5')
+        result = self.run_checker(self.with_rules(ALERT), rendered=manifest(rendered_rules=rules(altered)))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('`expr` renders differently', result.stdout)
+
+    def test_altered_alert_severity_fails(self):
+        altered = dict(ALERT, labels={'severity': 'info'})
+        result = self.run_checker(self.with_rules(ALERT), rendered=manifest(rendered_rules=rules(altered)))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('severity renders differently', result.stdout)
+
+    def test_duplicated_alert_name_fails(self):
+        """Two copies of one alert must not collapse last-wins into a pass."""
+        diverged = dict(ALERT, expr='free / capacity < 0.5')
+        result = self.run_checker(self.with_rules(ALERT, diverged),
+                                  rendered=manifest(rendered_rules=rules(ALERT, diverged)))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('appears more than once in the declared rule file', result.stdout)
 
 if __name__ == '__main__':
     unittest.main()

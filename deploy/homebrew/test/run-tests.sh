@@ -1662,6 +1662,13 @@ OUT="$(mp_env "$CLI" backlease accept tokens --off </dev/null 2>&1)"; RC=$?
   && ok "accept tokens --off withdraws tokens only; jobs, the ceilings and the enrolment stand" || bad "accept --off" "rc=$RC $OUT $(cat "$BLF")"
 mp_env "$CLI" backlease accept tokens --from '*.meshweaver.cloud' --models qwen3.8:27b-mlx --residency CH </dev/null >/dev/null 2>&1
 has 'Hosting__BackLease__Accept__Tokens__Enabled: "true"' && ok "accept tokens --from … switches tokens back on" || bad "accept tokens on" "$(cat "$BLF")"
+# the bootstrap's convergence (fleet-bootstrap.sh, MeshWeaver.Deploy#664) passes EVERY declared list, empty ones as `--x=`: an
+# empty value CLEARS that list (a profile that dropped a narrowing), the others stand as given
+mp_env "$CLI" backlease accept jobs --from=control.net.meshweaver.cloud --channels=mac --repos=Systemorph/MeshWeaver.Plugins </dev/null >/dev/null 2>&1
+OUT="$(mp_env "$CLI" backlease accept jobs --from=control.net.meshweaver.cloud --channels= --repos= </dev/null 2>&1)"; RC=$?
+[ "$RC" = 0 ] && has 'Hosting__BackLease__Accept__Jobs__Enabled: "true"' && has 'Hosting__BackLease__Accept__Jobs__From__0: "control.net.meshweaver.cloud"' \
+  && ! has 'Accept__Jobs__Channels__0' && ! has 'Accept__Jobs__Repos__0' && has 'Hosting__BackLease__Accept__Tokens__Enabled: "true"' \
+  && ok "accept jobs --channels= --repos= clears those narrowings (the bootstrap's converge form); jobs stay on, tokens untouched" || bad "empty list clears" "rc=$RC $OUT $(cat "$BLF")"
 # refusals: a bad pattern, tokens without models, a headless accept with nothing to say
 OUT="$(mp_env "$CLI" backlease accept jobs --from 'not a host!' </dev/null 2>&1)" && bad "a bad pattern accepted" "$OUT" \
   || case "$OUT" in *"is not an instance pattern"*) ok "a malformed instance pattern is refused, never widened" ;; *) bad "bad pattern message" "$OUT" ;; esac
@@ -2021,6 +2028,24 @@ awk '/^setup_ollama\(\) \{/,/^}$/' "$CLI" | grep -q 'install_ollama_agent' && ! 
 grep -q '<key>OLLAMA_HOST</key><string>${1:-127.0.0.1}:11434</string>' "$CLI" && grep -q '<key>KeepAlive</key><true/>' "$CLI" \
   && grep -q 'install_ollama_agent 127.0.0.1' <<<"$(awk '/^setup_ollama\(\) \{/,/^}$/' "$CLI")" \
   && ok "the Ollama agent binds the Mac's LOOPBACK by default (unauthenticated: never LAN-wide by default) and is kept alive" || bad "ollama agent plist" "bind or KeepAlive"
+# The agent names a STABLE ollama: never the per-process tool selection ($TMPDIR/memex-tools.*), which the CLI's exit
+# removes — a fleet Mac's agent pointed there and answered EX_CONFIG after every restart (control triage, 2026-12-06).
+OS="$(mktemp -d)"; mkdir -p "$OS/brew/bin" "$OS/home/Library/LaunchAgents" "$OS/home/.memex-local" "$OS/tmp"
+printf '#!/bin/bash\n[ "$1" = --version ] && { echo "ollama version is 0.40.21"; exit 0; }\nexit 0\n' > "$OS/brew/bin/ollama"; chmod +x "$OS/brew/bin/ollama"
+OUT="$(env PATH="$OS/brew/bin:/usr/bin:/bin" HOME="$OS/home" TMPDIR="$OS/tmp" MEMEX_LOCAL_HOME="$OS/home/.memex-local" MEMEX_LOCAL_LIB=1 \
+  bash -c '. "$1"; tools_activate; la_load() { :; }; echo "cmdv=$(command -v ollama)"; install_ollama_agent 127.0.0.1; ollama_agent_program_stale && echo STALE || echo FRESH' _ "$CLI" 2>&1)"
+PROG="$(python3 -I -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["ProgramArguments"][0])' "$OS/home/Library/LaunchAgents/com.memex.local.ollama.plist" 2>/dev/null)"
+case "$OUT" in *"cmdv=$OS/tmp/memex-tools."*) ;; *) bad "the test's PATH resolves ollama through the tool selection first (else it proves nothing)" "$OUT" ;; esac
+[ "$PROG" = "$OS/brew/bin/ollama" ] && case "$OUT" in *FRESH*) true ;; *) false ;; esac \
+  && ok "the Ollama agent names the stable binary (Homebrew's bin/ link), never the temporary tool selection" || bad "ollama agent binary" "prog=$PROG out=$OUT"
+# an agent already written onto a temporary path is detected — and setup_ollama rewrites it even while Ollama serves
+sed "s|<string>$OS/brew/bin/ollama</string>|<string>$OS/tmp/memex-tools.Gone12/ollama</string>|" "$OS/home/Library/LaunchAgents/com.memex.local.ollama.plist" > "$OS/p" && mv "$OS/p" "$OS/home/Library/LaunchAgents/com.memex.local.ollama.plist"
+OUT="$(env PATH="$OS/brew/bin:/usr/bin:/bin" HOME="$OS/home" TMPDIR="$OS/tmp" MEMEX_LOCAL_HOME="$OS/home/.memex-local" MEMEX_LOCAL_LIB=1 \
+  bash -c '. "$1"; ollama_agent_program_stale && echo STALE || echo FRESH' _ "$CLI" 2>&1)"
+case "$OUT" in *STALE*) ok "an agent naming a temporary or missing binary reads as stale" ;; *) bad "stale agent detection" "$OUT" ;; esac
+grep -q 'ollama_agent_program_stale; }; then' <<<"$(awk '/^setup_ollama\(\) \{/,/^}$/' "$CLI")" \
+  && ok "setup_ollama (up AND update) rewrites a stale agent while Ollama still serves, so the next restart comes back" || bad "setup_ollama heals stale agent" ""
+rm -rf "$OS"
 # ollama_vm_reach: proven from inside the VM; LAN-wide only as a loud fallback, refusable.
 OV="$(mktemp -d)"; mkdir -p "$OV/stubs" "$OV/home/Library/LaunchAgents" "$OV/home/.memex-local"
 cat > "$OV/stubs/colima" <<STUB
@@ -2198,6 +2223,11 @@ env PATH="$LA/stubs:$STUBS:$PATH" HOME="$LA/home" MEMEX_LOCAL_HOME="$LA/home/.me
 pkill -f "$LA/home/.memex-local/port-forward.sh" 2>/dev/null; sleep 1
 ! grep -nE 'launchctl (bootstrap|bootout) "gui/\$\(id -u\)"' "$CLI" >/dev/null && ok "memex-local loads no agent straight into gui/<uid> any more (every site goes through la_load/la_unload)" \
   || bad "a gui-only launchctl site is left" "$(grep -nE 'launchctl (bootstrap|bootout) "gui/\$\(id -u\)"' "$CLI")"
+AR="$(awk '/^cmd_autoroll\(\) \{/,/^}$/' "$CLI")"
+grep -q 'if ! la_load "$AUTOROLL_PLIST"; then' <<<"$AR" && grep -A3 'if ! la_load "$AUTOROLL_PLIST"; then' <<<"$AR" | grep -q 'return 1' && grep -q 'la_unload "$AUTOROLL_PLIST"' <<<"$AR" && grep -q 'la_loaded "$AUTOROLL_LABEL"' <<<"$AR" \
+  && ! grep -qE 'launchctl (load|unload|list)' <<<"$(grep -v '^ *#' <<<"$AR")" \
+  && ok "auto-roll loads, unloads and reads its agent through the launchd rule (never a gui-only 'launchctl load', which aborts with nobody at the console), and FAILS when the agent is not loaded" \
+  || bad "auto-roll still uses launchctl load/unload/list" "$(grep -nE 'launchctl (load|unload|list)' <<<"$AR")"
 rm -rf "$LA"
 
 echo "── auto-update: a Homebrew install follows the tap by default ────"
@@ -3065,13 +3095,13 @@ case "$a" in
   *" get pods -A "*) printf '{"items":[{"status":{"phase":"Running"},"spec":{"containers":[{"resources":{"requests":{"cpu":"%s","memory":"%s"}}}]}}]}' "${FAKE_REQ_CPU:-300m}" "${FAKE_REQ_MEM:-240Mi}" ;;
   *" -n memex get configmap memex-portal-config "*) printf '{"data":{"Authentication__Microsoft__ClientId":"00000000-client","Authentication__Microsoft__TenantId":"00000000-tenant","Hosting__Deployment":"mac-1","Hosting__BackLease__Enabled":"true","Embedding__Provider":"OpenAICompatible","Embedding__Endpoint":"http://ollama.memex.svc.cluster.local:11434/v1","Embedding__Model":"bge-m3","OpenAICompatible__DataResidency":"CH"}}' ;;
   *" -n memex get secret memex-portal-secrets "*) printf '{"data":{"Authentication__Microsoft__ClientSecret":"%s"}}' "$(printf 'sign-in-secret-value-0123' | base64)" ;;
-  *" -n memex get deployment memex-portal-deployment "*) printf '{"spec":{"template":{"spec":{"containers":[{"name":"memex-portal","image":"ghcr.io/systemorph/memex-portal-ai:latest"}]}}}}' ;;
+  *" -n memex get deployment memex-portal-deployment "*) [ -n "${FAKE_FIRST_UNREADABLE:-}" ] && exit 1; printf '{"spec":{"template":{"spec":{"containers":[{"name":"memex-portal","image":"%s"}]}}}}' "${FAKE_FIRST_IMAGE:-ghcr.io/systemorph/memex-portal-ai:latest}" ;;
   *" -n memex-proof get jobs "*) printf '{"items":[{"metadata":{"name":"memex-migration-1","creationTimestamp":"2026-11-08T00:00:00Z"}},{"metadata":{"name":"memex-migration-2","creationTimestamp":"2026-11-09T00:00:00Z"}}]}' ;;
   *" -n memex-proof get job memex-migration-2 "*) if [ -n "${FAKE_MIG_FAIL:-}" ]; then printf '{"status":{"failed":7,"conditions":[{"type":"Failed","status":"True"}]}}'; else printf '{"status":{"succeeded":1,"conditions":[{"type":"Complete","status":"True"}]}}'; fi ;;
   *" -n memex get jobs "*) printf '{"items":[{"metadata":{"creationTimestamp":"2026-11-08T00:00:00Z"},"spec":{"template":{"spec":{"containers":[{"image":"ghcr.io/systemorph/memex-migration:latest"}]}}}}]}' ;;
   *" get namespace "*) [ -e "$IX_LOG/ns-exists" ] && printf '{}' || exit 1 ;;
   *" create namespace "*) printf 'apiVersion: v1\nkind: Namespace\n' ;;
-  *" get deployment memex-portal-deployment "*) printf '{"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"memex-portal","image":"ghcr.io/systemorph/memex-portal-ai:latest"}]}}},"status":{"readyReplicas":1}}' ;;
+  *" get deployment memex-portal-deployment "*) printf '{"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"memex-portal","image":"%s"}]}}},"status":{"readyReplicas":1}}' "${FAKE_INST_IMAGE:-ghcr.io/systemorph/memex-portal-ai:latest}" ;;
   *" get --raw "*) printf 'Healthy\ntiming: 3ms\n' ;;
   *" exec "*) printf 'mac-1-proof\n' ;;
   *" get pods "*) printf '{"items":[]}' ;;
@@ -3234,6 +3264,30 @@ OUT="$(ix "$CLI" instances follow-images 2>&1)"; RC=$?
 W="$(grep -n 'get job memex-migration-2' "$IX/kubectl.log" | head -1 | cut -d: -f1)"; RR="$(grep -n 'rollout restart' "$IX/kubectl.log" | head -1 | cut -d: -f1)"
 [ "$RC" = 0 ] && [ -n "$W" ] && [ -n "$RR" ] && [ "$W" -lt "$RR" ] && ok "instances follow-images: the running instance is migrated, then restarted" || bad "follow-images" "rc=$RC $OUT $(cat "$IX/kubectl.log")"
 grep -q 'instances_exec follow-images' "$CLI" && ok "memex-local update hands every further instance to follow-images after it moved the images" || bad "update → follow-images" ""
+# follow-first: the first instance moved on by itself (its in-pod self-update onto an explicit tag) — the executor files an
+# ordinary update for every running instance that still runs another image (control triage 2026-12-06: one instance sat
+# on a stale :latest under IfNotPresent while the first ran 4.0.15031, and every package was refused for its floor).
+rm -f "$IXB"/jobs/*.json
+OUT="$(ix "$CLI" instances follow-first 2>&1)"
+case "$OUT" in *"every running instance runs the first instance's image"*) [ -z "$(ls "$IXB/jobs" 2>/dev/null)" ] && ok "follow-first: the same image as the first instance → nothing is filed" || bad "follow same image filed" "$(ls "$IXB/jobs")" ;; *) bad "follow same image" "$OUT" ;; esac
+OUT="$(ix FAKE_FIRST_IMAGE=ghcr.io/systemorph/memex-portal-ai:4.0.15031 "$CLI" instances follow-first 2>&1)"
+FJ=""; for f in "$IXB"/jobs/local-instance-proof-follow-*.json; do [ -f "$f" ] && { FJ="$(basename "$f")"; break; }; done
+[ -n "$FJ" ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d["operation"]=="update" and d["name"]=="proof" and d["requestedBy"]=="memex-local" and d["schema"]==1 and d["jobId"]+".json"==sys.argv[2] else 1)' "$IXB/jobs/$FJ" "$FJ" \
+  && ok "follow-first: an instance on another image than the first's gets an ordinary update job filed (requestedBy memex-local)" || bad "follow job filed" "$OUT $(ls "$IXB/jobs")"
+ix FAKE_FIRST_IMAGE=ghcr.io/systemorph/memex-portal-ai:4.0.15031 "$CLI" instances follow-first >/dev/null 2>&1
+FN=0; for f in "$IXB"/jobs/local-instance-proof-follow-*.json; do [ -f "$f" ] && FN=$((FN + 1)); done; [ "$FN" = 1 ] && ok "…and none is filed twice while one is waiting" || bad "follow job duplicated" "$(ls "$IXB/jobs")"
+: > "$IX/helm.log"; ix FAKE_FIRST_IMAGE=ghcr.io/systemorph/memex-portal-ai:4.0.15031 "$CLI" instances agent run-once >"$IX/agent.out" 2>&1
+case "$(res "${FJ%.json}")" in "Succeeded|"*) python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); sys.exit(0 if v["portal"]["image"].endswith(":4.0.15031") else 1)' "$ST/values.json" \
+  && ok "the executor runs it like any update: the instance is re-rendered onto the first instance's explicit image, migrated, restarted" || bad "follow update image" "$(cat "$ST/values.json")" ;;
+  *) bad "follow update ran" "$(res "${FJ%.json}") $(cat "$IX/agent.out")" ;; esac
+rm -f "$IXB"/jobs/*.json
+OUT="$(ix FAKE_FIRST_UNREADABLE=1 "$CLI" instances follow-first 2>&1)"
+[ -z "$(ls "$IXB/jobs" 2>/dev/null)" ] && ok "follow-first: the first instance's image unreadable → nothing is filed (never a guess onto a fallback tag)" || bad "follow unreadable filed" "$(ls "$IXB/jobs")"
+python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["stopped"]=True; json.dump(d,open(p,"w"))' "$ST/spec.json"
+ix FAKE_FIRST_IMAGE=ghcr.io/systemorph/memex-portal-ai:4.0.16000 "$CLI" instances follow-first >/dev/null 2>&1
+[ -z "$(ls "$IXB/jobs" 2>/dev/null)" ] && ok "a stopped instance gets no follow job (it follows at its start)" || bad "follow stopped filed" "$(ls "$IXB/jobs")"
+python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["stopped"]=False; json.dump(d,open(p,"w"))' "$ST/spec.json"
+grep -q 'follow_first()' <<<"$(awk '/^def agent\(once\):/,/^def exec_job/' "$HERE/../share/instances.py")" && ok "the executor's loop runs follow-first while idle (every MEMEX_INSTANCES_FOLLOW_S)" || bad "agent loop follow" ""
 touch "$IX/ns-exists"
 job local-instance-proof2-create-a "$(J local-instance-proof2-create-a create proof ",\"spec\":$SPEC")"; runonce
 case "$(res local-instance-proof2-create-a)" in "Refused|"*"already exists"*) ok "creating a name that exists is Refused" ;; *) bad "duplicate create" "$(res local-instance-proof2-create-a)" ;; esac
@@ -4290,7 +4344,7 @@ echo "── a join whose build step failed KEEPS the build items; 'buildhost at
 OUT="$(fja FA_RC=1)"
 K="$JH/home/enrol/buildhost"
 [ "$(cat "$K/worker" 2>/dev/null)" = w ] && [ "$(cat "$K/pull")" = p ] && [ "$(cat "$K/api")" = https://ops.example.test/api/builds ] && [ "$(cat "$K/pull-user")" = u ] \
-  && [ "$(stat -f%Lp "$K/worker" 2>/dev/null || stat -c%a "$K/worker")" = 600 ] && [ "$(stat -f%Lp "$K" 2>/dev/null || stat -c%a "$K")" = 700 ] \
+  && [ "$(stat -c%a "$K/worker" 2>/dev/null || stat -f%Lp "$K/worker")" = 600 ] && [ "$(stat -c%a "$K" 2>/dev/null || stat -f%Lp "$K")" = 700 ] \
   && grep -q "memex-local buildhost attach" <<<"$OUT" \
   && ok "a FAILED attach keeps the worker/pull tokens and the facts (0600 in a 0700 dir) and names 'buildhost attach'" || bad "attach keep on failure" "$(ls -la "$K" 2>&1) $OUT"
 OUT="$(env MEMEX_LOCAL_LIB=1 MEMEX_LOCAL_HOME="$JH/home" MEMEX_FIRST_ATTACH="$JH/fa.sh" bash -c '. "$0"; ACC_JOBS_ENABLED=true; ACC_TOK_ENABLED=false; buildhost_attach' "$CLI" 2>&1)"
@@ -4952,6 +5006,14 @@ for fn in cmd_up cmd_update; do
 done
 grep -q 'tailnet_dns_report' <<<"$(fn_body cmd_doctor)" && ok "memex-local doctor reports the tailnet forward" || bad "doctor wiring" ""
 rm -rf "$TD"
+
+echo "── a file MODE is read GNU-first everywhere: stat -c%a || stat -f%Lp (MeshWeaver.Deploy#656, #657) ──"
+# GNU `stat -f` is FILESYSTEM status: `stat -f '%Lp' F` prints it for F and fails on the operand '%Lp', and the `||`
+# fallback's '600' lands BEHIND that text — the mode compare reads garbage on Linux. BSD stat refuses `-c`, so the
+# GNU-first order is right on both. The pattern is assembled so this check never matches itself.
+bsd_first="stat -f[ ]*['\"]?%Lp['\"]?[^|]*[|][|][ ]*stat -c"
+hits="$(grep -rnE "$bsd_first" "$HERE/../.." --include='*.sh' --include='memex-local' --include='*.bash' 2>/dev/null || true)"
+[ -z "$hits" ] && ok "no shipped script or test reads a file mode BSD-first" || bad "BSD-first stat mode read" "$hits"
 
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"

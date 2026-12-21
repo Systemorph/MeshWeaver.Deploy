@@ -37,6 +37,17 @@ at boot, so the bootstrap (root) bootstraps every copy not loaded into `user/<ui
 console and the job already runs in `gui/<uid>`, boots its Background twin out. A copy that is a symlink or not owned by
 the owner is refused. Reading `launchd`: `ok <n> of <m> …` / `failed <labels>`.
 
+**At boot, and the auto-update tick, with nobody logged in** (1.17.0). The hourly run alone left a restarted Mac without
+its port-forward, heartbeat sampler, instance executor and local model for up to an hour. Every run now installs a root
+LaunchDaemon `com.meshweaver.fleet.agents-at-boot` (RunAtLoad, no interval) that runs the root-owned copy
+`/Library/MeshWeaver/bin/fleet-bootstrap.sh load-agents` once at each boot: the owner's Background agents and nothing
+else. And for a JOINED Mac whose owner has not said `memex-local autoupdate off`, the run writes the memex-local
+auto-update tick as the system LaunchDaemon `com.memex.local.autoupdate` running **as the owner** (the same job
+`sudo memex-local autoupdate on --system` writes — so `status` and `off --system` read and remove it), removes the gui
+agent (one ticking copy) and loads it. An existing daemon of the owner is kept as it is and only loaded; one of another
+account is left alone and fails the step. Root writes both plists itself: nothing of the user-owned Homebrew tree runs as
+root. Readings `agents-at-boot` and `autoupdate`: `ok` / `off` / `skipped` / `differs` / `failed`.
+
 **Moving the fleet to a new control URL = change `ControlUrl` in the Intune spec** (1.15.0). A join writes control's
 URL once, and until 1.15.0 the profile's `ControlUrl` was read only to START one, so a joined Mac never followed a moved
 control instance. Now every run of a joined Mac compares the profile's `ControlUrl` origin with the one the Mac reports
@@ -246,7 +257,9 @@ endpoint carries none of these routes), read against the Microsoft Graph beta re
 | `assign.devicesOf` (declared group keys; their `devices[].serial`) | `GET …/importedAppleDeviceIdentities`, `POST …/enrollmentProfiles/{id}/updateDeviceProfileAssignment` `{"deviceIds": [serials]}` | per serial: `OK` (with its `enrollmentState` and `isSupervised`), `DRIFT` (no or another profile), `PENDING` (ABM has not assigned the serial to this MDM server) | ONE call for every drifting serial |
 
 **A missing token is never red.** Until the owner has exchanged the token, every enrollment-program line is `AWAITING`
-(counted as pending, exit 0) and nothing else in the spec changes its verdict. A credential that cannot READ the
+(counted as pending, exit 0) and nothing else in the spec changes its verdict. The token line names every token Intune
+DOES hold (a token's name is not a secret), and calls out one whose name differs from the declared one only in dashes or
+whitespace (an em dash typed as a hyphen): the match stays exact — rename one side — but the mismatch is never silent (#670). A credential that cannot READ the
 enrollment program is different and IS red (`ERROR … needs DeviceManagementServiceConfig.Read.All`): a check that read
 nothing never reads as one that found nothing. Validation refuses a setting that is not a `depMacOSEnrollmentProfile`
 property, a non-boolean boolean, `isDefault` in `settings` (declare `default`), more than one default, and

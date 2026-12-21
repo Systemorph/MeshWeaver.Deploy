@@ -184,6 +184,77 @@ def verify_prometheus_memory(documents, values):
     return findings
 
 
+def verify_prometheus_placement(documents, values):
+    """The rendered prometheus-server pod must be PLACED as declared: its nodeSelector and affinity.
+
+    A placement that does not reach the pod spec (a mis-nested key, a chart that drops it) leaves
+    Prometheus on whichever node the scheduler scores best — on 2026-12-19 that was a system node
+    whose pod network was dead, and Prometheus sat ContainerCreating for days.
+    """
+    deployments = [d for d in documents if d.get('kind') == 'Deployment'
+                   and d.get('metadata', {}).get('name') == 'loki-prometheus-server']
+    if len(deployments) != 1:
+        return []  # verify_prometheus_storage already reports the missing workload
+    pod = deployments[0].get('spec', {}).get('template', {}).get('spec', {})
+    declared = values.get('prometheus', {}).get('server', {})
+    findings = []
+    for key in ('nodeSelector', 'affinity'):
+        want = declared.get(key) or {}
+        got = pod.get(key) or {}
+        if want != got:
+            findings.append(f'rendered Prometheus {key} {got!r} does not match the declared '
+                            f'prometheus.server.{key} {want!r}')
+    if (declared.get('nodeSelector') or {}).get('agentpool') != 'system':
+        findings.append('prometheus.server.nodeSelector must keep `agentpool: system` — observability '
+                        'stays off the portal pool it observes')
+    return findings
+
+
+def verify_alert_rules(documents, values):
+    """Every alert the values declare must arrive in the rendered Prometheus rule file, unaltered.
+
+    `prometheus.serverFiles` is merged by the prometheus subchart, so an alert that is mis-nested,
+    dropped by a chart bump or overridden reads as declared while watching nothing — the shape of
+    2026-09-01, when the live Prometheus answered `rule groups: 0` for rules merged a week earlier.
+    Compared by alert name: expr, for and severity must render exactly as declared.
+    """
+    declared_file = (values.get('prometheus', {}).get('serverFiles', {}) or {}).get('alerting_rules.yml')
+    if not declared_file:
+        return []
+    def by_name(rule_file, side):
+        """Alerts keyed by name; a name that appears twice is a finding, never last-wins."""
+        found, dupes = {}, []
+        for group in (rule_file or {}).get('groups', []) or []:
+            for rule in group.get('rules', []) or []:
+                if 'alert' in rule:
+                    if rule['alert'] in found:
+                        dupes.append(f'alert `{rule["alert"]}` appears more than once in the {side} rule file')
+                    found[rule['alert']] = rule
+        return found, dupes
+
+    declared, findings = by_name(declared_file, 'declared')
+    if not declared:
+        return ['prometheus.serverFiles.alerting_rules.yml declares no alert at all']
+    maps = [d for d in documents if d.get('kind') == 'ConfigMap'
+            and d.get('metadata', {}).get('name') == 'loki-prometheus-server']
+    if len(maps) != 1 or 'alerting_rules.yml' not in (maps[0].get('data') or {}):
+        return findings + [f'{len(declared)} alert(s) are declared, but the render holds {len(maps)} '
+                           f'ConfigMap/loki-prometheus-server (expected exactly one carrying '
+                           f'`alerting_rules.yml`) — none of them is verified armed']
+    rendered, dupes = by_name(yaml.safe_load(maps[0]['data']['alerting_rules.yml']), 'rendered')
+    findings += dupes
+    for name, rule in sorted(declared.items()):
+        if name not in rendered:
+            findings.append(f'alert `{name}` is declared but absent from the rendered rule file')
+            continue
+        for key in ('expr', 'for'):
+            if str(rendered[name].get(key, '')).strip() != str(rule.get(key, '')).strip():
+                findings.append(f'alert `{name}`: `{key}` renders differently from what is declared')
+        if (rendered[name].get('labels') or {}).get('severity') != (rule.get('labels') or {}).get('severity'):
+            findings.append(f'alert `{name}`: severity renders differently from what is declared')
+    return findings
+
+
 def leaves(node, prefix=()):
     """Every scalar leaf under a mapping, as (path tuple, value)."""
     if isinstance(node, dict):
@@ -361,6 +432,8 @@ def main():
 
     findings += verify_prometheus_storage(documents, effective_values)
     findings += verify_prometheus_memory(documents, effective_values)
+    findings += verify_prometheus_placement(documents, effective_values)
+    findings += verify_alert_rules(documents, effective_values)
 
     # The binary half. Unconditional: it does not ask whether anyone set `loki.config`, because the
     # defaults the chart supplies are just as capable of being invalid as anything we add.
@@ -388,8 +461,8 @@ def main():
           f"{', '.join(sorted(rendered))}, and the rendered Loki configuration is accepted by the "
           f"Loki binary itself (the check that carries {', '.join(verbatim)}, whose chart merges "
           f"`config` through verbatim). Prometheus retention matches its declared CLI settings "
-          f"and uses at most 80% of its rendered PVC capacity; its memory request and limit render "
-          f"as declared.")
+          f"and uses at most 80% of its rendered PVC capacity; every declared alert renders as "
+          f"declared; its memory request and limit and its placement render as declared.")
     return 0
 
 
