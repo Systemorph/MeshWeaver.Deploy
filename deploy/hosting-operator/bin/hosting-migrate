@@ -196,21 +196,25 @@ fi
 # memex-migration image any more. --image is already proven a memex-migration reference above, so
 # moving the chart's named migration containers onto it runs the migration and nothing else; it is
 # what puts such a release back on its feet, where refusing left only a hand-run helm upgrade.
-body="$(printf '%s' "$rendered" | jq -c --arg name "$job" --arg img "$image" --argjson place "$portal_placement" '
+# The DECISION, made once: the Job declares none of the three (an explicit empty value counts as none, for
+# all three alike) and the portal declares at least one. It is logged from this value, never inferred later.
+inherit="$(printf '%s' "$rendered" | jq --argjson place "$portal_placement" '
+  (.spec.template.spec | ((.nodeSelector // {}) == {} and (.affinity // {}) == {} and (.tolerations // []) == []))
+  and $place != {}')"
+body="$(printf '%s' "$rendered" | jq -c --arg name "$job" --arg img "$image" --argjson place "$portal_placement" --argjson inherit "$inherit" '
   def migration_container: (.image // "" | test("/memex-migration:"))
     or (.name // "" | test("^memex-migration(-rehearsal)?$"));
   def retarget: if migration_container then .image = $img else . end;
   .metadata = { name: $name, labels: (.metadata.labels // {}) }
-  | (if ((.spec.template.spec | (.nodeSelector // {}) == {} and .affinity == null and (.tolerations // []) == [])
-         and $place != {}) then .spec.template.spec += $place else . end)
+  | (if $inherit then .spec.template.spec += $place else . end)
   | .spec.template.spec.containers |= map(retarget)
   | if .spec.template.spec.initContainers then .spec.template.spec.initContainers |= map(retarget) else . end
   | del(.status)')"
 moved="$(printf '%s' "$body" | jq --arg img "$image" '[.spec.template.spec.containers[]?, .spec.template.spec.initContainers[]? | select(.image == $img)] | length')"
 [ "${moved:-0}" -ge 1 ] \
   || hosting::die "release ${release}'s migration Job runs no memex-migration image — nothing to retarget, refusing to run something else as the migration"
-if [ "$(printf '%s' "$rendered" | jq -c '.spec.template.spec | [.nodeSelector, .affinity, .tolerations]')" != "$(printf '%s' "$body" | jq -c '.spec.template.spec | [.nodeSelector, .affinity, .tolerations]')" ]; then
-  hosting::log "placement the release's Job declares none — it runs on the portal Deployment's: $(printf '%s' "$body" | jq -c '.spec.template.spec | {nodeSelector, affinity, tolerations} | with_entries(select(.value != null))')"
+if [ "$inherit" = "true" ]; then
+  hosting::log "placement the release's Job declares none — it runs on the portal Deployment's: ${portal_placement}"
 fi
 budget="$(printf '%s' "$body" | jq -r '.spec.activeDeadlineSeconds // 660')"
 hosting::log "budget    ${budget}s (the Job's activeDeadlineSeconds) + ${grace}s to schedule and pull"

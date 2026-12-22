@@ -4289,6 +4289,19 @@ else
   bad "a Job's own placement wins" "rc=${_mg_rc} out: ${_mg_out} job: $(cat "$_mg_c" 2>/dev/null)"
 fi
 rm -rf "$_mg_dir"
+# an explicit EMPTY affinity counts as none, the same as an empty nodeSelector or tolerations list
+_mg_new; echo succeeded > "$_mg_dir/outcome"
+jq --argjson p "$_mg_portal" '.items += [$p] | (.items[] | select(.kind=="Job") | .spec.template.spec.affinity) = {}' \
+  "$MG_FIXTURES/rendered.json" > "$_mg_dir/rendered.json"
+_mg_out="$(_mg_run env)"; _mg_rc=$?
+_mg_c="$_mg_dir/created.json"
+if [ "$_mg_rc" -eq 0 ] && [ "$(jq -c '.spec.template.spec.nodeSelector' "$_mg_c")" = '{"workload":"silos"}' ] \
+   && grep_in "$_mg_out" -q "placement the release's Job declares none"; then
+  ok "an explicit empty affinity counts as no placement — the Job still inherits the portal's"
+else
+  bad "an empty affinity is no placement" "rc=${_mg_rc} out: ${_mg_out} job: $(cat "$_mg_c" 2>/dev/null)"
+fi
+rm -rf "$_mg_dir"
 # and with no portal Deployment in the release, the Job is created exactly as before (no placement keys)
 _mg_new; echo succeeded > "$_mg_dir/outcome"
 _mg_out="$(_mg_run env)"; _mg_rc=$?
