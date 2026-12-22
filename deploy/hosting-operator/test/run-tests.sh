@@ -5094,7 +5094,7 @@ refuses "a portal served only through a hostless Ingress rule is refused, not ca
 _au_new
 jq '.items += [{metadata: {name: "catch-all"}, spec: {rules: [{host: "", http: {paths: [{path: "/", backend: {service: {name: "memex-portal-service"}}}]}}]}}]' \
   "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
-refuses "a hostless portal rule beside a named portal host is refused, naming the Ingress" "Ingress catch-all in" \
+refuses "a hostless portal rule beside a named portal host is refused, naming the Ingress" "with no host: catch-all" \
   env PATH="$AU_STUBS:$PATH" HOSTING_AKS_FIXTURE="$_au_fix" HOSTING_AKS_STATE="$_au_state" HOSTING_UPGRADE_STATE="$_au_state" \
   hosting-aks-upgrade gate --strict --resource-group memex-aks-rg --cluster example-aks
 # negative control: a hostless rule routing to ANOTHER backend is not the portal's and does not refuse the gate

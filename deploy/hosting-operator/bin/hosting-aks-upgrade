@@ -269,10 +269,10 @@ portals_json() {
         | select((.metadata.annotations // {}) | keys | map(test("/(permanent|temporal)-redirect$")) | any | not)
         | .metadata.name as $n | .spec.rules[]?
         | select([.http.paths[]?.backend.service.name] | index("memex-portal-service"))
-        | select((.host // "") == "") | $n] | unique | join(" ")')" \
+        | select((.host // "") == "") | $n] | unique | join(", ")')" \
       || hosting::die "could not read which Ingress rules in ${ns} route to the portal without a host"
     if [ -n "$hostless" ]; then
-      hosting::die "Ingress ${hostless} in ${ns} routes to memex-portal-service through a rule with no host — that portal's /health cannot be probed by name, so nothing is called healthy"
+      hosting::die "Ingress(es) in ${ns} routing to memex-portal-service through a rule with no host: ${hostless} — that portal's /health cannot be probed by name, so nothing is called healthy"
     fi
     health="[]"
     for h in $hosts; do

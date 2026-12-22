@@ -298,12 +298,42 @@ _DURATION = r"<?\s*\d[\d.]*\s*(?:ms|s|m|h)(?:\s+\d[\d.]*\s*(?:ms|s|m|h))*"
 # wrote the line: vstest's console logger prefixes every result with exactly TWO spaces (its fixed result prefix), a
 # Microsoft.Extensions.Logging console message line is indented by six and a plain Console line by none. So the bare
 # form must start with exactly two spaces, and its arguments must be ONE balanced, quote-aware group ending the line
-# (`Case(x: "a (b")` is one group; `Foo(a) and Bar(b)` is not). A two-space log line shaped like a qualified call
+# (`Case(x: "a (b")` is one group, nested calls to ANY depth too; `Foo(a) and Bar(b)` is not — Python's `re` cannot
+# recurse, so the regex only reads the quoted tail and `_balanced_args` checks the nesting). A two-space log line shaped like a qualified call
 # stays indistinguishable from a result — the bracketed form, which carries a duration, has no such residue.
-_BARE_ARGS = r"""\((?:[^()"']|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()"']|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')*\))*\)"""
+_BARE_QUOTED = r"""(?:[^"'\\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
+_BARE_ARGS = r"\(" + _BARE_QUOTED + r"*\)"   # quote-aware; that the parentheses BALANCE is _balanced_args' job
 VSTEST = re.compile(r"^(?:\s*(?P<o>Passed|Failed|Skipped)\s+(?!(?:to|while)\s)(?P<test>[^\s\[].*?)\s*\[(?P<d>"
                     + _DURATION + r")\]|  (?P<ob>Passed|Failed|Skipped) (?P<bare>[A-Za-z_][\w`]*(?:\.[\w`<>+-]+)+(?:"
                     + _BARE_ARGS + r")?))\s*$")
+
+
+def _balanced_args(name: str) -> bool:
+    """A bare result's `(args)` tail is ONE group: outside quotes the parentheses never close before the end and
+    close exactly at it. `Case(x: Wrap(Inner(1)))` → True; `Dispose(a) then Run(b)` and `Dispose(a))` → False."""
+    k = name.find("(")
+    if k < 0:
+        return True
+    depth, quote, esc = 0, "", False
+    for pos, ch in enumerate(name[k:], k):
+        if quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return pos == len(name) - 1
+    return False
+
+
 # xunit (v2/v3 console): `    Ns.Class.Test [FAIL]`
 XUNIT = re.compile(r"^\s*(?P<test>\S[^\[]*?)\s+\[(?P<o>FAIL|PASS|SKIP)\]\s*$")
 SUMMARY = re.compile(r"^\s*((Passed|Failed|Skipped)!\s+-|Total tests:|=== TEST EXECUTION SUMMARY ===|Test Run (Successful|Failed|Aborted))")
@@ -521,6 +551,8 @@ class OutputParser:
             return out
 
         m = VSTEST.match(line)
+        if m and m.group("bare") and not _balanced_args(m.group("bare")):
+            m = None
         if m and not SUMMARY.match(line):
             return self._test(m.group("o") or m.group("ob"), m.group("test") or m.group("bare"), m.group("d"))
         m = XUNIT.match(line)
@@ -8567,7 +8599,8 @@ def self_test() -> int:
                "   Failed Some.Component.Dispose(circuit: 'x')",
                "  Failed Some.Component.Dispose(a) then Other.Thing.Run(b)",
                "  Failed Some.Component.Dispose(circuit: 'x'",
-               "  Failed Some.Component.Dispose(circuit: 'x'))"]:
+               "  Failed Some.Component.Dispose(circuit: 'x'))",
+               "  Failed Some.Component.Dispose(a(b)) then Other.Run(c(d))"]:
         mlo += ml.feed(ln)
     mlo += ml.finish()
     check("vstest/a dotted-name-with-parens log line is not a test result",
@@ -8580,14 +8613,16 @@ def self_test() -> int:
     for ln in ["  Failed Ns.T.Case(circuit: 'x')",
                '  Failed Ns.T.Case(x: "a (b", y: \')\')',
                "  Skipped Ns.T.Case(kind: Kind.A, items: [1, 2], at: Wrap(3))",
+               "  Failed Ns.T.Deep(x: Wrap(Inner(Leaf(1, \")\"))))",
                "::mw-lane::3::  Passed Ns.T.Plain"]:
         vto += vt.feed(ln)
     vto += vt.finish()
     check("vstest/vstest's own bare results with theory arguments still count",
-          vt.tests == {"passed": 1, "failed": 2, "skipped": 1}
+          vt.tests == {"passed": 1, "failed": 3, "skipped": 1}
           and [e["test"] for e in vto if e["kind"] == "test-finished"]
           == ["Ns.T.Case(circuit: 'x')", 'Ns.T.Case(x: "a (b", y: \')\')',
-              "Ns.T.Case(kind: Kind.A, items: [1, 2], at: Wrap(3))", "Ns.T.Plain"],
+              "Ns.T.Case(kind: Kind.A, items: [1, 2], at: Wrap(3))", "Ns.T.Plain",
+              'Ns.T.Deep(x: Wrap(Inner(Leaf(1, ")"))))'],   # a failure stays pending until finish(): lane 3 is another lane
           (vt.tests, vto))
     # …while a real failure whose (theory) name carries spaces and brackets still counts, duration and all
     th = OutputParser("/w", "portal-hosts")
