@@ -153,6 +153,23 @@ rendered="$(printf '%s' "$HOSTING_PROBE_OUT" | jq -c '
 [ -n "$rendered" ] \
   || hosting::die "release ${release} in ${namespace} renders no migration Job (kind Job, label app.kubernetes.io/component=memex-migration) — nothing establishes the schema, so the image must not move"
 
+# 🚨 THE PORTAL'S PLACEMENT, when the release's Job predates the chart giving it one (Systemorph/Memex#1414).
+# The chart runs the migration on the portal's declared nodes (templates/memex-migration/job.yaml,
+# portal.nodeSelector) — but this step copies the Job from the release AS IT WAS LAST APPLIED, and a release
+# applied before that chart change carries a Job with no placement at all. Its pod then lands on any
+# untainted node, and the scheduler keeps choosing a system node whose CNS refuses every sandbox
+# (cilium-cni → localhost:10090): consecutive rolls of one instance (2026-12-21/22) all failed here with the
+# pod Pending on that node until DeadlineExceeded. The roll that would apply the newer chart
+# sits BEHIND this step, so the release could never catch up by itself. When the Job declares no
+# nodeSelector, affinity or tolerations, it takes exactly those three from the SAME release's portal
+# Deployment — what the current chart renders for it — and nothing else. A Job that declares any of them
+# keeps its own; a release with no portal Deployment, or one that declares none, changes nothing.
+portal_placement="$(printf '%s' "$HOSTING_PROBE_OUT" | jq -c '
+  (if .kind == "List" then .items[] else . end)
+  | select(.kind == "Deployment" and .metadata.labels["app.kubernetes.io/component"] == "memex-portal")
+  | .spec.template.spec | {nodeSelector, affinity, tolerations} | with_entries(select(.value != null and .value != {} and .value != []))' | head -1)"
+[ -n "$portal_placement" ] || portal_placement="{}"
+
 # --tag: the target is the release's OWN migration repository at the new tag — the registry and
 # path the install already migrates from, never one guessed from the portal's.
 if [ -z "$image" ]; then
@@ -179,17 +196,22 @@ fi
 # memex-migration image any more. --image is already proven a memex-migration reference above, so
 # moving the chart's named migration containers onto it runs the migration and nothing else; it is
 # what puts such a release back on its feet, where refusing left only a hand-run helm upgrade.
-body="$(printf '%s' "$rendered" | jq -c --arg name "$job" --arg img "$image" '
+body="$(printf '%s' "$rendered" | jq -c --arg name "$job" --arg img "$image" --argjson place "$portal_placement" '
   def migration_container: (.image // "" | test("/memex-migration:"))
     or (.name // "" | test("^memex-migration(-rehearsal)?$"));
   def retarget: if migration_container then .image = $img else . end;
   .metadata = { name: $name, labels: (.metadata.labels // {}) }
+  | (if ((.spec.template.spec | (.nodeSelector // {}) == {} and .affinity == null and (.tolerations // []) == [])
+         and $place != {}) then .spec.template.spec += $place else . end)
   | .spec.template.spec.containers |= map(retarget)
   | if .spec.template.spec.initContainers then .spec.template.spec.initContainers |= map(retarget) else . end
   | del(.status)')"
 moved="$(printf '%s' "$body" | jq --arg img "$image" '[.spec.template.spec.containers[]?, .spec.template.spec.initContainers[]? | select(.image == $img)] | length')"
 [ "${moved:-0}" -ge 1 ] \
   || hosting::die "release ${release}'s migration Job runs no memex-migration image — nothing to retarget, refusing to run something else as the migration"
+if [ "$(printf '%s' "$rendered" | jq -c '.spec.template.spec | [.nodeSelector, .affinity, .tolerations]')" != "$(printf '%s' "$body" | jq -c '.spec.template.spec | [.nodeSelector, .affinity, .tolerations]')" ]; then
+  hosting::log "placement the release's Job declares none — it runs on the portal Deployment's: $(printf '%s' "$body" | jq -c '.spec.template.spec | {nodeSelector, affinity, tolerations} | with_entries(select(.value != null))')"
+fi
 budget="$(printf '%s' "$body" | jq -r '.spec.activeDeadlineSeconds // 660')"
 hosting::log "budget    ${budget}s (the Job's activeDeadlineSeconds) + ${grace}s to schedule and pull"
 

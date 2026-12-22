@@ -4257,6 +4257,49 @@ _mg_create="$(grep -n '^kubectl -n fabrikam create -f -' "$_mg_log" | head -1 | 
   || bad "the Job's status is read after it was created" "$(cat "$_mg_log")"
 rm -rf "$_mg_dir"
 
+# 🚨 Systemorph/Memex#1414: a release applied BEFORE the chart gave its migration Job the portal's placement
+# carries a Job with none, and the roll that would apply the newer chart sits behind this step. The Job then
+# takes the SAME release's portal Deployment's nodeSelector / affinity / tolerations — and only when it
+# declares none of the three itself.
+_mg_portal='{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"memex-portal-deployment","labels":{"app.kubernetes.io/component":"memex-portal"}},"spec":{"template":{"spec":{"nodeSelector":{"workload":"silos"},"tolerations":[{"key":"workload","operator":"Equal","value":"silos","effect":"NoSchedule"}],"containers":[{"name":"memex-portal","image":"cr.example.test/memex-portal-ai:1"}]}}}}'
+_mg_new; echo succeeded > "$_mg_dir/outcome"
+jq --argjson p "$_mg_portal" '.items += [$p]' "$MG_FIXTURES/rendered.json" > "$_mg_dir/rendered.json"
+_mg_out="$(_mg_run env)"; _mg_rc=$?
+_mg_c="$_mg_dir/created.json"
+if [ "$_mg_rc" -eq 0 ] && [ "$(jq -c '.spec.template.spec.nodeSelector' "$_mg_c")" = '{"workload":"silos"}' ] \
+   && [ "$(jq -r '.spec.template.spec.tolerations[0].value' "$_mg_c")" = "silos" ] \
+   && [ "$(jq -r '.spec.template.spec.affinity' "$_mg_c")" = "null" ] \
+   && [ "$(jq -r '.spec.template.spec.containers[0].image' "$_mg_c")" = "$_mg_img" ] \
+   && grep_in "$_mg_out" -q "placement the release's Job declares none"; then
+  ok "a release Job with NO placement runs on the release's portal Deployment's nodeSelector and tolerations, and says so"
+else
+  bad "a placement-less release Job inherits the portal's placement" "rc=${_mg_rc} out: ${_mg_out} job: $(cat "$_mg_c" 2>/dev/null)"
+fi
+rm -rf "$_mg_dir"
+# negative control: a Job that declares its own placement keeps it — the portal's is never merged over it
+_mg_new; echo succeeded > "$_mg_dir/outcome"
+jq --argjson p "$_mg_portal" '.items += [$p] | (.items[] | select(.kind=="Job") | .spec.template.spec.nodeSelector) = {"workload":"db"}' \
+  "$MG_FIXTURES/rendered.json" > "$_mg_dir/rendered.json"
+_mg_out="$(_mg_run env)"; _mg_rc=$?
+_mg_c="$_mg_dir/created.json"
+if [ "$_mg_rc" -eq 0 ] && [ "$(jq -c '.spec.template.spec.nodeSelector' "$_mg_c")" = '{"workload":"db"}' ] \
+   && [ "$(jq -r '.spec.template.spec.tolerations' "$_mg_c")" = "null" ] && ! grep_in "$_mg_out" -q "placement the release's Job"; then
+  ok "a release Job that declares its own placement keeps it — nothing of the portal's is merged over it"
+else
+  bad "a Job's own placement wins" "rc=${_mg_rc} out: ${_mg_out} job: $(cat "$_mg_c" 2>/dev/null)"
+fi
+rm -rf "$_mg_dir"
+# and with no portal Deployment in the release, the Job is created exactly as before (no placement keys)
+_mg_new; echo succeeded > "$_mg_dir/outcome"
+_mg_out="$(_mg_run env)"; _mg_rc=$?
+_mg_c="$_mg_dir/created.json"
+if [ "$_mg_rc" -eq 0 ] && [ "$(jq -c '.spec.template.spec | [.nodeSelector, .affinity, .tolerations]' "$_mg_c")" = '[null,null,null]' ]; then
+  ok "a release with no portal Deployment adds no placement to the Job"
+else
+  bad "no portal Deployment, no placement" "rc=${_mg_rc} job: $(cat "$_mg_c" 2>/dev/null)"
+fi
+rm -rf "$_mg_dir"
+
 # already succeeded for this tag → reported, never re-run
 _mg_new; echo succeeded > "$_mg_dir/job-state"
 _mg_out="$(_mg_run env)"; _mg_rc=$?
