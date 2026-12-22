@@ -598,6 +598,16 @@ class CheckerVerdictTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('scrape job `kubernetes-nodes` differs from the chart\'s default', result.stdout)
 
+    def test_extra_cadvisor_metric_relabel_rule_fails(self):
+        """Only the keep-list is excused: a further rule (here a drop on namespace) is a change."""
+        jobs = bounded_jobs()
+        cadvisor = next(j for j in jobs if j['job_name'] == 'kubernetes-nodes-cadvisor')
+        cadvisor['metric_relabel_configs'].append(
+            {'action': 'drop', 'regex': 'memex.*', 'source_labels': ['namespace']})
+        result = self.scrape(jobs)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('scrape job `kubernetes-nodes-cadvisor` differs from the chart\'s default', result.stdout)
+
     def test_no_scrape_config_in_render_fails(self):
         values = {'prometheus': self.CLEAN['prometheus']}
         result = self.run_checker(values, rendered=manifest(omit_scrape=True))

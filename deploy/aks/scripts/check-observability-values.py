@@ -386,7 +386,12 @@ def without_amendments(job):
     job = dict(job)
     name = job.get('job_name')
     if name == CADVISOR_JOB:
-        job.pop('metric_relabel_configs', None)
+        # Excuse exactly the ONE keep-list rule, never the whole block: any other metric_relabel
+        # rule (a drop on `namespace`, say) would discard real samples that the keep-list
+        # simulation, which sees only `__name__`, cannot notice — so it must differ, and red.
+        rules = job.get('metric_relabel_configs') or []
+        if len(rules) == 1 and rules[0].get('action') == 'keep' and rules[0].get('source_labels') == ['__name__']:
+            job.pop('metric_relabel_configs')
     if name in CI_FREE_JOBS:
         job['relabel_configs'] = [
             r for r in job.get('relabel_configs') or []
