@@ -329,8 +329,12 @@ CI_FREE_JOBS = {
     'kubernetes-pods': 'pod',
     'kubernetes-pods-slow': 'pod-slow',
 }
-# The labels a CI-pool drop may test — the only relabel rule the amendment adds to a job.
-CI_PLACEMENT_LABELS = {'__meta_kubernetes_node_label_agentpool', '__meta_kubernetes_pod_node_name'}
+# The only relabel rule the amendment adds to a job: a drop that tests ONE placement label for
+# exactly the CI pools. Keyed by that label, the shape its regex has around the pool alternation.
+CI_DROP_SHAPE = {
+    '__meta_kubernetes_node_label_agentpool': r'([^()]*)',
+    '__meta_kubernetes_pod_node_name': r'aks-\(([^()]*)\)-\.\+',
+}
 
 
 def relabel(labels, configs):
@@ -381,6 +385,35 @@ def scrape_jobs(documents):
     return (yaml.safe_load(maps[0]['data']['prometheus.yml']) or {}).get('scrape_configs') or [], maps
 
 
+def is_ci_pool_drop(rule):
+    """Whether a relabel rule drops the CI pools and NOTHING else.
+
+    The regex is read, not only the label: a drop on a placement label that names a further pool
+    (or a wildcard) unsamples that pool, and no sample target can enumerate every pool name."""
+    labels = rule.get('source_labels') or []
+    if rule.get('action') != 'drop' or len(labels) != 1 or labels[0] not in CI_DROP_SHAPE:
+        return False
+    match = re.fullmatch(CI_DROP_SHAPE[labels[0]], str(rule.get('regex', '')))
+    return match is not None and sorted(match[1].split('|')) == sorted(CI_POOLS)
+
+
+def expression_metrics(expr):
+    """The cAdvisor metric NAMES a PromQL expression selects.
+
+    Only selector positions count: a label of the same shape (`container_name` in a matcher, a
+    grouping or an `on (...)` list) is not a scraped metric, and demanding it on the keep-list
+    would be a red nothing can satisfy."""
+    token = r'(?<![\w:])(?:container|machine)_\w+(?![\w:])'
+    string = r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`'
+    # A metric can be named through the `__name__` label, so read those values before they go.
+    names = {n for value in re.findall(rf'__name__\s*=~?\s*({string})', expr) for n in re.findall(token, value)}
+    expr = re.sub(string, '""', expr)
+    expr = re.sub(r'#.*', '', expr)
+    expr = re.sub(r'\{[^{}]*\}', '', expr)
+    expr = re.sub(r'\b(?:by|without|on|ignoring|group_left|group_right)\s*\([^()]*\)', '', expr)
+    return names | set(re.findall(token, expr))
+
+
 def without_amendments(job):
     """A job with the #735 amendments taken out, to compare with the chart's default."""
     job = dict(job)
@@ -394,8 +427,7 @@ def without_amendments(job):
             job.pop('metric_relabel_configs')
     if name in CI_FREE_JOBS:
         job['relabel_configs'] = [
-            r for r in job.get('relabel_configs') or []
-            if not (r.get('action') == 'drop' and set(r.get('source_labels') or []) <= CI_PLACEMENT_LABELS)]
+            r for r in job.get('relabel_configs') or [] if not is_ci_pool_drop(r)]
     return job
 
 
@@ -403,8 +435,10 @@ def verify_prometheus_scrape(documents, default_documents):
     """The rendered scrape config must be bounded as Deploy #735 declares, and otherwise default."""
     jobs, maps = scrape_jobs(documents)
     if jobs is None:
-        return [f'the render holds {len(maps)} ConfigMap/loki-prometheus-server carrying `prometheus.yml` '
-                f'(expected exactly one) — the scrape bound was not checked']
+        why = (f'the render holds {len(maps)} ConfigMap/loki-prometheus-server (expected exactly one)'
+               if len(maps) != 1 else
+               'the rendered ConfigMap/loki-prometheus-server carries no `prometheus.yml`')
+        return [f'{why} — the scrape bound was not checked']
     findings = []
     by_name = {j.get('job_name'): j for j in jobs}
 
@@ -423,7 +457,8 @@ def verify_prometheus_scrape(documents, default_documents):
             name = default.get('job_name')
             if name in by_name and without_amendments(by_name[name]) != default:
                 findings.append(f'scrape job `{name}` differs from the chart\'s default by more than the '
-                                f'Deploy #735 amendments (a CI-pool drop, the cAdvisor keep-list)')
+                                f'Deploy #735 amendments (a drop of exactly the CI pools '
+                                f'{", ".join(CI_POOLS)}; the cAdvisor keep-list)')
 
     # 2. The keep-list.
     cadvisor = by_name.get(CADVISOR_JOB)
@@ -435,7 +470,7 @@ def verify_prometheus_scrape(documents, default_documents):
         rule_text = (maps[0].get('data') or {}).get('alerting_rules.yml') or ''
         for group in (yaml.safe_load(rule_text) or {}).get('groups', []) or []:
             for rule in group.get('rules', []) or []:
-                alert_names |= set(re.findall(r'\b(?:container|machine)_[a-z_]+', str(rule.get('expr', ''))))
+                alert_names |= expression_metrics(str(rule.get('expr', '')))
         required = sorted(set(CADVISOR_READ) | alert_names)
         for metric in required:
             if relabel({'__name__': metric, 'container': 'sample'}, metric_relabels) is None:
