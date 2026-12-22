@@ -236,7 +236,7 @@ PORTAL_HOSTS_JQ='[.items[]
 # Every portal Deployment on the cluster (the chart names it memex-portal-deployment), its template
 # image against what its pods SERVE, and its hosts' /health.
 portals_json() {
-  local nodes="$1" deployments ns rows="[]" deployment selector pods ingress hosts portal_hosts other_hosts health h code via
+  local nodes="$1" deployments ns rows="[]" deployment selector pods ingress hosts portal_hosts other_hosts hostless health h code via
   deployments="$(kube_read "portal deployments" get deployments --all-namespaces -o json \
     | jq -c '[.items[] | select(.metadata.name == "memex-portal-deployment")]')" || exit 1
   for ns in $(printf '%s' "$deployments" | jq -r '.[].metadata.namespace' | sort -u); do
@@ -260,6 +260,19 @@ portals_json() {
     # filter, never "nothing to probe": a gate with no /health row would call an unread portal healthy.
     if [ -z "$hosts" ] && [ -n "$other_hosts" ]; then
       hosting::die "no Ingress host in ${ns} routes to memex-portal-service (hosts: $(printf '%s' "$other_hosts" | tr '\n' ' ')) — the portal's /health cannot be read, so nothing is called healthy"
+    fi
+    # 🚨 #733: a rule with NO host that routes to the portal is dropped by both lists above (`.host // empty`), so a
+    # portal served only that way left hosts AND other_hosts empty and the gate called an unread portal healthy. The
+    # chart always names a host; a hostless (catch-all) portal rule is hand-applied and has no name to probe — red,
+    # whichever other hosts the namespace carries, never silently skipped.
+    hostless="$(printf '%s' "$ingress" | jq -r '[.items[]
+        | select((.metadata.annotations // {}) | keys | map(test("/(permanent|temporal)-redirect$")) | any | not)
+        | .metadata.name as $n | .spec.rules[]?
+        | select([.http.paths[]?.backend.service.name] | index("memex-portal-service"))
+        | select((.host // "") == "") | $n] | unique | join(" ")')" \
+      || hosting::die "could not read which Ingress rules in ${ns} route to the portal without a host"
+    if [ -n "$hostless" ]; then
+      hosting::die "Ingress ${hostless} in ${ns} routes to memex-portal-service through a rule with no host — that portal's /health cannot be probed by name, so nothing is called healthy"
     fi
     health="[]"
     for h in $hosts; do

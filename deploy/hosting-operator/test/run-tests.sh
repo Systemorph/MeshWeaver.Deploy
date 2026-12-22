@@ -5083,6 +5083,30 @@ jq '.items[0].spec.rules[0].http.paths[0].backend.service.name = "renamed-portal
 refuses "a namespace with Ingress hosts but none routed to the portal is refused, not called healthy" "routes to memex-portal-service" \
   env PATH="$AU_STUBS:$PATH" HOSTING_AKS_FIXTURE="$_au_fix" HOSTING_AKS_STATE="$_au_state" HOSTING_UPGRADE_STATE="$_au_state" \
   hosting-aks-upgrade gate --strict --resource-group memex-aks-rg --cluster example-aks
+# 🚨 #733: a portal served only through a rule with NO host left hosts AND other_hosts empty (both lists drop a
+# hostless rule), so the guard above never fired and the gate called an unread portal healthy
+_au_new
+jq '.items[0].spec.rules[0] |= del(.host)' "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+refuses "a portal served only through a hostless Ingress rule is refused, not called healthy" "through a rule with no host" \
+  env PATH="$AU_STUBS:$PATH" HOSTING_AKS_FIXTURE="$_au_fix" HOSTING_AKS_STATE="$_au_state" HOSTING_UPGRADE_STATE="$_au_state" \
+  hosting-aks-upgrade gate --strict --resource-group memex-aks-rg --cluster example-aks
+# …and a hostless portal rule BESIDE a probed portal host is red too: the catch-all's /health is still unread
+_au_new
+jq '.items += [{metadata: {name: "catch-all"}, spec: {rules: [{host: "", http: {paths: [{path: "/", backend: {service: {name: "memex-portal-service"}}}]}}]}}]' \
+  "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+refuses "a hostless portal rule beside a named portal host is refused, naming the Ingress" "Ingress catch-all in" \
+  env PATH="$AU_STUBS:$PATH" HOSTING_AKS_FIXTURE="$_au_fix" HOSTING_AKS_STATE="$_au_state" HOSTING_UPGRADE_STATE="$_au_state" \
+  hosting-aks-upgrade gate --strict --resource-group memex-aks-rg --cluster example-aks
+# negative control: a hostless rule routing to ANOTHER backend is not the portal's and does not refuse the gate
+_au_new
+jq '.items += [{metadata: {name: "default-backend"}, spec: {rules: [{http: {paths: [{path: "/", backend: {service: {name: "webhook-intake"}}}]}}]}}]' \
+  "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+_au_out="$(_au gate --strict)"; _au_rc=$?
+if [ "$_au_rc" -eq 0 ] && grep_in "$_au_out" -q "::hosting:: aks_gate=healthy"; then
+  ok "negative control: a hostless rule to another backend leaves a healthy portal healthy"
+else
+  bad "a hostless rule to another backend leaves a healthy portal healthy" "rc=${_au_rc} ${_au_out}"
+fi
 # negative control: a portal-served host that is unhealthy still refuses
 _au_new
 jq '.items += [{metadata: {name: "memex-portal-grpc"}, spec: {rules: [{host: "grpc.example.test", http: {paths: [{path: "/", backend: {service: {name: "memex-portal-service"}}}]}}]}}]' \

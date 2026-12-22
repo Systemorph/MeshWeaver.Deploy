@@ -292,8 +292,18 @@ _DURATION = r"<?\s*\d[\d.]*\s*(?:ms|s|m|h)(?:\s+\d[\d.]*\s*(?:ms|s|m|h))*"
 # which is what a skipped test usually reports. A bare line therefore still counts, but only when its name is
 # one fully-qualified identifier (`Ns.Class.Method`, optionally with `(args)`). A log sentence has spaces before any
 # parenthesis, and `disposing connection <id>.` is not a dotted name.
-VSTEST = re.compile(r"^\s*(?P<o>Passed|Failed|Skipped)\s+(?!(?:to|while)\s)(?:(?P<test>[^\s\[].*?)\s*\[(?P<d>"
-                    + _DURATION + r")\]|(?P<bare>[A-Za-z_][\w`]*(?:\.[\w`<>+-]+)+(?:\(.*\))?))\s*$")
+# 🚨 …and only in vstest's OWN layout (MeshWeaver.Deploy#740). A method-call-shaped log line such as
+# `Failed Some.Component.Dispose(circuit: 'x')` has EXACTLY the shape of an xunit theory name (`Case(c: 'x')` — xunit
+# names every argument and formats a char as `'x'`), so no argument grammar can tell the two apart. What does is who
+# wrote the line: vstest's console logger prefixes every result with exactly TWO spaces (its fixed result prefix), a
+# Microsoft.Extensions.Logging console message line is indented by six and a plain Console line by none. So the bare
+# form must start with exactly two spaces, and its arguments must be ONE balanced, quote-aware group ending the line
+# (`Case(x: "a (b")` is one group; `Foo(a) and Bar(b)` is not). A two-space log line shaped like a qualified call
+# stays indistinguishable from a result — the bracketed form, which carries a duration, has no such residue.
+_BARE_ARGS = r"""\((?:[^()"']|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()"']|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')*\))*\)"""
+VSTEST = re.compile(r"^(?:\s*(?P<o>Passed|Failed|Skipped)\s+(?!(?:to|while)\s)(?P<test>[^\s\[].*?)\s*\[(?P<d>"
+                    + _DURATION + r")\]|  (?P<ob>Passed|Failed|Skipped) (?P<bare>[A-Za-z_][\w`]*(?:\.[\w`<>+-]+)+(?:"
+                    + _BARE_ARGS + r")?))\s*$")
 # xunit (v2/v3 console): `    Ns.Class.Test [FAIL]`
 XUNIT = re.compile(r"^\s*(?P<test>\S[^\[]*?)\s+\[(?P<o>FAIL|PASS|SKIP)\]\s*$")
 SUMMARY = re.compile(r"^\s*((Passed|Failed|Skipped)!\s+-|Total tests:|=== TEST EXECUTION SUMMARY ===|Test Run (Successful|Failed|Aborted))")
@@ -512,7 +522,7 @@ class OutputParser:
 
         m = VSTEST.match(line)
         if m and not SUMMARY.match(line):
-            return self._test(m.group("o"), m.group("test") or m.group("bare"), m.group("d"))
+            return self._test(m.group("o") or m.group("ob"), m.group("test") or m.group("bare"), m.group("d"))
         m = XUNIT.match(line)
         if m:
             return self._test(m.group("o"), m.group("test"), None)
@@ -8545,6 +8555,40 @@ def self_test() -> int:
           bz.tests == {"passed": 0, "failed": 1, "skipped": 1}
           and [e["test"] for e in bzo if e["kind"] == "test-finished"] == ["MeshWeaver.Hosting.Test.QueueTest.Later", 'Ns.T.Case(x: "a b")'],
           (bz.tests, bzo))
+    # A method-call-shaped LOG line is no result either (MeshWeaver.Deploy#740): `Failed Some.Component.Dispose(...)`
+    # is a dotted name with parenthesised arguments, exactly a theory name's shape, so only vstest's own two-space
+    # layout lets a bare line through. As a logger prints it (six spaces, or none), and with its arguments not one
+    # balanced group, it is not counted …
+    ml = OutputParser("/w", "portal-hosts")
+    mlo: list[dict] = []
+    for ln in ["      Failed Some.Component.Dispose(circuit: 'x')",
+               "Failed Some.Component.Dispose(circuit: 'x')",
+               "\tFailed Some.Component.Dispose(circuit: 'x')",
+               "   Failed Some.Component.Dispose(circuit: 'x')",
+               "  Failed Some.Component.Dispose(a) then Other.Thing.Run(b)",
+               "  Failed Some.Component.Dispose(circuit: 'x'",
+               "  Failed Some.Component.Dispose(circuit: 'x'))"]:
+        mlo += ml.feed(ln)
+    mlo += ml.finish()
+    check("vstest/a dotted-name-with-parens log line is not a test result",
+          ml.tests == {"passed": 0, "failed": 0, "skipped": 0} and not any(e["kind"] == "test-finished" for e in mlo),
+          (ml.tests, mlo))
+    # … while vstest's own bare results with theory arguments still count — quoted parens, chars, nested calls
+    # (the negative control: a regex that dropped the bare form altogether would fail HERE, not above)
+    vt = OutputParser("/w", "portal-hosts")
+    vto: list[dict] = []
+    for ln in ["  Failed Ns.T.Case(circuit: 'x')",
+               '  Failed Ns.T.Case(x: "a (b", y: \')\')',
+               "  Skipped Ns.T.Case(kind: Kind.A, items: [1, 2], at: Wrap(3))",
+               "::mw-lane::3::  Passed Ns.T.Plain"]:
+        vto += vt.feed(ln)
+    vto += vt.finish()
+    check("vstest/vstest's own bare results with theory arguments still count",
+          vt.tests == {"passed": 1, "failed": 2, "skipped": 1}
+          and [e["test"] for e in vto if e["kind"] == "test-finished"]
+          == ["Ns.T.Case(circuit: 'x')", 'Ns.T.Case(x: "a (b", y: \')\')',
+              "Ns.T.Case(kind: Kind.A, items: [1, 2], at: Wrap(3))", "Ns.T.Plain"],
+          (vt.tests, vto))
     # …while a real failure whose (theory) name carries spaces and brackets still counts, duration and all
     th = OutputParser("/w", "portal-hosts")
     tho = th.feed('  Failed Ns.T.Case(input: "a [b] c") [2m 3s]') + th.finish()
