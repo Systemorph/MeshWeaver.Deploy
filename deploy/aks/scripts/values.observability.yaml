@@ -262,6 +262,11 @@ prometheus:
     # It DID OOMKill at 10Gi: the 11:09Z pod (loki-prometheus-server-84fdcd8749-ltlvx) was killed at
     # anon-rss 10.46 GB, still in "Replaying WAL", five restarts by 11:17Z
     # (Ops/Actions/nodeevents-monitoring-1399-rs-warnings-20261221). See storagePath below.
+    # 📏 KEPT AT 10Gi when the scrape was bounded (Deploy #735, serverFiles below). Fewer series should
+    # need far less, but nothing has measured it yet: lower this only after a reading of
+    # `prometheus_tsdb_head_series` and the container's working set under the bounded scrape (a day
+    # of it, so the 2-hourly head compaction is in the window). Lowering on a guess risks the same
+    # OOM crash-loop that left the promotion gate blind on 2026-12-19..21.
     resources:
       requests:
         cpu: 250m
@@ -562,3 +567,348 @@ prometheus:
                   PortalReplicaWorkingSetDiverged this fires when EVERY replica is heavy, which is the
                   state the divergence ratio cannot represent. See
                   Doc/Architecture/WhyAGcBoundPodStaysInRotation.
+
+    # 🚨 A BOUNDED SCRAPE (Deploy #735, after Systemorph/Memex#1399). The server's memory is its HEAD
+    # SERIES, and the chart's default jobs give it every metric cAdvisor exports (one series per
+    # container per name, more per network interface or block device) from EVERY node, the CI pools
+    # included, whose short-lived build pods mint new series all day. On 2026-12-15..18 the process
+    # grew to ~11 GB, took a system node with it, and left a WAL no 10Gi container could replay.
+    #
+    # Two amendments, and nothing else differs from the chart's defaults:
+    #   1. kubernetes-nodes-cadvisor keeps ONLY the cAdvisor names something reads:
+    #        container_memory_working_set_bytes, container_cpu_usage_seconds_total,
+    #        machine_cpu_cores, machine_memory_bytes — MeshWeaver.Plugins
+    #          Hosting/InstanceAction/Source/ObservationQueries.cs (release + resource samples);
+    #        container_spec_memory_limit_bytes — the PortalHeapEnteringGcDefenceBand alert above;
+    #        the first two also feed the estate's Grafana dashboards (cluster pods, overview).
+    #      A reader of a NEW cAdvisor metric adds it here in the same change, or it reads nothing.
+    #   2. kubernetes-nodes-cadvisor, kubernetes-pods and kubernetes-pods-slow take no target on the
+    #      CI pools (cibuildu24, cibuildv6, cidind). Promtail is kept off those pools for the same
+    #      reason (see the promtail section). The CI namespaces are still read: every CI query in
+    #      ObservationQueries.cs is kube-state-metrics, scraped by kubernetes-service-endpoints.
+    # Untouched on purpose: kubernetes-nodes (kubelet metrics, incl. kubelet_volume_stats_* for the
+    # log-store disk alerts above and Hosting's volume reads) and kubernetes-service-endpoints
+    # (kube-state-metrics and node-exporter, which the fleet watch and the dashboards read).
+    #
+    # Why the WHOLE list is here: the prometheus subchart (19.7.2) has no per-job override, and Helm
+    # replaces a list rather than merging it. So this is the chart's own `scrape_configs`, copied from
+    # its render, with the two amendments marked ↓ AMENDED. check-observability-values.py renders the
+    # chart's defaults beside this file and fails if any job differs from them other than by those
+    # amendments, if a job is lost, if a required metric is not kept, or if a CI-pool target survives.
+    prometheus.yml:
+      scrape_configs:
+      - job_name: prometheus
+        static_configs:
+        - targets:
+          - localhost:9090
+      - job_name: kubernetes-apiservers
+        bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        kubernetes_sd_configs:
+        - role: endpoints
+        relabel_configs:
+        - action: keep
+          regex: default;kubernetes;https
+          source_labels:
+          - __meta_kubernetes_namespace
+          - __meta_kubernetes_service_name
+          - __meta_kubernetes_endpoint_port_name
+        scheme: https
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          insecure_skip_verify: true
+      - job_name: kubernetes-nodes
+        bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        kubernetes_sd_configs:
+        - role: node
+        relabel_configs:
+        - action: labelmap
+          regex: __meta_kubernetes_node_label_(.+)
+        - replacement: kubernetes.default.svc:443
+          target_label: __address__
+        - regex: (.+)
+          replacement: /api/v1/nodes/$1/proxy/metrics
+          source_labels:
+          - __meta_kubernetes_node_name
+          target_label: __metrics_path__
+        scheme: https
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          insecure_skip_verify: true
+      - job_name: kubernetes-nodes-cadvisor
+        bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        kubernetes_sd_configs:
+        - role: node
+        # ↓ AMENDED (Deploy #735): no target on a CI pool. Its short-lived build pods churn series
+        #   that nothing reads; the CI namespaces are read through kube-state-metrics instead.
+        relabel_configs:
+        - action: drop
+          source_labels:
+          - __meta_kubernetes_node_label_agentpool
+          regex: cibuildu24|cibuildv6|cidind
+        - action: labelmap
+          regex: __meta_kubernetes_node_label_(.+)
+        - replacement: kubernetes.default.svc:443
+          target_label: __address__
+        - regex: (.+)
+          replacement: /api/v1/nodes/$1/proxy/metrics/cadvisor
+          source_labels:
+          - __meta_kubernetes_node_name
+          target_label: __metrics_path__
+        scheme: https
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          insecure_skip_verify: true
+        # ↓ AMENDED (Deploy #735): the keep-list. Every name here has a reader (see the block comment).
+        metric_relabel_configs:
+        - action: keep
+          source_labels:
+          - __name__
+          regex: container_cpu_usage_seconds_total|container_memory_working_set_bytes|container_spec_memory_limit_bytes|machine_cpu_cores|machine_memory_bytes
+      - job_name: kubernetes-service-endpoints
+        honor_labels: true
+        kubernetes_sd_configs:
+        - role: endpoints
+        relabel_configs:
+        - action: keep
+          regex: true
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_scrape
+        - action: drop
+          regex: true
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_scrape_slow
+        - action: replace
+          regex: (https?)
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_scheme
+          target_label: __scheme__
+        - action: replace
+          regex: (.+)
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_path
+          target_label: __metrics_path__
+        - action: replace
+          regex: (.+?)(?::\d+)?;(\d+)
+          replacement: $1:$2
+          source_labels:
+          - __address__
+          - __meta_kubernetes_service_annotation_prometheus_io_port
+          target_label: __address__
+        - action: labelmap
+          regex: __meta_kubernetes_service_annotation_prometheus_io_param_(.+)
+          replacement: __param_$1
+        - action: labelmap
+          regex: __meta_kubernetes_service_label_(.+)
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_namespace
+          target_label: namespace
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_service_name
+          target_label: service
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_pod_node_name
+          target_label: node
+      - job_name: kubernetes-service-endpoints-slow
+        honor_labels: true
+        kubernetes_sd_configs:
+        - role: endpoints
+        relabel_configs:
+        - action: keep
+          regex: true
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_scrape_slow
+        - action: replace
+          regex: (https?)
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_scheme
+          target_label: __scheme__
+        - action: replace
+          regex: (.+)
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_path
+          target_label: __metrics_path__
+        - action: replace
+          regex: (.+?)(?::\d+)?;(\d+)
+          replacement: $1:$2
+          source_labels:
+          - __address__
+          - __meta_kubernetes_service_annotation_prometheus_io_port
+          target_label: __address__
+        - action: labelmap
+          regex: __meta_kubernetes_service_annotation_prometheus_io_param_(.+)
+          replacement: __param_$1
+        - action: labelmap
+          regex: __meta_kubernetes_service_label_(.+)
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_namespace
+          target_label: namespace
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_service_name
+          target_label: service
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_pod_node_name
+          target_label: node
+        scrape_interval: 5m
+        scrape_timeout: 30s
+      - job_name: prometheus-pushgateway
+        honor_labels: true
+        kubernetes_sd_configs:
+        - role: service
+        relabel_configs:
+        - action: keep
+          regex: pushgateway
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_probe
+      - job_name: kubernetes-services
+        honor_labels: true
+        kubernetes_sd_configs:
+        - role: service
+        metrics_path: /probe
+        params:
+          module:
+          - http_2xx
+        relabel_configs:
+        - action: keep
+          regex: true
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_probe
+        - source_labels:
+          - __address__
+          target_label: __param_target
+        - replacement: blackbox
+          target_label: __address__
+        - source_labels:
+          - __param_target
+          target_label: instance
+        - action: labelmap
+          regex: __meta_kubernetes_service_label_(.+)
+        - source_labels:
+          - __meta_kubernetes_namespace
+          target_label: namespace
+        - source_labels:
+          - __meta_kubernetes_service_name
+          target_label: service
+      - job_name: kubernetes-pods
+        honor_labels: true
+        kubernetes_sd_configs:
+        - role: pod
+        # ↓ AMENDED (Deploy #735): no target on a CI pool. Its short-lived build pods churn series
+        #   that nothing reads; the CI namespaces are read through kube-state-metrics instead.
+        relabel_configs:
+        - action: drop
+          source_labels:
+          - __meta_kubernetes_pod_node_name
+          regex: aks-(cibuildu24|cibuildv6|cidind)-.+
+        - action: keep
+          regex: true
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_scrape
+        - action: drop
+          regex: true
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_scrape_slow
+        - action: replace
+          regex: (https?)
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_scheme
+          target_label: __scheme__
+        - action: replace
+          regex: (.+)
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_path
+          target_label: __metrics_path__
+        - action: replace
+          regex: (\d+);(([A-Fa-f0-9]{1,4}::?){1,7}[A-Fa-f0-9]{1,4})
+          replacement: '[$2]:$1'
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_port
+          - __meta_kubernetes_pod_ip
+          target_label: __address__
+        - action: replace
+          regex: (\d+);((([0-9]+?)(\.|$)){4})
+          replacement: $2:$1
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_port
+          - __meta_kubernetes_pod_ip
+          target_label: __address__
+        - action: labelmap
+          regex: __meta_kubernetes_pod_annotation_prometheus_io_param_(.+)
+          replacement: __param_$1
+        - action: labelmap
+          regex: __meta_kubernetes_pod_label_(.+)
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_namespace
+          target_label: namespace
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_pod_name
+          target_label: pod
+        - action: drop
+          regex: Pending|Succeeded|Failed|Completed
+          source_labels:
+          - __meta_kubernetes_pod_phase
+      - job_name: kubernetes-pods-slow
+        honor_labels: true
+        kubernetes_sd_configs:
+        - role: pod
+        # ↓ AMENDED (Deploy #735): no target on a CI pool. Its short-lived build pods churn series
+        #   that nothing reads; the CI namespaces are read through kube-state-metrics instead.
+        relabel_configs:
+        - action: drop
+          source_labels:
+          - __meta_kubernetes_pod_node_name
+          regex: aks-(cibuildu24|cibuildv6|cidind)-.+
+        - action: keep
+          regex: true
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_scrape_slow
+        - action: replace
+          regex: (https?)
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_scheme
+          target_label: __scheme__
+        - action: replace
+          regex: (.+)
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_path
+          target_label: __metrics_path__
+        - action: replace
+          regex: (\d+);(([A-Fa-f0-9]{1,4}::?){1,7}[A-Fa-f0-9]{1,4})
+          replacement: '[$2]:$1'
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_port
+          - __meta_kubernetes_pod_ip
+          target_label: __address__
+        - action: replace
+          regex: (\d+);((([0-9]+?)(\.|$)){4})
+          replacement: $2:$1
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_port
+          - __meta_kubernetes_pod_ip
+          target_label: __address__
+        - action: labelmap
+          regex: __meta_kubernetes_pod_annotation_prometheus_io_param_(.+)
+          replacement: __param_$1
+        - action: labelmap
+          regex: __meta_kubernetes_pod_label_(.+)
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_namespace
+          target_label: namespace
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_pod_name
+          target_label: pod
+        - action: drop
+          regex: Pending|Succeeded|Failed|Completed
+          source_labels:
+          - __meta_kubernetes_pod_phase
+        scrape_interval: 5m
+        scrape_timeout: 30s

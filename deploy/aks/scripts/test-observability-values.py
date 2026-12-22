@@ -17,6 +17,7 @@ technique as test-observability-storage.py. What it CANNOT tell you is whether t
 renders these keys or the real Loki binary still accepts them; that is the gate itself, in CI.
 """
 import base64
+import copy
 import json
 import os
 from pathlib import Path
@@ -51,6 +52,43 @@ PROMETHEUS_SERVER = {
 }
 
 
+# The chart's default scrape jobs the bound touches, in the chart's own shape (its unquoted
+# `regex: true` included, which YAML reads as a bool), and the same jobs as the values amend them.
+LABELMAP = {'action': 'labelmap', 'regex': '__meta_kubernetes_node_label_(.+)'}
+DEFAULT_JOBS = [
+    {'job_name': 'kubernetes-nodes', 'relabel_configs': [LABELMAP]},
+    {'job_name': 'kubernetes-nodes-cadvisor', 'relabel_configs': [LABELMAP]},
+    {'job_name': 'kubernetes-pods', 'relabel_configs': [
+        {'action': 'keep', 'regex': True,
+         'source_labels': ['__meta_kubernetes_pod_annotation_prometheus_io_scrape']},
+        {'action': 'drop', 'regex': True,
+         'source_labels': ['__meta_kubernetes_pod_annotation_prometheus_io_scrape_slow']}]},
+    {'job_name': 'kubernetes-pods-slow', 'relabel_configs': [
+        {'action': 'keep', 'regex': True,
+         'source_labels': ['__meta_kubernetes_pod_annotation_prometheus_io_scrape_slow']}]},
+]
+KEEP_LIST = ('container_cpu_usage_seconds_total|container_memory_working_set_bytes|'
+             'container_spec_memory_limit_bytes|machine_cpu_cores|machine_memory_bytes')
+CI = 'cibuildu24|cibuildv6|cidind'
+
+
+def bounded_jobs(keep=KEEP_LIST, node_drop=CI, pod_drop=f'aks-({CI})-.+'):
+    """DEFAULT_JOBS as values.observability.yaml amends them; None leaves that amendment out."""
+    jobs = copy.deepcopy(DEFAULT_JOBS)
+    for job in jobs:
+        if job['job_name'] == 'kubernetes-nodes-cadvisor':
+            if node_drop is not None:
+                job['relabel_configs'].insert(0, {'action': 'drop', 'regex': node_drop,
+                                                  'source_labels': ['__meta_kubernetes_node_label_agentpool']})
+            if keep is not None:
+                job['metric_relabel_configs'] = [{'action': 'keep', 'regex': keep,
+                                                  'source_labels': ['__name__']}]
+        if job['job_name'] in ('kubernetes-pods', 'kubernetes-pods-slow') and pod_drop is not None:
+            job['relabel_configs'].insert(0, {'action': 'drop', 'regex': pod_drop,
+                                              'source_labels': ['__meta_kubernetes_pod_node_name']})
+    return jobs
+
+
 ALERT = {'alert': 'LokiStoreDiskLow', 'expr': 'free / capacity < 0.15', 'for': '15m',
          'labels': {'severity': 'warning'}}
 
@@ -62,14 +100,21 @@ def rules(*alerts):
 def manifest(loki_config=None, promtail_config=None, omit_loki=False,
              prometheus_args=None, prometheus_size='8Gi', omit_prometheus=False,
              prometheus_resources=None, rendered_rules=None, omit_rules=False,
-             prometheus_placement=None):
+             prometheus_placement=None, scrape_jobs=None, omit_scrape=False):
     documents = []
     if rendered_rules is None and not omit_rules:
         # The render of CLEAN: its one declared alert arrives in the rule file.
         rendered_rules = rules(ALERT)
+    data = {}
     if rendered_rules is not None:
+        data['alerting_rules.yml'] = yaml.safe_dump(rendered_rules)
+    if not omit_scrape:
+        # The render of CLEAN: the bounded scrape.
+        data['prometheus.yml'] = yaml.safe_dump(
+            {'scrape_configs': bounded_jobs() if scrape_jobs is None else scrape_jobs})
+    if data:
         documents.append({'kind': 'ConfigMap', 'metadata': {'name': 'loki-prometheus-server'},
-                          'data': {'alerting_rules.yml': yaml.safe_dump(rendered_rules)}})
+                          'data': data})
     if not omit_loki:
         documents.append({
             'kind': 'Secret', 'metadata': {'name': 'loki'},
@@ -108,15 +153,21 @@ def manifest(loki_config=None, promtail_config=None, omit_loki=False,
 
 class CheckerVerdictTest(unittest.TestCase):
     def run_checker(self, values, *, rendered=None, binary_valid=True, binary_exit=0,
-                    app_version='2.9.3'):
+                    app_version='2.9.3', defaults=None):
         values = {'prometheus': self.CLEAN['prometheus'], **values}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'render.yaml').write_text(rendered if rendered is not None else manifest())
+            # The chart's defaults — what `helm template` renders with no values file (`-f`).
+            (root / 'defaults.yaml').write_text(
+                defaults if defaults is not None else manifest(scrape_jobs=DEFAULT_JOBS))
             (root / 'helm').write_text(textwrap.dedent(f'''\
                 #!/bin/sh
                 case "$1" in
-                  template) cat "{root}/render.yaml" ;;
+                  template) case " $* " in
+                      *" -f "*) cat "{root}/render.yaml" ;;
+                      *) cat "{root}/defaults.yaml" ;;
+                    esac ;;
                   show) printf 'apiVersion: v2\\nname: loki-stack\\nversion: 2.10.3\\nappVersion: v{app_version}\\n' ;;
                   repo) exit 0 ;;
                   *) exit 0 ;;
@@ -466,6 +517,108 @@ class CheckerVerdictTest(unittest.TestCase):
         result = self.run_checker(values, rendered=manifest(omit_rules=True))
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('alerting_rules.yml is absent from the values', result.stdout)
+
+    # --- SCRAPE (Deploy #735): the bounded cAdvisor/pod scrape ---------------------------------
+
+    def scrape(self, jobs, *, alerts=(ALERT,), defaults=None):
+        values = {**self.CLEAN, 'prometheus': dict(self.CLEAN['prometheus'],
+                                                   serverFiles={'alerting_rules.yml': rules(*alerts)})}
+        return self.run_checker(values, rendered=manifest(scrape_jobs=jobs, rendered_rules=rules(*alerts)),
+                                defaults=defaults)
+
+    def test_bounded_scrape_passes(self):
+        result = self.scrape(bounded_jobs())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('the scrape is bounded', result.stdout)
+
+    def test_chart_default_scrape_fails(self):
+        """The shape that grew to ~11 GB: no keep-list, every CI-pool target scraped."""
+        result = self.scrape(copy.deepcopy(DEFAULT_JOBS))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('which nothing reads', result.stdout)
+        for job in ('kubernetes-nodes-cadvisor', 'kubernetes-pods', 'kubernetes-pods-slow'):
+            self.assertIn(f'`{job}` still scrapes targets on the CI pool(s) cibuildu24, cibuildv6, cidind',
+                          result.stdout)
+
+    def test_missing_keep_list_fails(self):
+        result = self.scrape(bounded_jobs(keep=None))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('container_network_receive_bytes_total', result.stdout)
+
+    def test_keep_list_that_keeps_everything_fails(self):
+        result = self.scrape(bounded_jobs(keep='.+'))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('which nothing reads', result.stdout)
+
+    def test_keep_list_missing_a_hosting_metric_fails(self):
+        result = self.scrape(bounded_jobs(keep=KEEP_LIST.replace('|machine_memory_bytes', '')))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('discards `machine_memory_bytes`, which Hosting reads', result.stdout)
+
+    def test_keep_list_missing_an_alert_metric_fails(self):
+        """An alert armed against a cAdvisor metric the scrape discards could never fire."""
+        alert = dict(ALERT, alert='DiskByCadvisor', expr='container_fs_usage_bytes > 0')
+        result = self.scrape(bounded_jobs(), alerts=(ALERT, alert))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('discards `container_fs_usage_bytes`, which an alert rule reads', result.stdout)
+
+    def test_keep_list_carrying_an_alert_metric_passes(self):
+        alert = dict(ALERT, alert='DiskByCadvisor', expr='container_fs_usage_bytes > 0')
+        result = self.scrape(bounded_jobs(keep=KEEP_LIST + '|container_fs_usage_bytes'), alerts=(ALERT, alert))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_ci_pool_pods_scraped_fails(self):
+        result = self.scrape(bounded_jobs(pod_drop=None))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('`kubernetes-pods` still scrapes targets on the CI pool(s)', result.stdout)
+        self.assertNotIn('`kubernetes-nodes-cadvisor` still scrapes', result.stdout)
+
+    def test_ci_pool_drop_missing_one_pool_fails(self):
+        result = self.scrape(bounded_jobs(node_drop='cibuildu24|cibuildv6'))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('`kubernetes-nodes-cadvisor` still scrapes targets on the CI pool(s) cidind', result.stdout)
+
+    def test_drop_that_also_drops_the_system_pool_fails(self):
+        """Positive control on the drop: a rule that drops EVERY node is not a CI-pool drop."""
+        result = self.scrape(bounded_jobs(node_drop='.+'))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('`kubernetes-nodes-cadvisor` drops a target on the system pool', result.stdout)
+
+    def test_lost_default_job_fails(self):
+        """The values restate the whole list: dropping kubernetes-nodes loses kubelet_volume_stats_*."""
+        jobs = [j for j in bounded_jobs() if j['job_name'] != 'kubernetes-nodes']
+        result = self.scrape(jobs)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('are not the chart\'s own', result.stdout)
+
+    def test_default_job_altered_beyond_the_amendments_fails(self):
+        jobs = bounded_jobs()
+        jobs[0]['scrape_interval'] = '5m'
+        result = self.scrape(jobs)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('scrape job `kubernetes-nodes` differs from the chart\'s default', result.stdout)
+
+    def test_extra_cadvisor_metric_relabel_rule_fails(self):
+        """Only the keep-list is excused: a further rule (here a drop on namespace) is a change."""
+        jobs = bounded_jobs()
+        cadvisor = next(j for j in jobs if j['job_name'] == 'kubernetes-nodes-cadvisor')
+        cadvisor['metric_relabel_configs'].append(
+            {'action': 'drop', 'regex': 'memex.*', 'source_labels': ['namespace']})
+        result = self.scrape(jobs)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('scrape job `kubernetes-nodes-cadvisor` differs from the chart\'s default', result.stdout)
+
+    def test_no_scrape_config_in_render_fails(self):
+        values = {'prometheus': self.CLEAN['prometheus']}
+        result = self.run_checker(values, rendered=manifest(omit_scrape=True))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('the scrape bound was not checked', result.stdout)
+
+    def test_no_chart_defaults_fails(self):
+        result = self.scrape(bounded_jobs(), defaults=manifest(scrape_jobs=[]))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('could not be compared with the chart\'s own', result.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

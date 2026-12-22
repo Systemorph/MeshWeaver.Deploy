@@ -22,6 +22,13 @@ cover the components' different failure modes:
            limit, with request <= limit. Without a limit its growth is NODE memory pressure on the
            shared system pool (2026-12-18), not an OOMKill of Prometheus alone.
 
+  SCRAPE   the rendered scrape config must be BOUNDED (Deploy #735): the cAdvisor job keeps only
+           the metrics something reads (Hosting's samples and every cAdvisor name an alert rule
+           uses) and drops the ones nothing reads; the cAdvisor and pod jobs take no target on a CI
+           pool; and every job equals the chart's own default (a second render, with no values
+           file) apart from exactly those amendments — the values must restate the whole list,
+           so a job lost or mis-copied there is red here.
+
 Reports EVERY finding, never just the first, so one run tells you the whole story.
 
 Exit 0 = every leaf examined arrives unaltered AND the rendered Loki config is valid.
@@ -287,6 +294,178 @@ def verify_alert_rules(documents, values):
     return findings
 
 
+# 🚨 THE BOUNDED SCRAPE (Deploy #735). Prometheus's memory is its head series, and the chart's
+# default cAdvisor job hands it every metric cAdvisor exports from every node, the CI pools'
+# churning build pods included — on 2026-12-15..18 that grew to ~11 GB and took a system node down
+# (Systemorph/Memex#1399). The keep-list and the CI-pool drops in values.observability.yaml bound it;
+# this is what stops them silently disappearing, and what stops the keep-list starving a reader.
+#
+# The cAdvisor metrics something READS. A reader of a new one adds it here and to the keep-list in
+# the same change. Every cAdvisor name an alert rule uses is required on top of these (read from
+# the rendered rule file), so an alert can never be armed against a metric the scrape discards.
+CADVISOR_READ = (
+    # MeshWeaver.Plugins Hosting/InstanceAction/Source/ObservationQueries.cs (release + resource
+    # samples) and the estate's Grafana dashboards:
+    'container_memory_working_set_bytes',
+    'container_cpu_usage_seconds_total',
+    # ObservationQueries.cs, the node-pool capacity of a resource sample:
+    'machine_cpu_cores',
+    'machine_memory_bytes',
+)
+# cAdvisor names nothing reads, among the highest-cardinality ones (per interface, per device,
+# per state). A keep-list that lets these through bounds nothing.
+CADVISOR_UNREAD = (
+    'container_network_receive_bytes_total',
+    'container_fs_reads_bytes_total',
+    'container_memory_rss',
+    'container_tasks_state',
+    'container_blkio_device_usage_total',
+)
+CI_POOLS = ('cibuildu24', 'cibuildv6', 'cidind')
+CADVISOR_JOB = 'kubernetes-nodes-cadvisor'
+# The jobs that must take no target on a CI pool, and the target each one discovers.
+CI_FREE_JOBS = {
+    CADVISOR_JOB: 'node',
+    'kubernetes-pods': 'pod',
+    'kubernetes-pods-slow': 'pod-slow',
+}
+# The labels a CI-pool drop may test — the only relabel rule the amendment adds to a job.
+CI_PLACEMENT_LABELS = {'__meta_kubernetes_node_label_agentpool', '__meta_kubernetes_pod_node_name'}
+
+
+def relabel(labels, configs):
+    """Prometheus relabelling of one label set; None when a keep/drop discards it.
+
+    Only what decides SURVIVAL is modelled: keep, drop and replace (a replace can feed a later
+    keep/drop). labelmap/labeldrop/labelkeep/hashmod cannot discard a set, so they are skipped.
+    Regexes are fully anchored, as in Prometheus."""
+    labels = dict(labels)
+    for config in configs or []:
+        action = config.get('action', 'replace')
+        value = config.get('separator', ';').join(labels.get(s, '') for s in config.get('source_labels') or [])
+        pattern = config.get('regex', '(.*)')
+        # The chart writes `regex: true` unquoted: PyYAML reads a bool, Prometheus the string.
+        regex = re.compile(str(pattern).lower() if isinstance(pattern, bool) else str(pattern))
+        match = regex.fullmatch(value)
+        if action == 'keep' and not match:
+            return None
+        if action == 'drop' and match:
+            return None
+        if action == 'replace' and match and config.get('target_label'):
+            replacement = re.sub(r'\$\{?(\d+)\}?', r'\\g<\1>', str(config.get('replacement', '$1')))
+            labels[config['target_label']] = match.expand(replacement)
+    return labels
+
+
+def sample_target(kind, pool):
+    """A discovered target on a node of `pool`, carrying what the chart's relabelling reads."""
+    node = f'aks-{pool}-12345678-vmss000000'
+    if kind == 'node':
+        return {'__address__': '10.0.0.4:10250', '__meta_kubernetes_node_name': node,
+                '__meta_kubernetes_node_label_agentpool': pool}
+    return {'__address__': '10.1.0.9:8080', '__meta_kubernetes_pod_node_name': node,
+            '__meta_kubernetes_namespace': 'sample', '__meta_kubernetes_pod_name': 'sample-0',
+            '__meta_kubernetes_pod_phase': 'Running',
+            '__meta_kubernetes_pod_annotation_prometheus_io_port': '8080',
+            '__meta_kubernetes_pod_ip': '10.1.0.9',
+            ('__meta_kubernetes_pod_annotation_prometheus_io_scrape_slow' if kind == 'pod-slow'
+             else '__meta_kubernetes_pod_annotation_prometheus_io_scrape'): 'true'}
+
+
+def scrape_jobs(documents):
+    """The rendered scrape_configs, or None when the render carries no prometheus.yml."""
+    maps = [d for d in documents if d.get('kind') == 'ConfigMap'
+            and d.get('metadata', {}).get('name') == 'loki-prometheus-server']
+    if len(maps) != 1 or 'prometheus.yml' not in (maps[0].get('data') or {}):
+        return None, maps
+    return (yaml.safe_load(maps[0]['data']['prometheus.yml']) or {}).get('scrape_configs') or [], maps
+
+
+def without_amendments(job):
+    """A job with the #735 amendments taken out, to compare with the chart's default."""
+    job = dict(job)
+    name = job.get('job_name')
+    if name == CADVISOR_JOB:
+        # Excuse exactly the ONE keep-list rule, never the whole block: any other metric_relabel
+        # rule (a drop on `namespace`, say) would discard real samples that the keep-list
+        # simulation, which sees only `__name__`, cannot notice — so it must differ, and red.
+        rules = job.get('metric_relabel_configs') or []
+        if len(rules) == 1 and rules[0].get('action') == 'keep' and rules[0].get('source_labels') == ['__name__']:
+            job.pop('metric_relabel_configs')
+    if name in CI_FREE_JOBS:
+        job['relabel_configs'] = [
+            r for r in job.get('relabel_configs') or []
+            if not (r.get('action') == 'drop' and set(r.get('source_labels') or []) <= CI_PLACEMENT_LABELS)]
+    return job
+
+
+def verify_prometheus_scrape(documents, default_documents):
+    """The rendered scrape config must be bounded as Deploy #735 declares, and otherwise default."""
+    jobs, maps = scrape_jobs(documents)
+    if jobs is None:
+        return [f'the render holds {len(maps)} ConfigMap/loki-prometheus-server carrying `prometheus.yml` '
+                f'(expected exactly one) — the scrape bound was not checked']
+    findings = []
+    by_name = {j.get('job_name'): j for j in jobs}
+
+    # 1. Nothing lost or mis-copied: the values restate the chart's whole list.
+    defaults, _ = scrape_jobs(default_documents)
+    if not defaults:
+        findings.append('the chart-defaults render carries no scrape job, so the scrape config could not '
+                        'be compared with the chart\'s own')
+    else:
+        want = [j.get('job_name') for j in defaults]
+        got = [j.get('job_name') for j in jobs]
+        if got != want:
+            findings.append(f'the rendered scrape jobs {got} are not the chart\'s own {want} — a job was '
+                            f'lost, added or reordered where the values restate the list')
+        for default in defaults:
+            name = default.get('job_name')
+            if name in by_name and without_amendments(by_name[name]) != default:
+                findings.append(f'scrape job `{name}` differs from the chart\'s default by more than the '
+                                f'Deploy #735 amendments (a CI-pool drop, the cAdvisor keep-list)')
+
+    # 2. The keep-list.
+    cadvisor = by_name.get(CADVISOR_JOB)
+    if cadvisor is None:
+        findings.append(f'no `{CADVISOR_JOB}` job renders — the keep-list has nothing to bound')
+    else:
+        metric_relabels = cadvisor.get('metric_relabel_configs') or []
+        alert_names = set()
+        rule_text = (maps[0].get('data') or {}).get('alerting_rules.yml') or ''
+        for group in (yaml.safe_load(rule_text) or {}).get('groups', []) or []:
+            for rule in group.get('rules', []) or []:
+                alert_names |= set(re.findall(r'\b(?:container|machine)_[a-z_]+', str(rule.get('expr', ''))))
+        required = sorted(set(CADVISOR_READ) | alert_names)
+        for metric in required:
+            if relabel({'__name__': metric, 'container': 'sample'}, metric_relabels) is None:
+                findings.append(f'`{CADVISOR_JOB}` discards `{metric}`, which '
+                                + ('an alert rule reads' if metric in alert_names else 'Hosting reads')
+                                + ' — add it to the keep-list')
+        let_through = [m for m in CADVISOR_UNREAD
+                       if relabel({'__name__': m, 'container': 'sample'}, metric_relabels) is not None]
+        if let_through:
+            findings.append(f'`{CADVISOR_JOB}` keeps {", ".join(let_through)}, which nothing reads — its '
+                            f'metric_relabel_configs must keep ONLY the read metrics (Deploy #735)')
+
+    # 3. No CI-pool target; the same target on the system pool must survive (the positive control
+    #    that the drop is the CI pool's, not something else's).
+    for name, kind in CI_FREE_JOBS.items():
+        job = by_name.get(name)
+        if job is None:
+            findings.append(f'no `{name}` job renders — its CI-pool drop was not checked')
+            continue
+        configs = job.get('relabel_configs') or []
+        if relabel(sample_target(kind, 'system'), configs) is None:
+            findings.append(f'`{name}` drops a target on the system pool — the CI-pool drop is too wide, '
+                            f'or this check\'s sample target no longer matches the job')
+        kept = [p for p in CI_POOLS if relabel(sample_target(kind, p), configs) is not None]
+        if kept:
+            findings.append(f'`{name}` still scrapes targets on the CI pool(s) {", ".join(kept)} '
+                            f'(Deploy #735)')
+    return findings
+
+
 def leaves(node, prefix=()):
     """Every scalar leaf under a mapping, as (path tuple, value)."""
     if isinstance(node, dict):
@@ -313,12 +492,13 @@ def run(command, stdin=None):
     return subprocess.run(command, input=stdin, capture_output=True, text=True)
 
 
-def render(chart, version, values_paths):
+def render(chart, version, values_paths, extra=()):
     command = ["helm", "template", "loki", chart, "--namespace", "monitoring"]
     if version:
         command += ["--version", version]
     for path in values_paths:
         command += ["-f", path]
+    command += list(extra)
     result = run(command)
     if result.returncode != 0:
         print(f"::error::`{' '.join(command)}` failed — the chart could not be rendered, so NOTHING "
@@ -467,6 +647,11 @@ def main():
     findings += verify_prometheus_placement(documents, effective_values)
     findings += verify_loki_placement(documents, effective_values)
     findings += verify_alert_rules(documents, effective_values)
+    # The chart's own defaults, rendered beside the values: the baseline the restated scrape list
+    # is compared with. Prometheus is off by default in loki-stack, hence the one --set.
+    default_documents = [d for d in yaml.safe_load_all(
+        render(chart, version, [], ["--set", "prometheus.enabled=true"])) if d]
+    findings += verify_prometheus_scrape(documents, default_documents)
 
     # The binary half. Unconditional: it does not ask whether anyone set `loki.config`, because the
     # defaults the chart supplies are just as capable of being invalid as anything we add.
@@ -495,7 +680,8 @@ def main():
           f"Loki binary itself (the check that carries {', '.join(verbatim)}, whose chart merges "
           f"`config` through verbatim). Prometheus retention matches its declared CLI settings "
           f"and uses at most 80% of its rendered PVC capacity; every declared alert renders as "
-          f"declared; its memory request and limit and its placement render as declared.")
+          f"declared; its memory request and limit and its placement render as declared; the scrape "
+          f"is bounded (cAdvisor keep-list, no CI-pool target) and otherwise the chart's default.")
     return 0
 
 
