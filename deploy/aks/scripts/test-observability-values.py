@@ -66,7 +66,18 @@ DEFAULT_JOBS = [
     {'job_name': 'kubernetes-pods-slow', 'relabel_configs': [
         {'action': 'keep', 'regex': True,
          'source_labels': ['__meta_kubernetes_pod_annotation_prometheus_io_scrape_slow']}]},
+    {'job_name': 'kubernetes-apiservers', 'scheme': 'https'},
+    {'job_name': 'kubernetes-service-endpoints', 'honor_labels': True},
 ]
+# The one metric_relabel rule each of these jobs carries (Memex#1399), restated here on purpose: a
+# change to the checker's own table must be made twice, knowingly.
+JOB_RULES = {
+    'kubernetes-apiservers': {'action': 'keep', 'regex': 'apiserver_requested_deprecated_apis',
+                              'source_labels': ['__name__']},
+    'kubernetes-nodes': {'action': 'keep', 'regex': 'kubelet_volume_stats_.+', 'source_labels': ['__name__']},
+    'kubernetes-service-endpoints': {'action': 'drop', 'source_labels': ['namespace', 'pod'],
+                                     'regex': 'monitoring;loki-prometheus-server-78cd68884f-.+'},
+}
 KEEP_LIST = ('container_cpu_usage_seconds_total|container_memory_working_set_bytes|'
              'container_spec_memory_limit_bytes|machine_cpu_cores|machine_memory_bytes')
 CI = 'cibuildu24|cibuildv6|cidind'
@@ -76,6 +87,8 @@ def bounded_jobs(keep=KEEP_LIST, node_drop=CI, pod_drop=f'aks-({CI})-.+'):
     """DEFAULT_JOBS as values.observability.yaml amends them; None leaves that amendment out."""
     jobs = copy.deepcopy(DEFAULT_JOBS)
     for job in jobs:
+        if job['job_name'] in JOB_RULES:
+            job['metric_relabel_configs'] = [copy.deepcopy(JOB_RULES[job['job_name']])]
         if job['job_name'] == 'kubernetes-nodes-cadvisor':
             if node_drop is not None:
                 job['relabel_configs'].insert(0, {'action': 'drop', 'regex': node_drop,
@@ -654,6 +667,47 @@ class CheckerVerdictTest(unittest.TestCase):
         result = self.scrape(jobs)
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('scrape job `kubernetes-nodes-cadvisor` differs from the chart\'s default', result.stdout)
+
+    # --- The other jobs' one rule (Memex#1399) ------------------------------------------------
+    def with_job_rule(self, name, change):
+        jobs = bounded_jobs()
+        change(next(j for j in jobs if j['job_name'] == name))
+        return self.scrape(jobs)
+
+    def test_job_without_its_rule_fails(self):
+        for name in JOB_RULES:
+            with self.subTest(job=name):
+                result = self.with_job_rule(name, lambda j: j.pop('metric_relabel_configs'))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f'`{name}` does not carry exactly its declared metric_relabel rule', result.stdout)
+
+    def test_pod_drop_widened_to_live_pods_fails(self):
+        """The drop names ONE retired ReplicaSet: reaching any live pod would blind the fleet watch."""
+        for regex in ('monitoring;.+', '.+;loki-prometheus-server-.+', '.+'):
+            with self.subTest(regex=regex):
+                result = self.with_job_rule('kubernetes-service-endpoints',
+                                            lambda j: j['metric_relabel_configs'][0].update(regex=regex))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn('`kubernetes-service-endpoints` does not carry exactly', result.stdout)
+
+    def test_second_rule_beside_the_declared_one_fails(self):
+        result = self.with_job_rule('kubernetes-service-endpoints', lambda j: j['metric_relabel_configs'].append(
+            {'action': 'drop', 'source_labels': ['__name__'], 'regex': 'kube_deployment_.+'}))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('scrape job `kubernetes-service-endpoints` differs from the chart\'s default', result.stdout)
+
+    def test_alert_on_a_discarded_kubelet_or_apiserver_metric_fails(self):
+        for job, metric in (('kubernetes-nodes', 'kubelet_running_pods'),
+                            ('kubernetes-apiservers', 'apiserver_request_total')):
+            with self.subTest(metric=metric):
+                result = self.scrape(bounded_jobs(), alerts=(ALERT, dict(ALERT, alert='Other', expr=f'{metric} > 1')))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f'`{job}` discards `{metric}`, which an alert rule reads', result.stdout)
+
+    def test_alert_on_a_kept_volume_metric_passes(self):
+        result = self.scrape(bounded_jobs(), alerts=(
+            ALERT, dict(ALERT, alert='Other', expr='kubelet_volume_stats_available_bytes{namespace="a"} < 1')))
+        self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_no_scrape_config_in_render_fails(self):
         values = {'prometheus': self.CLEAN['prometheus']}

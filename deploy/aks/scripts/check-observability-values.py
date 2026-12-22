@@ -22,7 +22,8 @@ cover the components' different failure modes:
            limit, with request <= limit. Without a limit its growth is NODE memory pressure on the
            shared system pool (2026-12-18), not an OOMKill of Prometheus alone.
 
-  SCRAPE   the rendered scrape config must be BOUNDED (Deploy #735): the cAdvisor job keeps only
+  SCRAPE   the rendered scrape config must be BOUNDED (Deploy #735, Memex#1399): the API server and kubelet jobs keep only
+           their read metrics, one retired ReplicaSet's pods are dropped, the cAdvisor job keeps only
            the metrics something reads (Hosting's samples and every cAdvisor name an alert rule
            uses) and drops the ones nothing reads; the cAdvisor and pod jobs take no target on a CI
            pool; and every job equals the chart's own default (a second render, with no values
@@ -321,6 +322,18 @@ CADVISOR_UNREAD = (
     'container_tasks_state',
     'container_blkio_device_usage_total',
 )
+# The other jobs' ONE metric_relabel rule (Memex#1399), exactly as declared. Compared whole, so a rule
+# that is widened, narrowed or lost is red.
+RETIRED_PODS = r'monitoring;loki-prometheus-server-78cd68884f-.+'
+JOB_RULES = {
+    'kubernetes-apiservers': {'action': 'keep', 'source_labels': ['__name__'],
+                              'regex': 'apiserver_requested_deprecated_apis'},
+    'kubernetes-nodes': {'action': 'keep', 'source_labels': ['__name__'], 'regex': 'kubelet_volume_stats_.+'},
+    'kubernetes-service-endpoints': {'action': 'drop', 'source_labels': ['namespace', 'pod'],
+                                     'regex': RETIRED_PODS},
+}
+# The metric prefix an alert can only read through that job.
+KEEP_JOB_PREFIX = {'kubernetes-apiservers': 'apiserver', 'kubernetes-nodes': 'kubelet'}
 CI_POOLS = ('cibuildu24', 'cibuildv6', 'cidind')
 CADVISOR_JOB = 'kubernetes-nodes-cadvisor'
 # The jobs that must take no target on a CI pool, and the target each one discovers.
@@ -421,13 +434,13 @@ def unresolved_name_matchers(expr):
     return found
 
 
-def expression_metrics(expr):
-    """The cAdvisor metric NAMES a PromQL expression selects.
+def expression_metrics(expr, prefixes='container|machine'):
+    """The metric NAMES with one of `prefixes` (cAdvisor's by default) a PromQL expression selects.
 
     Only selector positions count: a label of the same shape (`container_name` in a matcher, a
     grouping or an `on (...)` list) is not a scraped metric, and demanding it on the keep-list
     would be a red nothing can satisfy."""
-    token = r'(?<![\w:])(?:container|machine)_\w+(?![\w:])'
+    token = rf'(?<![\w:])(?:{prefixes})_\w+(?![\w:])'
     # A metric can be named through the `__name__` label, so read those values before they go.
     names = {n for value in re.findall(rf'__name__\s*=~?\s*({PROMQL_STRING})', expr) for n in re.findall(token, value)}
     expr = re.sub(PROMQL_STRING, '""', expr)
@@ -448,6 +461,8 @@ def without_amendments(job):
         rules = job.get('metric_relabel_configs') or []
         if len(rules) == 1 and rules[0].get('action') == 'keep' and rules[0].get('source_labels') == ['__name__']:
             job.pop('metric_relabel_configs')
+    if name in JOB_RULES and job.get('metric_relabel_configs') == [JOB_RULES[name]]:
+        job.pop('metric_relabel_configs')
     if name in CI_FREE_JOBS:
         job['relabel_configs'] = [
             r for r in job.get('relabel_configs') or [] if not is_ci_pool_drop(r)]
@@ -480,8 +495,8 @@ def verify_prometheus_scrape(documents, default_documents):
             name = default.get('job_name')
             if name in by_name and without_amendments(by_name[name]) != default:
                 findings.append(f'scrape job `{name}` differs from the chart\'s default by more than the '
-                                f'Deploy #735 amendments (a drop of exactly the CI pools '
-                                f'{", ".join(CI_POOLS)}; the cAdvisor keep-list)')
+                                f'declared amendments (a drop of exactly the CI pools '
+                                f'{", ".join(CI_POOLS)}; the cAdvisor keep-list; the one rule of each job in JOB_RULES)')
 
     # 2. The keep-list.
     cadvisor = by_name.get(CADVISOR_JOB)
@@ -510,6 +525,19 @@ def verify_prometheus_scrape(documents, default_documents):
         if let_through:
             findings.append(f'`{CADVISOR_JOB}` keeps {", ".join(let_through)}, which nothing reads — its '
                             f'metric_relabel_configs must keep ONLY the read metrics (Deploy #735)')
+
+    # 2b. The other jobs' one rule, and every alert metric those jobs must still deliver.
+    for name, rule in JOB_RULES.items():
+        configs = (by_name.get(name) or {}).get('metric_relabel_configs')
+        if configs != [rule]:
+            findings.append(f'`{name}` does not carry exactly its declared metric_relabel rule '
+                            f'({rule["action"]} {rule["regex"]}) — its series are not bounded as declared (Memex#1399)')
+    for group in (yaml.safe_load((maps[0].get('data') or {}).get('alerting_rules.yml') or '') or {}).get('groups', []) or []:
+        for alert in group.get('rules', []) or []:
+            for name, prefix in KEEP_JOB_PREFIX.items():
+                for metric in sorted(expression_metrics(str(alert.get('expr', '')), prefix)):
+                    if relabel({'__name__': metric}, (by_name.get(name) or {}).get('metric_relabel_configs')) is None:
+                        findings.append(f'`{name}` discards `{metric}`, which an alert rule reads — widen its keep rule')
 
     # 3. No CI-pool target; the same target on the system pool must survive (the positive control
     #    that the drop is the CI pool's, not something else's).
