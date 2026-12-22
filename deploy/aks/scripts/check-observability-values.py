@@ -397,6 +397,30 @@ def is_ci_pool_drop(rule):
     return match is not None and sorted(match[1].split('|')) == sorted(CI_POOLS)
 
 
+# PromQL's three string forms.
+PROMQL_STRING = r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`'
+
+
+def unresolved_name_matchers(expr):
+    """The `__name__` matchers whose cAdvisor metrics cannot be listed from the expression.
+
+    `{__name__=~"container_.*"}` names no metric, so what it reads could never be demanded on the
+    keep-list. A pattern that cannot reach a container_/machine_ name is nobody's business here."""
+    found = []
+    for operator, quoted in re.findall(rf'__name__\s*(=~|!~|!=|=)\s*({PROMQL_STRING})', expr):
+        value = quoted[1:-1]
+        if operator in ('!=', '!~'):
+            found.append(f'__name__{operator}{quoted}')
+            continue
+        for alternative in value.split('|') if operator == '=~' else ():
+            literal = re.match(r'[\w:]*', alternative)[0]
+            if literal != alternative and any(
+                    literal.startswith(p) or p.startswith(literal) for p in ('container_', 'machine_')):
+                found.append(f'__name__{operator}{quoted}')
+                break
+    return found
+
+
 def expression_metrics(expr):
     """The cAdvisor metric NAMES a PromQL expression selects.
 
@@ -404,10 +428,9 @@ def expression_metrics(expr):
     grouping or an `on (...)` list) is not a scraped metric, and demanding it on the keep-list
     would be a red nothing can satisfy."""
     token = r'(?<![\w:])(?:container|machine)_\w+(?![\w:])'
-    string = r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`'
     # A metric can be named through the `__name__` label, so read those values before they go.
-    names = {n for value in re.findall(rf'__name__\s*=~?\s*({string})', expr) for n in re.findall(token, value)}
-    expr = re.sub(string, '""', expr)
+    names = {n for value in re.findall(rf'__name__\s*=~?\s*({PROMQL_STRING})', expr) for n in re.findall(token, value)}
+    expr = re.sub(PROMQL_STRING, '""', expr)
     expr = re.sub(r'#.*', '', expr)
     expr = re.sub(r'\{[^{}]*\}', '', expr)
     expr = re.sub(r'\b(?:by|without|on|ignoring|group_left|group_right)\s*\([^()]*\)', '', expr)
@@ -470,7 +493,12 @@ def verify_prometheus_scrape(documents, default_documents):
         rule_text = (maps[0].get('data') or {}).get('alerting_rules.yml') or ''
         for group in (yaml.safe_load(rule_text) or {}).get('groups', []) or []:
             for rule in group.get('rules', []) or []:
-                alert_names |= expression_metrics(str(rule.get('expr', '')))
+                expr = str(rule.get('expr', ''))
+                alert_names |= expression_metrics(expr)
+                for matcher in unresolved_name_matchers(expr):
+                    findings.append(f'alert `{rule.get("alert") or rule.get("record")}` selects metrics by '
+                                    f'`{matcher}`, so the cAdvisor metrics it reads cannot be checked against '
+                                    f'the keep-list — name them')
         required = sorted(set(CADVISOR_READ) | alert_names)
         for metric in required:
             if relabel({'__name__': metric, 'container': 'sample'}, metric_relabels) is None:

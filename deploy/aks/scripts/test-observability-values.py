@@ -615,6 +615,22 @@ class CheckerVerdictTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('discards `container_fs_usage_bytes`, which an alert rule reads', result.stdout)
 
+    def test_name_label_pattern_that_lists_no_metric_fails(self):
+        """A wildcard over cAdvisor names reads metrics nobody can hold against the keep-list."""
+        for matcher in ('=~"container_.*"', '=~"machine_memory_bytes|container_fs_.+"', '=~".+_bytes"', '!="up"'):
+            with self.subTest(matcher=matcher):
+                alert = dict(ALERT, alert='ByPattern', expr='{__name__%s} > 0' % matcher)
+                result = self.scrape(bounded_jobs(), alerts=(ALERT, alert))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn('alert `ByPattern` selects metrics by', result.stdout)
+
+    def test_name_label_pattern_that_can_be_resolved_passes(self):
+        for matcher in ('=~"machine_cpu_cores|machine_memory_bytes"', '=~"kube_pod_.*"'):
+            with self.subTest(matcher=matcher):
+                alert = dict(ALERT, alert='ByPattern', expr='{__name__%s} > 0' % matcher)
+                result = self.scrape(bounded_jobs(), alerts=(ALERT, alert))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_lost_default_job_fails(self):
         """The values restate the whole list: dropping kubernetes-nodes loses kubelet_volume_stats_*."""
         jobs = [j for j in bounded_jobs() if j['job_name'] != 'kubernetes-nodes']
