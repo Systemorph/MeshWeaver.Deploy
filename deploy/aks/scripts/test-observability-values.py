@@ -720,6 +720,20 @@ class CheckerVerdictTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('could not be compared with the chart\'s own', result.stdout)
 
+    # --- ALERTMANAGER (Deploy #665): a firing alert must reach a person ----------------------------
+    def test_alertmanager_without_a_receiver_integration_fails(self):
+        """LokiDown fired for ~41 h and reached nobody: the chart default Alertmanager has a receiver
+        with NO integration. The render must carry a receiver with one (webhook/email/slack/...),
+        reached by the route, or the gate is red. Red on main by construction."""
+        alertmanager = {'route': {'receiver': 'default-receiver'},
+                        'receivers': [{'name': 'default-receiver'}]}
+        documents = list(yaml.safe_load_all(manifest()))
+        documents.append({'kind': 'ConfigMap', 'metadata': {'name': 'loki-prometheus-alertmanager'},
+                          'data': {'alertmanager.yml': yaml.safe_dump(alertmanager)}})
+        result = self.run_checker(self.CLEAN, rendered=yaml.safe_dump_all(documents))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('Alertmanager', result.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()
