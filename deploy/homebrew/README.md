@@ -72,7 +72,12 @@ memex-local up        # or `update` on an existing install
 ```
 
 `~/.memex-local/registry.yaml` (0600) then carries `pluginCatalog.registryUrl` /
-`instanceId` — and the bootstrap key, when one was given; `helm_deploy` layers it last. On
+`instanceId`, the same registry as the NAMED source `pluginCatalog.registries[{name: Plugins, url, ref}]`, and
+the bootstrap key, when one was given; `helm_deploy` layers it last. 🚨 The name is what makes anything install:
+every `InstallByDefault` entry is `<Source>/<Package>` (the fleet-host template's `Plugins/Hosting`, the wizard's
+`Plugins/*`), and the platform matches `<Source>` against its registries' NAMES; with `registryUrl` alone the one
+source is named by its URL and nothing matched (MeshWeaver.Deploy#742). A file written before that fix is rewritten
+by `helm_deploy` on the next `up`/`update` with its URL, key and id kept. On
 first boot the portal registers itself (presenting the key **once** if it has one), is issued
 its own instance key (stored encrypted in its database, so it survives every `update`),
 installs everything it is granted and lands the modules; `verify --repair` performs the one
@@ -84,8 +89,8 @@ ask for — see
 
 **What installs at first boot in registry mode is the first-run wizard's decision, not the
 chart's.** `helm_deploy` clears the chart's `pluginCatalog.installByDefault` (`["Plugins/*"]`)
-in this mode: the registry source is named by its URL, so that pattern named a source the
-install does not have (`[DefaultInstall] 1 InstallByDefault pattern(s) name a source this
+in this mode: when the registry source was still named by its URL (before #742), that pattern named a source the
+install did not have (`[DefaultInstall] 1 InstallByDefault pattern(s) name a source this
 installation does not have`) while overriding the packages the person ticked in the wizard.
 The instance manifest the wizard writes carries the selection instead. Self-registry mode keeps
 its per-source `<name>/*` entries.
