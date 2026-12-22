@@ -273,7 +273,7 @@ prometheus:
         memory: 6Gi
       limits:
         memory: 10Gi
-    # Bound the TSDB before the 8 GiB volume fills. Time retention alone can stall:
+    # Bound the TSDB before the volume fills. Time retention alone can stall:
     # its cutoff advances with the newest compacted block, and compaction needs
     # free disk. Keep 25% available for WAL/head growth and temporary compaction
     # files. Prometheus removes the oldest complete blocks when either bound wins.
@@ -282,9 +282,13 @@ prometheus:
     # does nothing for it. install-observability.sh detects that crash and clears the TSDB
     # (disposable metrics) before upgrading — see its "full volume" section.
     retention: 15d
+    # 📏 16Gi, not 8Gi (2026-12-22, Systemorph/Memex#1399): on 12-22 the 8Gi claim had 1.08 GB free of
+    # 8.35 GB (Ops/Actions/nodeevents-monitoring-8230-prom-down-20261222), because it carries two
+    # TSDBs that cannot be replayed, and a third one with a 2GB budget does not fit beside them. The
+    # claim belongs to a Deployment, so helm grows it in place; it can never shrink again.
     persistentVolume:
       enabled: true
-      size: 8Gi
+      size: 16Gi
     # 🆕 A FRESH TSDB BESIDE THE OLD ONE, DELETING NOTHING (2026-12-21, Systemorph/Memex#1399). The
     # TSDB at the volume root (/data: blocks up to 2026-12-18 00:00Z plus a WAL of the ~11 GB head
     # that died on 12-18) cannot be replayed inside 10Gi, and a Prometheus that never finishes the
@@ -292,11 +296,17 @@ prometheus:
     # 12-19 07:01Z). Pointing --storage.tsdb.path at a NEW directory on the same claim starts an
     # empty TSDB. The old one stays on the disk, untouched, so this is not a delete. Removing this key
     # points back at it. Clearing /data's old blocks and WAL for good is the owner's decision. Until
-    # that happens, the old ~5.4 GB shares this 8 GiB volume, hence the 2GB budget below.
-    storagePath: /data/tsdb-20261221
+    # that happens, the old TSDBs share this volume, hence the 2GB budget below.
+    # 🚨 A FRESH TSDB ALONE WAS NOT THE CURE. tsdb-20261221 ran about 19.5 h under the UNBOUNDED scrape;
+    # its server was OOMKilled at 10Gi on 2026-12-22 ~15:01Z and then on every restart at "Replaying
+    # WAL" (13 restarts by 15:50Z). The scrape bound below (serverFiles, Deploy #735) had been declared
+    # but not applied, and it cannot shrink a WAL already on disk. So the release that applies it must
+    # ALSO start on an empty directory: tsdb-20261222. Nothing is deleted; both old TSDBs stay.
+    storagePath: /data/tsdb-20261222
     extraArgs:
-      # 2GB, not 6GB, while the old TSDB (~5.4 GB on 12-21) still sits at the volume root:
-      # 5.4 + 2 GB stays inside 8 GiB (8.59 GB). Back to 6GB once the old TSDB is cleared.
+      # 2GB, not 6GB, while two old TSDBs (~7.3 GB together on 12-22) still sit on the volume:
+      # 7.3 + 2 GB leaves about 7 GB of 16Gi (17.2 GB) for the WAL and compaction. Back to 6GB once
+      # the old TSDBs are cleared.
       storage.tsdb.retention.size: 2GB
   alertmanager:
     nodeSelector:
@@ -574,7 +584,7 @@ prometheus:
     # included, whose short-lived build pods mint new series all day. On 2026-12-15..18 the process
     # grew to ~11 GB, took a system node with it, and left a WAL no 10Gi container could replay.
     #
-    # Two amendments, and nothing else differs from the chart's defaults:
+    # Five amendments, and nothing else differs from the chart's defaults:
     #   1. kubernetes-nodes-cadvisor keeps ONLY the cAdvisor names something reads:
     #        container_memory_working_set_bytes, container_cpu_usage_seconds_total,
     #        machine_cpu_cores, machine_memory_bytes — MeshWeaver.Plugins
@@ -586,13 +596,17 @@ prometheus:
     #      CI pools (cibuildu24, cibuildv6, cidind). Promtail is kept off those pools for the same
     #      reason (see the promtail section). The CI namespaces are still read: every CI query in
     #      ObservationQueries.cs is kube-state-metrics, scraped by kubernetes-service-endpoints.
-    # Untouched on purpose: kubernetes-nodes (kubelet metrics, incl. kubelet_volume_stats_* for the
-    # log-store disk alerts above and Hosting's volume reads) and kubernetes-service-endpoints
-    # (kube-state-metrics and node-exporter, which the fleet watch and the dashboards read).
+    #   3. kubernetes-nodes keeps ONLY kubelet_volume_stats_*: the log-store disk alerts above and
+    #      Hosting's volume reads. No other kubelet metric has a reader.
+    #   4. kubernetes-apiservers keeps ONLY apiserver_requested_deprecated_apis. No alert, dashboard or
+    #      Hosting query reads any other API server metric (hosting-aks-upgrade asks the server itself).
+    #   5. kubernetes-service-endpoints drops the pods of ONE retired ReplicaSet, all of them Evicted.
+    # Every other kube-state-metrics and node-exporter series is kept: the promotion check, the fleet
+    # watch and the dashboards read them.
     #
     # Why the WHOLE list is here: the prometheus subchart (19.7.2) has no per-job override, and Helm
     # replaces a list rather than merging it. So this is the chart's own `scrape_configs`, copied from
-    # its render, with the two amendments marked ↓ AMENDED. check-observability-values.py renders the
+    # its render, with the amendments marked ↓ AMENDED. check-observability-values.py renders the
     # chart's defaults beside this file and fails if any job differs from them other than by those
     # amendments, if a job is lost, if a required metric is not kept, or if a CI-pool target survives.
     prometheus.yml:
@@ -616,6 +630,12 @@ prometheus:
         tls_config:
           ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
           insecure_skip_verify: true
+        # ↓ AMENDED (Memex#1399): nothing reads the API server's histograms through Prometheus.
+        metric_relabel_configs:
+        - action: keep
+          source_labels:
+          - __name__
+          regex: apiserver_requested_deprecated_apis
       - job_name: kubernetes-nodes
         bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
         kubernetes_sd_configs:
@@ -634,6 +654,12 @@ prometheus:
         tls_config:
           ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
           insecure_skip_verify: true
+        # ↓ AMENDED (Memex#1399): only the volume readings of the kubelet have a reader.
+        metric_relabel_configs:
+        - action: keep
+          source_labels:
+          - __name__
+          regex: kubelet_volume_stats_.+
       - job_name: kubernetes-nodes-cadvisor
         bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
         kubernetes_sd_configs:
@@ -711,6 +737,15 @@ prometheus:
           source_labels:
           - __meta_kubernetes_pod_node_name
           target_label: node
+        # ↓ AMENDED (Memex#1399): 3,472 Evicted pods of ONE retired Prometheus ReplicaSet (2026-12-18).
+        #   kube-state-metrics v2.8.0 exports about 22 series for each, forever. Only that exact
+        #   ReplicaSet of `monitoring` is dropped. Remove this rule once those pods are deleted.
+        metric_relabel_configs:
+        - action: drop
+          source_labels:
+          - namespace
+          - pod
+          regex: monitoring;loki-prometheus-server-78cd68884f-.+
       - job_name: kubernetes-service-endpoints-slow
         honor_labels: true
         kubernetes_sd_configs:
