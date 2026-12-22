@@ -79,7 +79,7 @@ here. Operations on a running instance go through the control instance's Hosting
 | Instance | URL | MCP server | Role |
 |---|---|---|---|
 | **The public instance** | its URL is in your MCP configuration | `memex` | Public cloud and the plugin registry. |
-| **The control instance** | its URL is in your MCP configuration | `systemorph` / `control` | Owns the `Deployments/<name>` records and executes `Hosting/InstanceAction`s — the ONLY authoritative deployment record. |
+| **The control instance** | its URL is in your MCP configuration | `control` | Owns the `Deployments/<name>` records and executes `Hosting/InstanceAction`s — the ONLY authoritative deployment record. |
 | **Local** | `http://memex.localhost` | `memexlocal` | `memex-local` on your Mac. |
 
 Read the `meshweaver://reference/tools` MCP resource (`tools-reference`) for the full tool and
