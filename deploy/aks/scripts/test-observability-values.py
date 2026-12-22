@@ -584,6 +584,53 @@ class CheckerVerdictTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('`kubernetes-nodes-cadvisor` drops a target on the system pool', result.stdout)
 
+    def test_drop_widened_beyond_the_ci_pools_fails(self):
+        """Deploy #747: a drop that also names a further pool, or a wildcard over CI-like names,
+        unsamples that pool. The system-pool control cannot see it, so the regex itself is read."""
+        for extra in ('spot', 'gpu', 'cibuild.*'):
+            for change, job in ((dict(node_drop=f'{CI}|{extra}'), 'kubernetes-nodes-cadvisor'),
+                                (dict(pod_drop=f'aks-({CI}|{extra})-.+'), 'kubernetes-pods'),
+                                (dict(pod_drop=f'aks-({CI}|{extra})-.+'), 'kubernetes-pods-slow')):
+                with self.subTest(job=job, extra=extra):
+                    result = self.scrape(bounded_jobs(**change))
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn(f'scrape job `{job}` differs from the chart\'s default', result.stdout)
+
+    def test_ci_pool_drop_in_another_order_passes(self):
+        reordered = '|'.join(reversed(CI.split('|')))
+        result = self.scrape(bounded_jobs(node_drop=reordered, pod_drop=f'aks-({reordered})-.+'))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_label_shaped_like_a_metric_is_not_required(self):
+        """A label named container_* is not a scraped metric: demanding it is an unfixable red."""
+        alert = dict(ALERT, alert='PortalMemory', expr=(
+            'sum by (container_name) (container_memory_working_set_bytes{container_name="container_x"})'
+            ' / on (container_name) group_left (machine_id) machine_memory_bytes > 1'))
+        result = self.scrape(bounded_jobs(), alerts=(ALERT, alert))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_metric_named_through_the_name_label_is_required(self):
+        alert = dict(ALERT, alert='DiskByName', expr='{__name__="container_fs_usage_bytes"} > 0')
+        result = self.scrape(bounded_jobs(), alerts=(ALERT, alert))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('discards `container_fs_usage_bytes`, which an alert rule reads', result.stdout)
+
+    def test_name_label_pattern_that_lists_no_metric_fails(self):
+        """A wildcard over cAdvisor names reads metrics nobody can hold against the keep-list."""
+        for matcher in ('=~"container_.*"', '=~"machine_memory_bytes|container_fs_.+"', '=~".+_bytes"', '!="up"'):
+            with self.subTest(matcher=matcher):
+                alert = dict(ALERT, alert='ByPattern', expr='{__name__%s} > 0' % matcher)
+                result = self.scrape(bounded_jobs(), alerts=(ALERT, alert))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn('alert `ByPattern` selects metrics by', result.stdout)
+
+    def test_name_label_pattern_that_can_be_resolved_passes(self):
+        for matcher in ('=~"machine_cpu_cores|machine_memory_bytes"', '=~"kube_pod_.*"'):
+            with self.subTest(matcher=matcher):
+                alert = dict(ALERT, alert='ByPattern', expr='{__name__%s} > 0' % matcher)
+                result = self.scrape(bounded_jobs(), alerts=(ALERT, alert))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_lost_default_job_fails(self):
         """The values restate the whole list: dropping kubernetes-nodes loses kubelet_volume_stats_*."""
         jobs = [j for j in bounded_jobs() if j['job_name'] != 'kubernetes-nodes']
@@ -612,7 +659,7 @@ class CheckerVerdictTest(unittest.TestCase):
         values = {'prometheus': self.CLEAN['prometheus']}
         result = self.run_checker(values, rendered=manifest(omit_scrape=True))
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn('the scrape bound was not checked', result.stdout)
+        self.assertIn('carries no `prometheus.yml` — the scrape bound was not checked', result.stdout)
 
     def test_no_chart_defaults_fails(self):
         result = self.scrape(bounded_jobs(), defaults=manifest(scrape_jobs=[]))
