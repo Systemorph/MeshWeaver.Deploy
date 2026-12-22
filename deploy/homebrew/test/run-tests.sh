@@ -4133,6 +4133,46 @@ rm -f "$RK/home/.memex-local/registry.yaml"; printf 'mwr_fleet-coupon-NEVER-PRIN
 [ ! -e "$RK/home/.memex-local/registry.yaml" ] && case "$RKO" in *"not in REGISTRY MODE"*) true ;; *) false ;; esac \
   && ok "fleet join: outside registry mode the coupon is not kept, and that is said" || bad "not registry mode" "$RKO"
 grep -q '        fleet_apply_registry_key "$items"' "$CLI" && ok "fleet join applies the coupon with the other items" || bad "join applies r" "missing"
+
+# MeshWeaver.Deploy#742: the first instance's registry file must NAME its source. Every InstallByDefault entry is
+# <Source>/<Package> (the fleet-host template's Plugins/Hosting, the wizard's Plugins/*) and the platform matches the
+# <Source> against the NAMES of its registries; registryUrl alone is one source named by its URL, so nothing installed.
+rk_open https://registry.example.test 595714be-0000-4000-8000-000000000001
+rk_file | grep -q '^  registries:$' && rk_file | grep -q '^    - name: "Plugins"$' && rk_file | grep -q '^      url: "https://registry.example.test"$' \
+  && rk_file | grep -q 'registryUrl: "https://registry.example.test"' \
+  && ok "registry file: the registry is also written as the NAMED source Plugins, same URL (#742)" || bad "registry file names its source (#742)" "$(rk_file)"
+# An older file (registryUrl only) is rewritten on deploy with its URL, key and pinned id kept.
+printf 'pluginCatalog:\n  registryUrl: "https://registry.example.test"\n  instanceId: "595714be-0000-4000-8000-000000000002"\n  homeUrl: "https://memex.localhost"\nsecrets:\n  memex_portal:\n    PluginCatalog__BootstrapKey: "mwr_old-file-NEVER-PRINTED"\n' > "$RK/home/.memex-local/registry.yaml"
+RKO="$(env HOME="$RK/home" MEMEX_LOCAL_HOME="$RK/home/.memex-local" MEMEX_LOCAL_LIB=1 bash -c ". \"$CLI\"; ensure_registry_source_named" 2>&1)"
+rk_file | grep -q '^    - name: "Plugins"$' && rk_file | grep -q 'instanceId: "595714be-0000-4000-8000-000000000002"' \
+  && rk_file | grep -q 'BootstrapKey: "mwr_old-file-NEVER-PRINTED"' && rk_file | grep -q 'registryUrl: "https://registry.example.test"' \
+  && case "$RKO" in *NEVER-PRINTED*|*mwr_*) false ;; *"named source 'Plugins'"*) true ;; *) false ;; esac \
+  && ok "registry file: an older file without the named source is rewritten on deploy — URL, key and id kept, key never printed (#742)" \
+  || bad "older registry file migrated (#742)" "$RKO / $(rk_file)"
+RKO="$(env HOME="$RK/home" MEMEX_LOCAL_HOME="$RK/home/.memex-local" MEMEX_LOCAL_LIB=1 bash -c ". \"$CLI\"; ensure_registry_source_named" 2>&1)"
+[ -z "$RKO" ] && ok "…and a file that already names its source is left alone, silently" || bad "named file left alone" "$RKO"
+if awk '/^helm_deploy\(\)/ { on=1 } on { print } on && /^}$/ { exit }' "$CLI" | grep -q '^    ensure_registry_source_named$'; then
+  ok "helm_deploy names the registry source before layering the registry file (#742)"
+else bad "helm_deploy calls ensure_registry_source_named (#742)" "missing"; fi
+# Rendered: the first instance's ConfigMap (registry mode + the fleet-host template) names a registry for EVERY
+# InstallByDefault source — the reading the portal's "[DefaultInstall] … name a source this installation does not
+# have" line takes. Fails on a registry file that carries registryUrl only.
+if command -v helm >/dev/null 2>&1; then
+  rk_open https://registry.example.test ""
+  cm="$(helm template memex "$HERE/../../helm" -f "$HERE/../../helm/values.yaml" -f "$HERE/../share/values.local.defaults.yaml" \
+        -f "$HERE/../share/values.local.registry-mode.yaml" -f "$RK/home/.memex-local/registry.yaml" \
+        -f "$HERE/../share/values.local.fleet-host.yaml" --set-json 'pluginCatalog.installByDefault=[]' 2>&1)"
+  srcs="$(sed -n 's/^ *PluginCatalog__InstallByDefault__[0-9]*: "\([^/"]*\)\/.*/\1/p' <<<"$cm" | sort -u)"
+  names="$(sed -n 's/^ *PluginCatalog__Registries__[0-9]*__Name: "\(.*\)"$/\1/p' <<<"$cm" | sort -u)"
+  missing=""; for s_ in $srcs; do grep -qx "$s_" <<<"$names" || missing="$missing $s_"; done
+  if [ -n "$srcs" ] && [ -z "$missing" ] && grep -q 'PluginCatalog__Registries__0__Url: "https://registry.example.test"' <<<"$cm"; then
+    ok "rendered: the first instance names a registry for every InstallByDefault source ($(echo $srcs)) (#742)"
+  else
+    bad "rendered: first instance names a registry per InstallByDefault source (#742)" "sources: [$(echo $srcs)] names: [$(echo $names)] missing:[$missing]"
+  fi
+else
+  printf '  skip  rendered first-instance registry naming check — helm is not on PATH here (the file checks above still ran)\n'
+fi
 rm -rf "$RK"
 echo "── kubelet's root on the portal VM's data disk (2026-11-10) ──────────"
 KR="$(mktemp -d)"; mkdir -p "$KR/stubs" "$KR/home/.memex-local" "$KR/colima/default"
