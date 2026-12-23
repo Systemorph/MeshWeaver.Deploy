@@ -6587,11 +6587,28 @@ if stat -c %Y / >/dev/null 2>&1 && touch -d @1 "$(mktemp)" 2>/dev/null && comman
 
   sp -- --namespace memex-ops --claim artifact-store
   [ "$_sp_rc" -eq 0 ] && [ "$(printf '%s' "$_sp_manifest" | jq -r '.spec.template.spec.volumes[0].persistentVolumeClaim.claimName, (.spec.template.spec.containers[0].env[] | select(.name == "MW_DUMPS_SHADOWED") | .value)' | tr '\n' ' ')" = "artifact-store 0 " ] \
-    && case "$_sp_calls" in *"get deployments"*) false ;; *"get pvc artifact-store"*) true ;; *) false ;; esac \
-    && ok "--claim names the shared artifact store outright: no Deployment read, never a shadowed dumps/" || bad "named claim" "rc ${_sp_rc}; calls: ${_sp_calls}"
+    && case "$_sp_calls" in *"get pvc artifact-store"*) true ;; *) false ;; esac \
+    && ok "--claim names the shared artifact store outright: the portal's own /data claim is not taken, never a shadowed dumps/" || bad "named claim" "rc ${_sp_rc}; calls: ${_sp_calls}"
   sp HOSTING_SP_NO_PVC=1 -- --namespace memex-ops --claim artifact-store
   [ "$_sp_rc" -ne 0 ] && [ -z "$_sp_manifest" ] && case "$_sp_out" in *"it never creates one"*) true ;; *) false ;; esac \
     && ok "…a named claim that does not exist is refused, nothing created" || bad "named claim absent" "rc ${_sp_rc}; out: ${_sp_out}"
+
+  # ── where the walk runs ──
+  _sp_place() { printf '%s' "$_sp_manifest" | jq -cS '.spec.template.spec | {nodeSelector, affinity, tolerations}'; }
+  _sp_portal='{"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"zone","operator":"In","values":["z1"]}]}]}}},"nodeSelector":{"workload":"portals"},"tolerations":[{"key":"workload","operator":"Equal","value":"portals"}]}'
+  _sp_prefer='{"affinity":{"nodeAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"preference":{"matchExpressions":[{"key":"kubernetes.azure.com/mode","operator":"NotIn","values":["system"]}]},"weight":100}]}},"nodeSelector":null,"tolerations":null}'
+  sp HOSTING_SP_DEPLOYMENTS="$SP_FIX/deployments-placed.json" -- --namespace memex
+  [ "$_sp_rc" -eq 0 ] && [ "$(_sp_place)" = "$_sp_portal" ] \
+    && ok "the walk runs on the portal's nodes: its nodeSelector, tolerations and node affinity, never its pod anti-affinity" || bad "portal placement" "rc ${_sp_rc}; placement: $(_sp_place)"
+  sp HOSTING_SP_DEPLOYMENTS="$SP_FIX/deployments-placed.json" -- --namespace memex-ops --claim artifact-store
+  [ "$_sp_rc" -eq 0 ] && [ "$(_sp_place)" = "$_sp_portal" ] && [ "$(printf '%s' "$_sp_manifest" | jq -r '.spec.template.spec.volumes[0].persistentVolumeClaim.claimName')" = artifact-store ] \
+    && ok "…and so does the walk of a named claim, which stays the claim that was named" || bad "named claim placement" "rc ${_sp_rc}; placement: $(_sp_place)"
+  sp HOSTING_SP_DEPLOYMENTS="$SP_FIX/deployments-plain.json" -- --namespace memex
+  [ "$_sp_rc" -eq 0 ] && [ "$(_sp_place)" = "$_sp_prefer" ] \
+    && ok "a portal that declares no nodes: the walk PREFERS a node outside the system pool, never requires one" || bad "preferred placement" "rc ${_sp_rc}; placement: $(_sp_place)"
+  sp HOSTING_SP_FORBID=1 -- --namespace memex-ops --claim artifact-store
+  [ "$_sp_rc" -eq 0 ] && [ "$(_sp_place)" = "$_sp_prefer" ] && case "$_sp_out" in *"could not be read"*"Forbidden"*) true ;; *) false ;; esac \
+    && ok "…a named claim whose Deployments may not be listed is still measured, and the log says why the placement is only preferred" || bad "named claim, no Deployments" "rc ${_sp_rc}; out: ${_sp_out}"
 
   # ── execute: the protection proof ──
   _sp_xlog="$(mktemp)"; _sp_walk "$_sp_root" MW_MODE=execute MW_DUMPS_SHADOWED=1 > "$_sp_xlog"; _sp_xrc=$?
