@@ -427,8 +427,8 @@ def unresolved_name_matchers(expr):
     """The `__name__` matchers whose cAdvisor metrics cannot be listed from the expression.
 
     `{__name__=~"container_.*"}` names no metric, so what it reads could never be demanded on the
-    keep-list. A pattern that cannot reach a container_/machine_ name is nobody's business here. A `__name__` pattern spelled inside a string or a `#` comment is
-    text, not a matcher."""
+    keep-list. A pattern that cannot reach a container_/machine_ name is nobody's business here.
+    A `__name__` pattern spelled inside a string or a `#` comment is text, not a matcher."""
     found = []
     for match in NAME_MATCHER_SCAN.finditer(expr):
         if match['skip']:
