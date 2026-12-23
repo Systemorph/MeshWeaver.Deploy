@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# The chart on a real (throwaway) cluster: post-quantum TLS, sticky sessions, pod loss, long-lived sockets, and
+# what it may NOT read. Needs kubectl on a disposable cluster, helm, docker and python3 + websocket-client.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd); host=portal.example.com; failures=0
+ok() { echo "ok   $*"; }
+bad() { echo "FAIL $*"; failures=$((failures + 1)); }
+case $(kubectl config current-context) in kind-*) ;; *) echo "refusing: the current context is not a kind cluster"; exit 2 ;; esac
+kubectl create namespace app; kubectl create namespace undeclared
+tmp=$(mktemp -d); trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$tmp/k" -out "$tmp/c" -subj "/CN=$host" -addext "subjectAltName=DNS:$host" 2>/dev/null
+kubectl -n app create secret tls tls --cert="$tmp/c" --key="$tmp/k"
+kubectl apply -f "$here/app.yaml"
+install() { helm upgrade --install edge "$here/../helm" -n edge --create-namespace --set enabled=true --set ingressClass=traefik \
+  --set 'namespaces={app}' --set service.type=ClusterIP --set drainSeconds=5 --wait --timeout 180s "$@" >/dev/null; }
+forward() { [ -z "${pf:-}" ] || { kill "$pf"; wait "$pf" 2>/dev/null || true; }
+  kubectl -n edge port-forward svc/edge-traefik 18443:443 18080:80 >/dev/null & pf=$!
+  for _ in $(seq 1 30); do curl -sk -o /dev/null --max-time 2 "https://127.0.0.1:18443/" && return; sleep 1; done; echo "SETUP no port-forward"; exit 2; }
+req() { curl -sk --max-time 10 --resolve "$host:18443:127.0.0.1" "$@"; }
+who() { req "$@" "https://$host:18443/" | sed -n 's/^Hostname: //p'; }
+tls() { docker run --rm --network host alpine/openssl:3.5.4 s_client -connect 127.0.0.1:18443 -servername "$host" -groups "$1" </dev/null 2>&1; }
+install; kubectl -n app rollout status deploy/who --timeout=120s >/dev/null; forward
+for _ in $(seq 1 30); do [ -n "$(who)" ] && break; sleep 1; done
+
+out=$(tls X25519MLKEM768 || true); grep -q 'Negotiated TLS1.3 group: X25519MLKEM768' <<<"$out" && ok "hybrid TLS negotiated" || { bad "hybrid TLS refused"; tail -5 <<<"$out"; }
+out=$(tls X25519 || true); grep -qE '(Server Temp Key|Peer Temp Key): X25519|group: X25519$' <<<"$out" && ok "an older client still connects" || { bad "X25519 refused by default"; tail -15 <<<"$out"; }
+code=$(curl -s -o /dev/null -w '%{http_code}' --resolve "$host:18080:127.0.0.1" "http://$host:18080/"); [ "$code" = 308 ] && ok "http redirects to https" || bad "http answered $code, expected 308"
+
+# Without a cookie both pods answer: the control that makes the stickiness below mean something.
+[ "$(for _ in $(seq 1 20); do who; done | sort -u | wc -l | tr -d ' ')" = 2 ] && ok "no cookie: both pods answer" || bad "no cookie: not both pods answer"
+jar=$tmp/jar; first=$(who -c "$jar"); grep -q MEMEX_AFFINITY "$jar" && ok "the affinity cookie is set" || bad "no MEMEX_AFFINITY cookie"
+same=$(for _ in $(seq 1 30); do who -b "$jar"; done | sort | uniq -c | awk '{print $1":"$2}' | xargs); [ "$same" = "30:$first" ] && ok "30 of 30 requests stay on the pod" || bad "sticky requests spread: $same"
+kubectl -n app scale deploy/who --replicas=4 >/dev/null; kubectl -n app rollout status deploy/who --timeout=120s >/dev/null; sleep 3
+same=$(for _ in $(seq 1 30); do who -b "$jar"; done | sort -u | xargs); [ "$same" = "$first" ] && ok "scaling up moves no session" || bad "scaling up moved the session: $same"
+
+# A socket stays open through 75 s of silence (Traefik's default would be 60 s) and still echoes.
+python3 - "$host" <<'PY' && ok "a WebSocket survives 75 s of silence" || bad "the WebSocket did not survive 75 s of silence"
+import socket, ssl, sys, time, websocket
+ws = websocket.create_connection(f"wss://{sys.argv[1]}:18443/echo", sock=ssl._create_unverified_context().wrap_socket(
+    socket.create_connection(("127.0.0.1", 18443), 10), server_hostname=sys.argv[1]), timeout=15)
+ws.send("one"); assert ws.recv() in ("one", b"one"); time.sleep(75); ws.send("two"); assert ws.recv() in ("two", b"two")
+PY
+
+# The pod goes away: the same cookie must reach a live pod, and then stay there.
+kubectl -n app delete pod "$first" --wait=false >/dev/null; errors=0; next=""
+for _ in $(seq 1 30); do next=$(who -b "$jar" -c "$jar" || true); [ -n "$next" ] || errors=$((errors + 1)); [ -n "$next" ] && [ "$next" != "$first" ] && break; sleep 0.5; done
+[ -n "$next" ] && [ "$next" != "$first" ] && ok "after pod loss the session moves ($errors failed request(s))" || bad "after pod loss no other pod answered"
+same=$(for _ in $(seq 1 30); do who -b "$jar"; done | sort -u | xargs); [ "$same" = "$next" ] && ok "and stays on the new pod" || bad "after pod loss the session wanders: $same"
+
+code=$(curl -s -o /dev/null -w '%{http_code}' --resolve "other.example.com:18080:127.0.0.1" http://other.example.com:18080/); [ "$code" = 404 ] && ok "an undeclared namespace is not served" || bad "undeclared namespace answered $code"
+sa=system:serviceaccount:edge:edge-traefik
+[ "$(kubectl auth can-i list secrets -n app --as $sa)" = yes ] && ok "reads secrets in the declared namespace" || bad "cannot read the declared namespace"
+[ "$(kubectl auth can-i list secrets -n kube-system --as $sa || true)" = no ] && ok "reads no other secrets" || bad "can read kube-system secrets"
+
+install --set tls.hybridOnly=true; kubectl -n edge rollout status deploy/edge-traefik >/dev/null; sleep 8; forward
+out=$(tls X25519MLKEM768 || true); grep -q 'group: X25519MLKEM768' <<<"$out" && ok "hybridOnly: hybrid clients connect" || bad "hybridOnly refused the hybrid"
+out=$(tls X25519 || true); grep -q 'handshake failure' <<<"$out" && ok "hybridOnly: classical clients are refused" || { bad "hybridOnly accepted X25519"; tail -8 <<<"$out"; }
+[ "$failures" = 0 ] || { kubectl -n edge logs -l app.kubernetes.io/name=traefik --tail=30; }
+echo "$failures failure(s)"; [ "$failures" -eq 0 ]
