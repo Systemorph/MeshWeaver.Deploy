@@ -10,7 +10,7 @@
 # 🚨 THE PIN. The upstream release image, by DIGEST (the index over amd64 + arm64). Docker Hub tags can be
 # re-pointed; the digest cannot. A bump changes the version AND the digest together, and is a new LINE
 # (LINE in headscale-image.yml). Minimum Tailscale client for this release: v1.80.0.
-ARG HEADSCALE_IMAGE=headscale/headscale:0.29.7@sha256:11f81665e842809db9fe3006a38c56a66e968baa5abd4bac498e86445572b970
+ARG HEADSCALE_IMAGE=headscale/headscale:0.29.9@sha256:283bc78297214ae91da36c90ac0ee71c81a98afc2d47e0f4bd1eecde049ae1c8
 
 FROM ${HEADSCALE_IMAGE} AS upstream
 
