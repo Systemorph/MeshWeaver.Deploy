@@ -78,6 +78,9 @@ class Handler(BaseHTTPRequestHandler):
         if name.endswith("-nodelete"):  # a Secret the Role cannot delete: the API server refuses the DELETE
             self.answer(403, {"reason": "Forbidden"})
             return
+        if name not in store:  # the API server answers 404 for a Secret that is already gone
+            self.answer(404, {"reason": "NotFound"})
+            return
         store.pop(name)  # gone: every later GET answers 404
         (state / f"{name}.json").unlink(missing_ok=True)
         self.answer(200, {"kind": "Status", "status": "Success"})
