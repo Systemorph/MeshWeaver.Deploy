@@ -26,10 +26,10 @@ spec:
         # existing Secret's name): headscale reads client_secret_path once at start, so without this an
         # upgrade would succeed while logins kept using the old credential.
         checksum/oidc-secret-source: {{ include (print $.Template.BasePath "/secretproviderclass.yaml") . | cat | printf "%s|%s" .Values.oidc.clientSecret.existingSecret | sha256sum }}
-        {{- if .Values.preauthKeys.enabled }}
+        {{- if include "headscale.keysSidecar" . }}
         # A changed DECLARATION is a changed pod — the declaration only: the rendered Secrets carry the
         # live key (lookup), and hashing them would restart the control server after every key renewal.
-        checksum/preauth-keys: {{ toJson (pick .Values.preauthKeys "keys" "interval" "image" "resources") | sha256sum }}
+        checksum/preauth-keys: {{ toJson (merge (pick .Values.preauthKeys "keys" "interval" "image" "resources") (ternary (dict "withdrawn" .Values.preauthKeys.withdrawn) (dict) (not (empty .Values.preauthKeys.withdrawn)))) | sha256sum }}
         {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -43,7 +43,7 @@ spec:
       # leaves that copy behind and the API server defaults the name back from it. Disabling preauthKeys
       # then made every new pod reference the deleted <fullname>-keys account ("error looking up service
       # account … not found") — so name `default` instead.
-      {{- $sa := ternary (printf "%s-keys" (include "headscale.fullname" .)) "default" .Values.preauthKeys.enabled }}
+      {{- $sa := ternary (printf "%s-keys" (include "headscale.fullname" .)) "default" (not (empty (include "headscale.keysSidecar" .))) }}
       serviceAccountName: {{ $sa }}
       serviceAccount: {{ $sa }}
       {{- with .Values.imagePullSecrets }}
@@ -91,7 +91,7 @@ spec:
             {{- if .Values.oidc.enabled }}
             - { name: oidc-secret, mountPath: {{ include "headscale.oidcSecretDir" . }}, readOnly: true }
             {{- end }}
-        {{- if .Values.preauthKeys.enabled }}
+        {{- if include "headscale.keysSidecar" . }}
         # The declared pre-auth keys (values `preauthKeys`): the same headscale binary with a shell, over the
         # shared socket; it writes each key into its own Secret and never prints it.
         - name: keys
@@ -121,7 +121,7 @@ spec:
             claimName: {{ include "headscale.fullname" . }}-data
         - name: run
           emptyDir: {}
-        {{- if .Values.preauthKeys.enabled }}
+        {{- if include "headscale.keysSidecar" . }}
         - name: keys-config
           configMap:
             name: {{ include "headscale.fullname" . }}-keys

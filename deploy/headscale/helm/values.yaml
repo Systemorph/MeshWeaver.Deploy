@@ -146,6 +146,13 @@ preauthKeys:
   #   validHours: 720
   #   renewHours: 168
   #   tags: ["tag:bridge"]   # a TAGGED machine: the policy addresses it by tag (needs tagOwners in `policy`)
+  # WITHDRAWN keys (#6990): the names of keys that were declared in `keys` and are removed from it. Move a name here
+  # in the SAME overlay change that removes it from `keys` (one approval): the sidecar then expires the key in
+  # headscale (its id and any pending replaced id, confirmed against `preauthkeys list`) and deletes its kept
+  # Secret, repeating every pass until both are done. It works with `enabled: false` too (the sidecar then only
+  # prunes; it still needs image.repository). Remove the name once it has run - a name whose Secret is already
+  # gone is a no-op. A name may not also be declared in `keys`.
+  withdrawn: []
   resources:
     requests:
       cpu: 10m

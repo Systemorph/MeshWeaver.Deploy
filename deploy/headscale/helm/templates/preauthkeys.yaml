@@ -1,6 +1,9 @@
-{{- if and .Values.enabled .Values.preauthKeys.enabled }}
+{{- if and .Values.enabled (include "headscale.keysSidecar" .) }}
 {{- include "headscale.validate" . }}
 {{- $fullname := include "headscale.fullname" . }}
+{{- /* The declared keys only while the feature is on: with `enabled: false` and a `withdrawn` list the sidecar runs prune-only (#6990). */}}
+{{- $declared := list }}
+{{- if .Values.preauthKeys.enabled }}{{- $declared = .Values.preauthKeys.keys | default list }}{{- end }}
 # The declaration the keys sidecar reads (keys/headscale-keys.sh): one entry per declared key.
 apiVersion: v1
 kind: ConfigMap
@@ -11,7 +14,7 @@ metadata:
 data:
   keys.json: |
     {{- $keys := list }}
-    {{- range $k := .Values.preauthKeys.keys }}
+    {{- range $k := $declared }}
     {{- $keys = append $keys (dict
           "name" $k.name
           "user" $k.user
@@ -23,7 +26,13 @@ data:
           "tags" (default list $k.tags)) }}
     {{- end }}
     {{- toJson $keys | nindent 4 }}
-{{- range $k := .Values.preauthKeys.keys }}
+  withdrawn.json: |
+    {{- $withdrawn := list }}
+    {{- range $w := (.Values.preauthKeys.withdrawn | default list) }}
+    {{- $withdrawn = append $withdrawn (dict "name" (toString $w) "secret" (include "headscale.preauthSecret" (dict "root" $ "name" (toString $w)))) }}
+    {{- end }}
+    {{- toJson $withdrawn | nindent 4 }}
+{{- range $k := $declared }}
 {{- $name := include "headscale.preauthSecret" (dict "root" $ "name" $k.name) }}
 {{- /* Created EMPTY, and the chart NEVER renders its key: the sidecar fills `data.authkey` and its
        headscale.meshweaver.net/* annotations, and helm's three-way merge leaves fields that are in
@@ -60,13 +69,26 @@ metadata:
   labels:
     {{- include "headscale.labels" . | nindent 4 }}
 rules:
+  {{- /* Only when keys are declared: a rule with an EMPTY resourceNames would reach every Secret in the namespace. */}}
+  {{- if $declared }}
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "update", "patch"]
     resourceNames:
-      {{- range $k := .Values.preauthKeys.keys }}
+      {{- range $k := $declared }}
       - {{ include "headscale.preauthSecret" (dict "root" $ "name" $k.name) }}
       {{- end }}
+  {{- end }}
+  {{- /* Only while a key is withdrawn: get to read the key id, delete to remove the kept Secret - exactly those Secrets (#6990). */}}
+  {{- with (.Values.preauthKeys.withdrawn | default list) }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "delete"]
+    resourceNames:
+      {{- range $w := . }}
+      - {{ include "headscale.preauthSecret" (dict "root" $ "name" (toString $w)) }}
+      {{- end }}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

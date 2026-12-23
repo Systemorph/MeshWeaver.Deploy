@@ -21,7 +21,9 @@
 # Inputs (env): KEYS_CONFIG (default /etc/headscale-keys/keys.json — a JSON array of
 #   {name, user, secret, reusable, ephemeral, validHours, renewHours, tags}), HEADSCALE_CONFIG (default
 #   /etc/headscale/config.yaml), KUBE_API (default https://kubernetes.default.svc), KUBE_TOKEN_FILE,
-#   KUBE_CA_FILE, KUBE_NAMESPACE_FILE (default under /var/run/secrets/headscale-keys).
+#   KUBE_CA_FILE, KUBE_NAMESPACE_FILE (default under /var/run/secrets/headscale-keys),
+#   WITHDRAWN_CONFIG (default /etc/headscale-keys/withdrawn.json - a JSON array of {name, secret}: keys withdrawn from the
+#   declaration (#6990); each is expired in headscale and its Secret deleted; an absent file means none).
 set -uo pipefail
 
 KEYS_CONFIG="${KEYS_CONFIG:-/etc/headscale-keys/keys.json}"
@@ -218,7 +220,7 @@ withdraw() { # withdraw <{name, secret}> -> 0 when the key is expired and the Se
 }
 
 pass() {
-  local failed=0 n entry w
+  local failed=0 n entry
   # Wait for the server: the socket appears once headscale is serving.
   for _ in $(seq 1 60); do hs health >/dev/null 2>&1 && break; sleep 2; done
   hs health >/dev/null 2>&1 || { log "headscale does not answer on its socket"; return 1; }
@@ -229,10 +231,14 @@ pass() {
     ensure_key "$entry" || failed=$((failed + 1))
   done
   if [ -f "$WITHDRAWN_CONFIG" ]; then
-    jq -e 'type == "array"' "$WITHDRAWN_CONFIG" >/dev/null 2>&1 || { log "$WITHDRAWN_CONFIG is not a JSON array"; failed=$((failed + 1)); }
-    while IFS= read -r w; do
-      [ -n "$w" ] && { withdraw "$w" || failed=$((failed + 1)); }
-    done < <(jq -c '.[]?' "$WITHDRAWN_CONFIG" 2>/dev/null)
+    if jq -e 'type == "array"' "$WITHDRAWN_CONFIG" >/dev/null 2>&1; then
+      n=$(jq length "$WITHDRAWN_CONFIG")
+      for i in $(seq 0 $((n - 1))); do
+        withdraw "$(jq -c ".[$i]" "$WITHDRAWN_CONFIG")" || failed=$((failed + 1))
+      done
+    else
+      log "$WITHDRAWN_CONFIG is not a JSON array"; failed=$((failed + 1))
+    fi
   fi
   retry_orphans || failed=$((failed + $?))
   return "$failed"
