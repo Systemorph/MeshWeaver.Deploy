@@ -127,5 +127,20 @@ now=$(date +%s)
 [ "$(h preauthkeys list -o json | jq -r --argjson now "$now" '[.[] | select(.user.name == "ro-user") | select((.expiration.seconds // 0) > $now)] | length')" = 0 ] \
   && pass "the unstored key is no longer valid" || bad "a minted key nobody stored is still valid"
 
+# 10. A key withdrawn from the declaration is expired (#6990): dropping `mac` from keys.json expires ITS key and leaves bridge's alone; declaring none expires the rest.
+mac_id=$(id_of hs-preauth-mac); bridge_id=$(id_of hs-preauth-bridge)
+jq '[.[] | select(.name != "mac")]' "$root/keys.json" > "$root/k6.json" && mv "$root/k6.json" "$root/keys.json"
+run || { cat "$root/run.log"; bad "pass after withdrawing a key exited non-zero"; }
+now=$(date +%s)
+[ "$(h preauthkeys list -o json | jq -r --argjson id "${mac_id:-0}" --argjson now "$now" '[.[] | select(.id == $id)][0] | if . == null then "true" else (.expiration.seconds <= $now) end')" = true ] \
+  && pass "a key withdrawn from the declaration is expired" || bad "the withdrawn mac key ($mac_id) is still valid in headscale"
+[ "$(h preauthkeys list -o json | jq -r --argjson id "${bridge_id:-0}" --argjson now "$now" '[.[] | select(.id == $id)][0].expiration.seconds > $now')" = true ] \
+  && pass "a still-declared key is untouched by the withdrawal" || bad "the declared bridge key was expired"
+echo '[]' > "$root/keys.json"
+run || { cat "$root/run.log"; bad "pass with no declared keys exited non-zero"; }
+now=$(date +%s)
+[ "$(h preauthkeys list -o json | jq -r --argjson id "${bridge_id:-0}" --argjson now "$now" '[.[] | select(.id == $id)][0] | if . == null then "true" else (.expiration.seconds <= $now) end')" = true ] \
+  && pass "declaring no keys expires the remaining key" || bad "the bridge key ($bridge_id) is still valid after every key was withdrawn"
+
 echo "$fail failure(s)"
 exit "$fail"
