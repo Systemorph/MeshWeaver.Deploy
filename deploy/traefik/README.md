@@ -14,8 +14,13 @@ It runs beside the existing controller and is never the default class.
 | `ingressClass` | the class it serves; an nginx class is refused |
 | `namespaces` | the only namespaces it reads. It has no cluster-wide permission on Secrets. A namespace must exist first; adding one restarts the pods |
 | `service.type`, `service.annotations` | public or internal load balancer, or `ClusterIP` |
-| `tls.hybridOnly` | refuse every client that cannot do the hybrid. Only for hosts whose every client is known |
 | `readTimeout` | how long a client may be silent while sending (3600 s; Traefik's default is 60 s) |
+
+## It cannot require the hybrid
+
+Traefik 3.8 gives every host it reads from nginx annotations its own TLS options with the defaults, so a global
+`curvePreferences: [X25519MLKEM768]` is accepted and then refuses nobody (measured on 3.8.3). The chart therefore
+offers no such value.
 
 ## Differences from nginx
 

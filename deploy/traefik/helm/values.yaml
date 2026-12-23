@@ -19,11 +19,6 @@ service:
   type: LoadBalancer         # ClusterIP for an internal controller behind a network node
   annotations: {}            # e.g. service.beta.kubernetes.io/azure-load-balancer-internal: "true"
 
-tls:
-  # false: browsers and tools that know X25519MLKEM768 use it, older ones fall back to X25519.
-  # true: refuse every client that cannot do the hybrid. For hosts whose every client is known.
-  hybridOnly: false
-
 # A client may be silent this long while SENDING (uploads, gRPC streams). Traefik's own default is 60 s.
 readTimeout: 3600s
 # Connections get this long to finish when a pod stops.

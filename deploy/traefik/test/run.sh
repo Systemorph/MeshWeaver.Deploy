@@ -52,11 +52,5 @@ sa=system:serviceaccount:edge:edge-traefik
 [ "$(kubectl auth can-i list secrets -n app --as $sa)" = yes ] && ok "reads secrets in the declared namespace" || bad "cannot read the declared namespace"
 [ "$(kubectl auth can-i list secrets -n kube-system --as $sa || true)" = no ] && ok "reads no other secrets" || bad "can read kube-system secrets"
 
-old=$(kubectl -n edge get pods -l app.kubernetes.io/name=traefik -o name)
-install --set tls.hybridOnly=true
-# A draining pod still answers with the old settings, and a port-forward may pick it: wait until they are gone.
-kubectl -n edge wait --for=delete $old --timeout=90s >/dev/null; forward
-out=$(tls X25519MLKEM768 || true); grep -q 'group: X25519MLKEM768' <<<"$out" && ok "hybridOnly: hybrid clients connect" || bad "hybridOnly refused the hybrid"
-out=$(tls X25519 || true); grep -q 'handshake failure' <<<"$out" && ok "hybridOnly: classical clients are refused" || { bad "hybridOnly accepted X25519"; tail -8 <<<"$out"; }
 [ "$failures" = 0 ] || { kubectl -n edge logs -l app.kubernetes.io/name=traefik --tail=30; }
 echo "$failures failure(s)"; [ "$failures" -eq 0 ]

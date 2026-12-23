@@ -1,21 +1,5 @@
 {{- if .Values.enabled }}
 {{- include "traefik.validate" . }}
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ include "traefik.fullname" . }}
-  labels: {{- include "traefik.labels" . | nindent 4 }}
-data:
-  dynamic.yaml: |
-    tls:
-      options:
-        default:
-          minVersion: VersionTLS12
-          {{- if .Values.tls.hybridOnly }}
-          # The hybrid exists only in TLS 1.3.
-          curvePreferences: [X25519MLKEM768]
-          {{- end }}
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -30,8 +14,6 @@ spec:
   template:
     metadata:
       labels: {{- include "traefik.labels" . | nindent 8 }}
-      annotations:
-        checksum/tls: {{ .Values.tls | toJson | sha256sum }}
     spec:
       serviceAccountName: {{ include "traefik.fullname" . }}
       # preStop + drain + a margin
@@ -58,7 +40,6 @@ spec:
             - --entrypoints.websecure.transport.respondingtimeouts.readtimeout={{ .Values.readTimeout }}
             - --entrypoints.websecure.transport.lifecycle.requestacceptgracetimeout=15s
             - --entrypoints.websecure.transport.lifecycle.gracetimeout={{ .Values.drainSeconds }}s
-            - --providers.file.filename=/etc/traefik/dynamic.yaml
             - --providers.kubernetesingressnginx=true
             - --providers.kubernetesingressnginx.ingressclass={{ .Values.ingressClass }}
             - --providers.kubernetesingressnginx.controllerclass={{ include "traefik.controller" . }}
@@ -74,11 +55,8 @@ spec:
           securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
           resources: {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
-            - { name: config, mountPath: /etc/traefik, readOnly: true }
             - { name: tmp, mountPath: /tmp }
       volumes:
-        - name: config
-          configMap: { name: {{ include "traefik.fullname" . }} }
         - name: tmp
           emptyDir: {}
       {{- with .Values.nodeSelector }}
