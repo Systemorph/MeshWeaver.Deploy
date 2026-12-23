@@ -36,7 +36,7 @@ same=$(for _ in $(seq 1 30); do who -b "$jar"; done | sort -u | xargs); [ "$same
 # A socket stays open through 75 s of silence (Traefik's default would be 60 s) and still echoes.
 python3 - "$host" <<'PY' && ok "a WebSocket survives 75 s of silence" || bad "the WebSocket did not survive 75 s of silence"
 import socket, ssl, sys, time, websocket
-ws = websocket.create_connection(f"wss://{sys.argv[1]}:18443/echo", sock=ssl._create_unverified_context().wrap_socket(
+ws = websocket.create_connection(f"wss://{sys.argv[1]}:18443/echo", socket=ssl._create_unverified_context().wrap_socket(
     socket.create_connection(("127.0.0.1", 18443), 10), server_hostname=sys.argv[1]), timeout=15)
 ws.send("one"); assert ws.recv() in ("one", b"one"); time.sleep(75); ws.send("two"); assert ws.recv() in ("two", b"two")
 PY
@@ -52,7 +52,10 @@ sa=system:serviceaccount:edge:edge-traefik
 [ "$(kubectl auth can-i list secrets -n app --as $sa)" = yes ] && ok "reads secrets in the declared namespace" || bad "cannot read the declared namespace"
 [ "$(kubectl auth can-i list secrets -n kube-system --as $sa || true)" = no ] && ok "reads no other secrets" || bad "can read kube-system secrets"
 
-install --set tls.hybridOnly=true; kubectl -n edge rollout status deploy/edge-traefik >/dev/null; sleep 8; forward
+old=$(kubectl -n edge get pods -l app.kubernetes.io/name=traefik -o name)
+install --set tls.hybridOnly=true
+# A draining pod still answers with the old settings, and a port-forward may pick it: wait until they are gone.
+kubectl -n edge wait --for=delete $old --timeout=90s >/dev/null; forward
 out=$(tls X25519MLKEM768 || true); grep -q 'group: X25519MLKEM768' <<<"$out" && ok "hybridOnly: hybrid clients connect" || bad "hybridOnly refused the hybrid"
 out=$(tls X25519 || true); grep -q 'handshake failure' <<<"$out" && ok "hybridOnly: classical clients are refused" || { bad "hybridOnly accepted X25519"; tail -8 <<<"$out"; }
 [ "$failures" = 0 ] || { kubectl -n edge logs -l app.kubernetes.io/name=traefik --tail=30; }
