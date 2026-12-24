@@ -175,7 +175,7 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- fail "image.repository must not carry a digest or tag — name it in image.digest" }}
 {{- end }}
 {{- if and .Values.image.tag (not (regexMatch "^[0-9]+\\.[0-9]+\\.[0-9]+-[0-9a-f]{7,40}$" (toString .Values.image.tag))) }}
-{{- fail (printf "image.tag %q is not an immutable <line>-<short sha> tag (e.g. 1.104.4-0a81895)" (toString .Values.image.tag)) }}
+{{- fail (printf "image.tag %q is not an immutable <line>-<short sha> tag (e.g. 1.106.6-0a81895)" (toString .Values.image.tag)) }}
 {{- end }}
 {{- $dns := include "incoming-gate.dnsName" . }}
 {{- if not (regexMatch $dns (toString .Values.host)) }}

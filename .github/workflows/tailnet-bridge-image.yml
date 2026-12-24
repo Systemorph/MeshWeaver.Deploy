@@ -6,8 +6,8 @@ name: tailnet-bridge image
 # builds its image. Nothing is ever pushed by hand. Design: deploy/tailnet-bridge/README.md.
 #
 # 🚨 THE TAGS, and which one an overlay names.
-#   1.104.4-<short sha>  immutable — what an estate's values file names (the chart refuses any other shape).
-#   1.104.4              moving — the line, for a laptop `docker pull`. Never name it in an overlay.
+#   1.106.6-<short sha>  immutable — what an estate's values file names (the chart refuses any other shape).
+#   1.106.6              moving — the line, for a laptop `docker pull`. Never name it in an overlay.
 # The line is the pinned Tailscale client release; a bump of either pinned digest is a new line.
 #
 # 🚨 NOT A GATE, so the path filter is correct here. The Dockerfile's test stage runs test/smoke.sh (the
@@ -41,8 +41,10 @@ concurrency:
 
 env:
   ACR: meshweaver.azurecr.io
-  LINE: "1.104.4"
-  TAILSCALE_CLIENT: tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
+  LINE: "1.106.6"
+  TAILSCALE_CLIENT: tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
+  # A device that was not updated yet: no post-quantum handshake, so the pair must fall back and still connect.
+  TAILSCALE_CLIENT_CLASSICAL: tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
 
 jobs:
   build:
@@ -72,7 +74,10 @@ jobs:
         run: |
           set -euo pipefail
           docker build -q --target test -t headscale:test deploy/headscale >/dev/null
-          bash deploy/tailnet-bridge/test/e2e.sh tailnet-bridge:ci headscale:test "$TAILSCALE_CLIENT"
+          for client in "$TAILSCALE_CLIENT" "$TAILSCALE_CLIENT_CLASSICAL"; do
+            echo "== member: $client"
+            bash deploy/tailnet-bridge/test/e2e.sh tailnet-bridge:ci headscale:test "$client"
+          done
       - name: Install helm
         uses: azure/setup-helm@v5
         with:
@@ -83,7 +88,7 @@ jobs:
           c=deploy/tailnet-bridge/helm
           cat > ci-values.yaml <<'YAML'
           enabled: true
-          image: { repository: registry.example.com/tailnet-bridge, tag: "1.104.4-0000000" }
+          image: { repository: registry.example.com/tailnet-bridge, tag: "1.106.6-0000000" }
           host: mac-1.example.com
           ingress: { className: nginx, clusterIssuer: letsencrypt }
           network: { loginServer: https://hs.example.com, authKeySecret: hs-preauth-tailnet-bridge }
@@ -110,7 +115,7 @@ jobs:
           refuse() { local why="$1"; shift
             if helm template tb "$c" "$@" >/dev/null 2>&1; then echo "::error::rendered although $why"; exit 1; fi; }
           refuse "image.tag is missing"            -f ci-values.yaml --set image.tag=
-          for moving in 1.104.4 latest 1.104.4-main; do refuse "image.tag is the moving '$moving'" -f ci-values.yaml --set "image.tag=$moving"; done
+          for moving in 1.106.6 latest 1.106.6-main; do refuse "image.tag is the moving '$moving'" -f ci-values.yaml --set "image.tag=$moving"; done
           refuse "host is missing"                 -f ci-values.yaml --set host=
           refuse "the ingress has no TLS source"   -f ci-values.yaml --set ingress.clusterIssuer=
           refuse "the login server is not https"   -f ci-values.yaml --set network.loginServer=http://hs.example.com

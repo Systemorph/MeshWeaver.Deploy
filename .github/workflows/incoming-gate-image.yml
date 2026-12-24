@@ -6,8 +6,8 @@ name: incoming-gate image
 # tailnet-bridge-image.yml builds its image. Nothing is ever pushed by hand. Design: deploy/incoming-gate/README.md.
 #
 # 🚨 THE TAGS, and what an overlay names.
-#   1.104.4-<short sha>  immutable — the tag the publish step reads back; the summary prints its DIGEST.
-#   1.104.4              moving — the line, for a laptop `docker pull`. Never name it in an overlay.
+#   1.106.6-<short sha>  immutable — the tag the publish step reads back; the summary prints its DIGEST.
+#   1.106.6              moving — the line, for a laptop `docker pull`. Never name it in an overlay.
 # An estate's values name `image.digest` (the chart refuses a tag alone); the line is the pinned Tailscale
 # client release, and a bump of either pinned base digest is a new line.
 #
@@ -42,8 +42,10 @@ concurrency:
 
 env:
   ACR: meshweaver.azurecr.io
-  LINE: "1.104.4"
-  TAILSCALE_CLIENT: tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
+  LINE: "1.106.6"
+  TAILSCALE_CLIENT: tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
+  # A device that was not updated yet: no post-quantum handshake, so the pair must fall back and still connect.
+  TAILSCALE_CLIENT_CLASSICAL: tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
 
 jobs:
   build:
@@ -90,7 +92,10 @@ jobs:
         run: |
           set -euo pipefail
           docker build -q --target test -t headscale:test deploy/headscale >/dev/null
-          bash deploy/incoming-gate/test/e2e.sh incoming-gate:ci headscale:test "$TAILSCALE_CLIENT"
+          for client in "$TAILSCALE_CLIENT" "$TAILSCALE_CLIENT_CLASSICAL"; do
+            echo "== member: $client"
+            bash deploy/incoming-gate/test/e2e.sh incoming-gate:ci headscale:test "$client"
+          done
       - name: Install helm
         uses: azure/setup-helm@v5
         with:

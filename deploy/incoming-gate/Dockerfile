@@ -8,7 +8,7 @@
 
 # 🚨 THE PINS, by DIGEST (the index over amd64 + arm64). A bump changes the version AND the digest together,
 # and a Tailscale bump is a new LINE (LINE in incoming-gate-image.yml). The client is the one tailnet-bridge pins.
-ARG TAILSCALE_IMAGE=tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
+ARG TAILSCALE_IMAGE=tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
 ARG PYTHON_IMAGE=python:3.13.9-alpine3.22@sha256:e5fa639e49b85986c4481e28faa2564b45aa8021413f31026c3856e5911618b1
 
 FROM ${TAILSCALE_IMAGE} AS tailscale

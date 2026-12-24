@@ -257,7 +257,7 @@ first and queues while tailscaled joins (or while the network is down); forwardi
 | `NetworkPolicy` | in: port 8080 from the public ingress controller's namespace only (no rule admits 8081); out: DNS, and HTTPS/HTTP/UDP to PUBLIC IPv4 addresses only (the control server, DERP relays, STUN, WireGuard peers) — deliveries and proxied requests leave only inside WireGuard. **IPv4 only, deliberately:** the reference cluster is single-stack IPv4 (`networkProfile.ipFamilies = ["IPv4"]`); a DUAL-STACK cluster also needs an IPv6 `ipBlock` (`::/0` except `fc00::/7`, `fe80::/10`, same ports) or the control server, DERP and STUN are unreachable over IPv6 |
 
 The pod runs as uid 65532 on a read-only root with no capabilities and no service-account token. The image is
-Python's standard library plus the stock Tailscale client (`tailscale/tailscale:v1.104.4`, the one
+Python's standard library plus the stock Tailscale client (`tailscale/tailscale:v1.106.6`, the one
 `tailnet-bridge` pins), both bases pinned by digest; the chart runs `image.repository@image.digest` only.
 
 ## The values
