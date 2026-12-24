@@ -314,16 +314,21 @@ counts are computed for `/status` alone. Measured 2026-12-06 on a 1.9 GB queue: 
 answered behind the queue lock while start-up ran the alert pass with the full-table counts) killed a healthy gate
 after 60 s; its restart listened 30 s after start.
 
-The minute's pass itself holds the queue lock, so it must stay small: every intake write waits behind it. It drops
-the bodies that left the window through a partial index of the rows that still HOLD a body
-(`deliveries_with_body`), so it reads the few rows crossing the line. Before that index it matched every older
-record by age and read each one: a row whose body was dropped stays alone on its leaf page, so on a 17-day-old queue
-of ~360 000 rows the pass read most of the file every minute and held the lock for about 20 s of every 80. Each
-GitHub delivery arriving inside that window was answered after GitHub's 10 s and recorded as a failed delivery,
-although the gate had queued and forwarded it (measured 2026-12-18: 492 of 4 000 org-hook deliveries in 8 h;
-MeshWeaver#9376). The index is created when a queue opens, in one pass over the file (well inside the start-up
-probe); the statement names it (`INDEXED BY`), so a query plan that could not use it fails loudly instead of
-scanning again.
+The minute's pass holds the queue lock while it works, so each hold must stay short: every intake write waits behind
+it. It drops the bodies that left the window from where the last pass stopped (`bodies_dropped_to` in `meta`), so it
+visits only the rows that crossed the line since, in batches of 200 with the lock released in between, for at most
+about 20 s a pass. The first pass on an existing queue has every older record to visit once and may need many minutes'
+passes; until it is through, bodies stay a little past the window. The undelivered alert looks at the
+front of each target's queue (200 due deliveries and 200 awaiting a retry), never at the whole backlog: until 2026-12-24 the pass read and sorted
+every waiting delivery, so a backlog held the lock for more than a minute at a time and slowed the workers that had to
+drain it. Before the mark, every pass read every older record
+and held the lock for about 20 s of every 80, and GitHub recorded each delivery arriving meanwhile as failed after its
+10 s, although the gate had queued and forwarded it (measured 2026-12-18; MeshWeaver#9376).
+
+**Never add an index to the schema for this.** The schema runs when the queue opens, before the servers listen, and
+building an index reads every row of a filled queue. A partial index over the bodies did that on 2026-12-24: the gate
+did not answer within the five minutes, the kubelet stopped it, and only the second start got through. Building it after the start does
+not help either: SQLite has one writer, so every delivery would wait for the build.
 
 The queue file is not compacted, on purpose. Its size is the retention window: every accepted delivery keeps its
 body for `queue.retentionDays` (re-delivery needs it), and the pages a body leaves when the window passes are reused
