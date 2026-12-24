@@ -3104,6 +3104,11 @@ case "$a" in
   *" get deployment memex-portal-deployment "*) printf '{"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"memex-portal","image":"%s"}]}}},"status":{"readyReplicas":1}}' "${FAKE_INST_IMAGE:-ghcr.io/systemorph/memex-portal-ai:latest}" ;;
   *" get --raw "*) printf 'Healthy\ntiming: 3ms\n' ;;
   *" exec "*) printf 'mac-1-proof\n' ;;
+  *" rollout restart "*) touch "$IX_LOG/restarted" ;;
+  *" rollout status "*) n=$(( $(cat "$IX_LOG/status-n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$IX_LOG/status-n"; [ "$n" -gt "${FAKE_NOT_READY:-0}" ] || { echo 'error: deployment "memex-portal-deployment" exceeded its progress deadline' >&2; exit 1; } ;;
+  *" get pods -l app.kubernetes.io/component=memex-portal "*) printf '{"items":[{"metadata":{"name":"portal-%s","creationTimestamp":"2026-11-08T00:00:00Z"},"status":%s}]}' "$([ -e "$IX_LOG/restarted" ] && echo b || echo a)" "${FAKE_POD_STATUS:-{\}}" ;;
+  *" logs portal-a "*) printf '%s\n' "${FAKE_INSTALL_LOG:-[DefaultInstall] reconciled: 1 installed, 0 up to date, 0 failed [Hosting]}" ;;
+  *" logs portal-b "*) printf '%s\n' '[DefaultInstall] reconciled: 0 installed, 1 up to date, 0 failed [Hosting]' ;;
   *" get pods "*) printf '{"items":[]}' ;;
   *" get pv "*) printf '{"items":[]}' ;;
   *" apply "*) cat >/dev/null ;;
@@ -3258,6 +3263,67 @@ job local-instance-proof-update-b "$(J local-instance-proof-update-b update proo
 case "$(res local-instance-proof-update-b)" in "Failed|"*"migration Job memex-migration-2"*"FAILED"*"not restarted"*) ! grep -q 'rollout restart' "$IX/kubectl.log" \
   && ok "a FAILED migration Job fails the update at once (polled, never a 600 s wait), naming the Job, and the portal is NOT restarted" || bad "restart after failed migration" "$(cat "$IX/kubectl.log")" ;;
   *) bad "failed migration" "$(res local-instance-proof-update-b)" ;; esac
+# A FIRST START THAT TAKES LONGER (MeshWeaver.Deploy#742): not ready at the first deadline is not "Failed" while the
+# portal is still starting, and the restart that loads the modules the default install landed is done here, once.
+ixs() { rm -f "$IX/status-n" "$IX/restarted"; : > "$IX/kubectl.log"; job "$1" "$(J "$1" start proof)"; shift
+  ix MEMEX_INSTANCES_PORTAL_POLL_S=0 MEMEX_INSTANCES_ACTIVATE_GRACE_S=0 "$@" "$CLI" instances agent run-once >"$IX/agent.out" 2>&1; }
+KILLED='{"containerStatuses":[{"name":"memex-portal","state":{"waiting":{"reason":"CrashLoopBackOff"}},"lastState":{"terminated":{"exitCode":143,"reason":"Error"}}}]}'
+ixs local-instance-proof-start-slow FAKE_NOT_READY=3 FAKE_POD_STATUS="$KILLED"
+case "$(res local-instance-proof-start-slow)" in "Succeeded|"*) [ "$(cat "$IX/status-n")" = 4 ] && ok "a portal still starting at the deadline is waited for, and the start ends Succeeded" || bad "slow start polls" "$(cat "$IX/status-n")" ;; *) bad "slow start" "$(res local-instance-proof-start-slow) $(cat "$IX/agent.out")" ;; esac
+[ "$(grep -c 'rollout restart' "$IX/kubectl.log")" = 1 ] && ok "…and with no landed module waiting there is no further restart (control)" || bad "extra restart" "$(cat "$IX/kubectl.log")"
+ixs local-instance-proof-start-crash FAKE_NOT_READY=99 FAKE_POD_STATUS="${KILLED/143/139}"
+case "$(res local-instance-proof-start-crash)" in "Failed|"*"did not become ready: container memex-portal keeps ending"*"139"*) [ "$(cat "$IX/status-n")" = 1 ] && ok "a portal that keeps crashing fails at the deadline, naming why" || bad "crash polls" "$(cat "$IX/status-n")" ;; *) bad "crashing start" "$(res local-instance-proof-start-crash)" ;; esac
+ixs local-instance-proof-start-never FAKE_NOT_READY=99 MEMEX_INSTANCES_READY_MAX_S=0
+case "$(res local-instance-proof-start-never)" in "Failed|"*"still starting after"*) ok "the wait is bounded: past it the start fails and says it is still starting" ;; *) bad "bounded wait" "$(res local-instance-proof-start-never)" ;; esac
+LANDED='[DefaultInstall] reconciled: 1 installed, 0 up to date, 0 failed [Hosting] — MODULE SET proposed: sequence 1 — the landed modules load at the next restart'
+python3 -I - "$HERE/../share/instances.py" "$LANDED" <<'PY2' && ok "landed modules: one restart after the grace period, none when the portal restarts itself, none when nothing landed; an unfinished install is said, never a failure" || bad "activation units" ""
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("instances", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+landed, clean = sys.argv[2], "[DefaultInstall] reconciled: 0 installed, 1 up to date, 0 failed [Hosting]"
+assert m.install_verdict("booting") == "pending" and m.install_verdict(landed) == "restart" and m.install_verdict(landed + "\n" + clean) == "done"
+assert m.install_verdict("First-startup plugin provisioning failed; it is re-attempted") == "done"
+assert m.start_failure(None) and m.start_failure({"status": {"conditions": [{"type": "PodScheduled", "status": "False", "message": "Insufficient cpu"}]}}).endswith("Insufficient cpu")
+crash = lambda code, why: {"status": {"containerStatuses": [{"name": "p", "state": {"waiting": {"reason": "CrashLoopBackOff"}}, "lastState": {"terminated": {"exitCode": code, "reason": why}}}]}}
+assert m.start_failure(crash(137, "Error")) is None and m.start_failure(crash(137, "OOMKilled")) and m.start_failure(crash(1, "Error"))
+assert m.start_failure({"status": {"containerStatuses": [{"name": "p", "state": {"waiting": {"reason": "ImagePullBackOff"}}}]}})
+assert m.start_failure({"status": {"containerStatuses": [{"name": "p", "state": {"running": {}}}]}}) is None
+
+class P:
+    def __init__(self): self.steps, self.actions = [], []
+    def step(self, n, s, d=""): self.steps.append((n, s))
+    def action(self, a): self.actions.append(a)
+    def log(self, l): pass
+
+def play(logs, grace=0, most=1000, selfrestart=False):
+    """logs: pod name -> log. The pod is `a` until a restart; time moves by the poll's sleeps only."""
+    t, state, calls, p = [0.0], {"pod": "a"}, [], P()
+    class R: returncode, stderr = 0, ""
+    def run(args, *a, **k):
+        r = R(); r.stdout = ""
+        if "logs" in args: r.stdout = logs[state["pod"]]
+        if "restart" in args: calls.append("restart"); state["pod"] = "b"
+        return r
+    def sleep(s):
+        t[0] += 15
+        if selfrestart and t[0] >= 30: state["pod"] = "b"
+    m.run, m.wait_migration = run, lambda *a, **k: calls.append("migrated")
+    m.newest_portal_pod = lambda name: {"metadata": {"name": state["pod"]}}
+    m.time = type("T", (), {"time": staticmethod(lambda: t[0]), "sleep": staticmethod(sleep)})
+    m.ACTIVATE_GRACE_S, m.ACTIVATE_MAX_S = grace, most
+    m.activate_landed_modules("proof", p)
+    return calls, p
+calls, p = play({"a": landed, "b": clean}, grace=60)
+assert calls == ["migrated", "restart"] and p.steps[-1] == ("Activation", "Done"), (calls, p.steps)
+calls, p = play({"a": landed, "b": clean}, grace=60, selfrestart=True)
+assert calls == [] and p.steps[-1] == ("Activation", "Done"), (calls, p.steps)
+calls, p = play({"a": clean})
+assert calls == [] and p.steps[-1] == ("Activation", "Done")
+calls, p = play({"a": "booting"}, most=60)
+assert calls == [] and p.steps[-1] == ("Activation", "Skipped") and p.actions
+PY2
+for op in op_create op_update op_start; do
+  sed -n "/^def $op(/,/^def /p" "$HERE/../share/instances.py" | grep -q '^    activate_landed_modules(name, progress)$' && ok "$op loads the modules its default install landed" || bad "$op activation" ""
+done
 # follow-images (memex-local update, after moving the node's images): every running instance migrates, then restarts.
 : > "$IX/kubectl.log"
 OUT="$(ix "$CLI" instances follow-images 2>&1)"; RC=$?

@@ -774,16 +774,113 @@ def owner_actions(name, spec, first_cfg, progress):
         progress.action("Declare the private-network name %s → %s (Headscale dns.extraRecords on the control server's chart values)" % (host, ip or "<this Mac's network address: tailscale ip -4>"))
 
 
+PORTAL_SELECTOR = "app.kubernetes.io/component=memex-portal"
+PORTAL_POLL_S = float(os.environ.get("MEMEX_INSTANCES_PORTAL_POLL_S", "15"))
+# How long a portal that is STILL STARTING is waited for before the operation ends (its own deadline is `timeout`).
+READY_MAX_S = float(os.environ.get("MEMEX_INSTANCES_READY_MAX_S", "3600"))
+# How long the default install is waited for after the portal is ready, and how long a portal that can restart itself
+# has to do so before this executor does it.
+ACTIVATE_MAX_S = float(os.environ.get("MEMEX_INSTANCES_ACTIVATE_MAX_S", "1200"))
+ACTIVATE_GRACE_S = float(os.environ.get("MEMEX_INSTANCES_ACTIVATE_GRACE_S", "60"))
+
+
+def newest_portal_pod(name):
+    """The newest portal pod that is not being deleted, or None."""
+    items = (kget_json("-n", namespace(name), "get", "pods", "-l", PORTAL_SELECTOR) or {}).get("items") or []
+    live = [p for p in items if not (p.get("metadata") or {}).get("deletionTimestamp")]
+    return max(live, key=lambda p: p["metadata"].get("creationTimestamp", "")) if live else None
+
+
+def start_failure(pod):
+    """Why this portal pod will NOT become ready by waiting, or None while it is still starting. Pure. A slow first
+    boot is ended by the startup probe and started again (exit 143, or 137 without OOMKilled; Kubernetes reports the
+    pause between two starts as CrashLoopBackOff too) and carries on where it was: that is starting, not failing."""
+    if not pod:
+        return "it has no pod"
+    st = pod.get("status") or {}
+    for c in st.get("conditions") or []:
+        if c.get("type") == "PodScheduled" and c.get("status") == "False":
+            return "its pod cannot be scheduled: %s" % (c.get("message") or c.get("reason") or "no reason given")
+    for c in (st.get("initContainerStatuses") or []) + (st.get("containerStatuses") or []):
+        waiting = (c.get("state") or {}).get("waiting") or {}
+        why = waiting.get("reason") or ""
+        if why == "CrashLoopBackOff":
+            last = (c.get("lastState") or {}).get("terminated") or {}
+            if last.get("reason") == "OOMKilled" or last.get("exitCode") not in (137, 143):
+                return "container %s keeps ending: %s, exit code %s" % (c.get("name"), last.get("reason") or "no reason given", last.get("exitCode"))
+        elif why and why not in ("ContainerCreating", "PodInitializing"):
+            return "container %s cannot start: %s" % (c.get("name"), why)
+    return None
+
+
 def wait_ready(name, progress, timeout=900):
+    """Wait for the portal. `timeout` is when a portal that is not ready is LOOKED AT, not when it has failed: a first
+    boot installs and compiles its packages, and one that needed four minutes more was reported as Failed while it
+    came up (MeshWeaver.Deploy#742). One that is still starting is waited for, up to READY_MAX_S in all."""
     progress.step("Rollout", "Running", "waiting for the portal (first boot installs and compiles its packages)")
-    p = run(kubectl("-n", namespace(name), "rollout", "status", "deployment/memex-portal-deployment", "--timeout=%ds" % timeout),
-            progress, timeout=timeout + 30, check=False)
-    if p.returncode != 0:
+    t0 = time.time()
+    while True:
+        p = run(kubectl("-n", namespace(name), "rollout", "status", "deployment/memex-portal-deployment", "--timeout=%ds" % timeout),
+                progress, timeout=timeout + 30, check=False)
+        if p.returncode == 0:
+            progress.step("Rollout", "Done", "portal ready")
+            return
+        # Past the Deployment's own progress deadline `rollout status` answers at once, so the pauses are here.
+        why, waited = start_failure(newest_portal_pod(name)), time.time() - t0
+        if why is None and waited < READY_MAX_S:
+            progress.step("Rollout", "Running", "still starting after %d min (waiting up to %d min)" % (waited // 60, READY_MAX_S // 60))
+            timeout = 60
+            time.sleep(PORTAL_POLL_S)
+            continue
         logs = run(kubectl("-n", namespace(name), "logs", "deployment/memex-portal-deployment", "--tail=30"), check=False, quiet=True)
         for line in (logs.stdout or "").splitlines():
             progress.log(line)
-        raise Failed("the portal of %s did not become ready within %d s (its last log lines are in the log)" % (name, timeout))
-    progress.step("Rollout", "Done", "portal ready")
+        raise Failed("the portal of %s did not become ready: %s (its last log lines are in the log)" % (
+            name, why or "still starting after %d s" % waited))
+
+
+def install_verdict(log):
+    """What a portal's log says about its default install: "pending" (no pass has ended), "restart" (the pass landed
+    modules that load at the next start) or "done". Pure; the last pass counts."""
+    verdict = "pending"
+    for line in log.splitlines():
+        if "[DefaultInstall] reconciled" in line:
+            verdict = "restart" if "the landed modules load at the next restart" in line else "done"
+        elif "First-startup plugin provisioning failed" in line:
+            verdict = "done"
+    return verdict
+
+
+def activate_landed_modules(name, progress):
+    """Restart the portal ONCE when its default install landed modules that only load at the next start. The part that
+    lets a portal restart itself ships in Hosting, so the pass that lands Hosting cannot use it and the pod had to be
+    deleted by hand (MeshWeaver.Deploy#742). A portal that does restart itself is left to it. Never fails the operation:
+    the portal is up, and what is missing is said as an action."""
+    progress.step("Activation", "Running", "waiting for the default install to finish")
+    t0, pending_since, pod_then = time.time(), None, None
+    again = "If its packages stay without their modules: memex-local instances update %s" % name
+    while True:
+        pod = ((newest_portal_pod(name) or {}).get("metadata") or {}).get("name")
+        log = run(kubectl("-n", namespace(name), "logs", pod, "--tail=-1"), check=False, quiet=True, timeout=60).stdout if pod else ""
+        verdict = install_verdict(log or "")
+        if verdict == "done":
+            progress.step("Activation", "Done", "the default install finished; no module waits for a restart")
+            return
+        if verdict == "restart":
+            if pod != pod_then:
+                pending_since, pod_then = time.time(), pod
+            if time.time() - pending_since >= ACTIVATE_GRACE_S:
+                break
+        if time.time() - t0 >= ACTIVATE_MAX_S:
+            progress.step("Activation", "Skipped", "the default install did not finish within %d min" % (ACTIVATE_MAX_S // 60))
+            progress.action(again)
+            return
+        time.sleep(PORTAL_POLL_S)
+    wait_migration(name, progress)
+    progress.step("Activation", "Running", "restarting the portal once to load the landed modules")
+    run(kubectl("-n", namespace(name), "rollout", "restart", "deployment/memex-portal-deployment"), progress)
+    wait_ready(name, progress)
+    progress.step("Activation", "Done", "restarted once to load the landed modules")
 
 
 MIGRATION_POLL_S = float(os.environ.get("MEMEX_INSTANCES_MIGRATION_POLL_S", "3"))
@@ -901,6 +998,7 @@ def op_create(name, spec, progress):
     progress.result["url"] = "https://" + spec["hostName"]
     first_cfg = deploy(name, spec, progress)
     wait_ready(name, progress)
+    activate_landed_modules(name, progress)
     h, detail = health(name)
     progress.step("Health", "Done" if h in ("Healthy", "Degraded") else "Failed", detail)
     owner_actions(name, spec, first_cfg, progress)
@@ -944,6 +1042,7 @@ def op_update(name, change, progress):
     wait_migration(name, progress)
     run(kubectl("-n", namespace(name), "rollout", "restart", "deployment/memex-portal-deployment"), progress)
     wait_ready(name, progress)
+    activate_landed_modules(name, progress)
     h, detail = health(name)
     progress.step("Health", "Done" if h in ("Healthy", "Degraded") else "Failed", detail)
     owner_actions(name, spec, first_cfg, progress)
@@ -965,6 +1064,7 @@ def op_start(name, progress):
     wait_migration(name, progress)
     run(kubectl("-n", namespace(name), "rollout", "restart", "deployment/memex-portal-deployment"), progress)
     wait_ready(name, progress, timeout=600)
+    activate_landed_modules(name, progress)
     h, detail = health(name)
     progress.step("Health", "Done" if h in ("Healthy", "Degraded") else "Failed", detail)
     return "started %s (%s)" % (name, h)
