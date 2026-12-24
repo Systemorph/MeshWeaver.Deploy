@@ -178,7 +178,9 @@ flowchart LR
    `unreachable`, `timeout`, `truncated`), the status answered, the duration (`durationMs`) and the caller
    verdict (`auth`, under `requireGitHubOidc`). Never a body, a token, a
    header or a query. `/status` → `proxy.<target>` counts them by state and by status class, with `inFlight` and
-   `maxConcurrent`; `recent[]` lists them beside the deliveries.
+   `maxConcurrent`; `recent[]` lists them beside the deliveries. The record is written AFTER the answer has ended:
+   an answer without a length ends only with its connection, and a busy queue must not hold that open
+   (MeshWeaver#10054).
 
 **Sizing.** Measured ~85 000 `PUT /api/builds/seeds` a week from hosted runners — about 0.14 a second on average,
 in bursts per CD run. The server is threaded (a thread per connection), each target holds at most
