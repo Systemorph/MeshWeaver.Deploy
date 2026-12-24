@@ -38,10 +38,10 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- if not .Values.image.tag }}
 {{- fail "image.tag is required — name the immutable <headscale version>-<short sha> tag, never the moving line" }}
 {{- end }}
-{{- /* Only the SHA-suffixed tag CI publishes is immutable; the line (`0.29.7`), `latest` or any other moving
+{{- /* Only the SHA-suffixed tag CI publishes is immutable; the line (`0.29.9`), `latest` or any other moving
        tag under IfNotPresent lets a reschedule run a different build than the one the approval bound. */}}
 {{- if not (regexMatch "^[0-9]+\\.[0-9]+\\.[0-9]+-[0-9a-f]{7,40}$" (toString .Values.image.tag)) }}
-{{- fail (printf "image.tag %q is not an immutable <headscale version>-<short sha> tag (e.g. 0.29.7-0a81895)" (toString .Values.image.tag)) }}
+{{- fail (printf "image.tag %q is not an immutable <headscale version>-<short sha> tag (e.g. 0.29.9-0a81895)" (toString .Values.image.tag)) }}
 {{- end }}
 {{- if not .Values.host }}
 {{- fail "host is required — the public name clients reach (server_url is https://<host>)" }}
