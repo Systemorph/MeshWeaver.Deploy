@@ -569,14 +569,17 @@ CREATE TABLE IF NOT EXISTS deliveries (
 );
 CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(state, target, next_attempt_at);
 CREATE INDEX IF NOT EXISTS deliveries_received ON deliveries(received_at);
--- The rows that still HOLD a body, by age: the minute's maintenance pass drops the bodies that left the window
--- through this index, so it reads the few rows crossing the line, never every older record. Without it the pass
--- walked every record past the window (one leaf page each: a dropped body leaves its row alone on its page), read
--- the better part of the file every minute, and held the queue lock for ~20 s of every 80 — long enough for GitHub
--- to record each delivery arriving meanwhile as a 10 s timeout (MeshWeaver#9376).
-CREATE INDEX IF NOT EXISTS deliveries_with_body ON deliveries(received_at) WHERE body IS NOT NULL;
+-- NO index may be added here for an existing queue: this script runs before the servers listen, and building an index
+-- reads every row of a filled queue. One did (deliveries_with_body), outlasted the start-up probe on each start, and
+-- the gate never listened. Building it later is no better: SQLite has one writer, so every intake would wait for it.
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
+
+
+BODIES_DROPPED_TO = "bodies_dropped_to"   # meta: JSON [received_at, id] of the last row whose body was dropped
+STALE_FRONT = 200                         # waiting deliveries the alert looks at, per target
+DROP_BATCH = 200                          # rows per hold of the queue lock
+DROP_SECONDS = 20.0                       # one pass's share of the minute; the next pass goes on where it stopped
 
 
 class Queue:
@@ -702,18 +705,44 @@ class Queue:
         """Undelivered past the retention window → `lost` (a record, never a silent drop); every body past the
         window is dropped; records past the record window are deleted. Returns the rows marked lost."""
         now = self.clock()
-        cutoff = now - retention
-        lost = self._x("SELECT id, target, event, delivery_id FROM deliveries WHERE state=? AND received_at<=?",
-                       (QUEUED, cutoff)).fetchall()
-        if lost:
-            self._x("UPDATE deliveries SET state=?, next_attempt_at=NULL,"
-                    " last_error=CASE WHEN last_error='' THEN 'undelivered for the whole retention window' ELSE last_error END"
-                    " WHERE state=? AND received_at<=?", (LOST, QUEUED, cutoff))
-        # `body IS NOT NULL` is what lets the planner take `deliveries_with_body`: keep it in the WHERE.
-        self._x("UPDATE deliveries INDEXED BY deliveries_with_body SET body=NULL WHERE body IS NOT NULL AND received_at<=?",
-                (cutoff,))
+        lost = self._drop_bodies(now - retention)
         self._x("DELETE FROM deliveries WHERE received_at<=?", (now - record_retention,))
         return lost
+
+    def _drop_bodies(self, cutoff: float) -> list[tuple]:
+        """Every row received up to `cutoff`, going on where the last pass stopped: still queued → `lost`, and its body
+        dropped. The mark is what keeps a pass to the rows that crossed the line since: a pass that reads every older
+        record, or every waiting one, holds the queue lock for as long as the disk needs, and the intake, the workers
+        and the proxy wait behind it (MeshWeaver#9376). The first pass on an old queue has every older record to
+        visit once, so the work is cut into batches that each hold the lock briefly, and a pass ends after
+        DROP_SECONDS. Returns the rows marked lost."""
+        mark = self.get_meta(BODIES_DROPPED_TO)
+        at, rid = json.loads(mark) if mark else (0.0, 0)
+        end = time.monotonic() + DROP_SECONDS
+        lost: list[tuple] = []
+        while True:
+            # answered from deliveries_received alone (it holds the row id): no row is read to find the batch
+            rows = self._x("SELECT received_at, id FROM deliveries WHERE (received_at, id) > (?, ?) AND received_at<=?"
+                           " ORDER BY received_at, id LIMIT ?", (at, rid, cutoff, DROP_BATCH)).fetchall()
+            if not rows:
+                return lost
+            ids = [r[1] for r in rows]
+            these = f"id IN ({','.join('?' * len(ids))})"
+            # `+state`: by row id, never through deliveries_due, which would walk every waiting delivery
+            queued = self._x(f"SELECT id, target, event, delivery_id FROM deliveries WHERE {these} AND +state=?", ids + [QUEUED]).fetchall()
+            for row in queued:
+                # `state` again: a worker may have delivered it since the read
+                if self._x("UPDATE deliveries SET state=?, next_attempt_at=NULL,"
+                           " last_error=CASE WHEN last_error='' THEN 'undelivered for the whole retention window' ELSE last_error END"
+                           " WHERE id=? AND +state=?", (LOST, row[0], QUEUED)).rowcount:
+                    lost.append(row)
+            self._x(f"UPDATE deliveries SET body=NULL WHERE {these} AND body IS NOT NULL", ids)
+            at, rid = rows[-1]
+            # after the bodies are gone, never before: a pod that dies in between repeats a batch and skips none
+            self.set_meta(BODIES_DROPPED_TO, json.dumps([at, rid]))
+            if len(rows) < DROP_BATCH or time.monotonic() >= end:
+                return lost
+            time.sleep(0.01)   # let a waiting intake take the lock
 
     def requeue(self, *, rid: int | None = None, delivery_id: str | None = None, state: str | None = None) -> int:
         """Operator re-delivery: back to `queued`, due now. Only a row that still holds its body can go."""
@@ -746,9 +775,18 @@ class Queue:
     def oldest_undelivered(self):
         return self._x("SELECT MIN(received_at) FROM deliveries WHERE state=?", (QUEUED,)).fetchone()[0]
 
-    def stale_undelivered(self, older_than: float, limit: int = 20) -> list[tuple]:
-        return self._x("SELECT target, event, delivery_id, attempts, last_error FROM deliveries WHERE state=? AND received_at<=?"
-                       " ORDER BY received_at LIMIT ?", (QUEUED, self.clock() - older_than, limit)).fetchall()
+    def stale_undelivered(self, older_than: float, targets, limit: int = 20) -> list[tuple]:
+        """Up to `limit` deliveries waiting longer than `older_than`, the oldest of those found first. Read from the FRONT
+        of each target's queue (deliveries_due, in due order), a bounded number: sorting every waiting delivery read
+        the whole backlog each minute under the queue lock, so a backlog slowed the very workers that drain it. A
+        delivery never tried is due since it arrived, so a target that is behind has its oldest ones in front."""
+        before = self.clock() - older_than
+        found = []
+        for t in targets:
+            found += [r for r in self._x("SELECT received_at, target, event, delivery_id, attempts, last_error FROM deliveries"
+                                         " WHERE state=? AND target=? ORDER BY next_attempt_at LIMIT ?", (QUEUED, t, STALE_FRONT)).fetchall()
+                      if r[0] <= before]
+        return [r[1:] for r in sorted(found, key=lambda r: r[0])[:limit]]
 
     def recent(self, limit: int = 50) -> list[dict]:
         rows = self._x("SELECT id, source, target, event, delivery_id, received_at, verdict, state, reason, attempts,"
@@ -964,7 +1002,7 @@ def alerts(cfg: Config, queue: Queue, hold: Hold, volume: dict | None = None) ->
     on = hold.on()
     since = hold.since()
     found = []
-    stale = queue.stale_undelivered(cfg.alert_undelivered_seconds)
+    stale = queue.stale_undelivered(cfg.alert_undelivered_seconds, cfg.targets)
     if stale:
         found.append({
             "kind": "undelivered",
