@@ -16,7 +16,8 @@ spec:
       labels: {{- include "traefik.labels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "traefik.fullname" . }}
-      # preStop + drain + a margin
+      # 15 s in which a stopping pod still accepts requests (requestacceptgracetimeout below, which does what a
+      # preStop sleep would), then the drain, then a 10 s margin.
       terminationGracePeriodSeconds: {{ add 25 (int .Values.drainSeconds) }}
       securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
       topologySpreadConstraints:

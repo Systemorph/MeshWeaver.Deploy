@@ -10,7 +10,7 @@ spec:
     spec:
       containers:
         - name: who
-          image: traefik/whoami:v1.11.0
+          image: traefik/whoami@sha256:200689790a0a0ea48ca45992e0450bc26ccab5307375b41c84dfc4f2475937ab   # v1.11.0
           args: [--port, "8080"]
           readinessProbe: { httpGet: { path: /health, port: 8080 }, periodSeconds: 1 }
 ---
