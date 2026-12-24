@@ -260,6 +260,10 @@ The pod runs as uid 65532 on a read-only root with no capabilities and no servic
 Python's standard library plus the stock Tailscale client (`tailscale/tailscale:v1.106.6`, the one
 `tailnet-bridge` pins), both bases pinned by digest; the chart runs `image.repository@image.digest` only.
 
+🚨 **Server first.** From client line 1.106 on, the control server must run **Headscale 0.29.8 or newer** before this
+image is deployed: an older server leaves a 1.106 client and an older device unable to connect at all. Nothing in the
+chart can check the server's version. Details: [`deploy/headscale/README.md`](../headscale/README.md), *Post-quantum handshakes*.
+
 ## The values
 
 Reference values with neutral placeholders: [`helm/values.yaml`](helm/values.yaml). An installation's real

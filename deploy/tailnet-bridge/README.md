@@ -75,6 +75,10 @@ job then proves the smoke goes red with nothing blocked, runs `test/e2e.sh` — 
 member reachable on the private network only, the bridge joining with a key from a file and forwarding
 to it over TLS with the public `Host` — and checks every chart refusal.
 
+🚨 **Server first.** From client line 1.106 on, the control server must run **Headscale 0.29.8 or newer** before this
+image is deployed: an older server leaves a 1.106 client and an older device unable to connect at all. Nothing in the
+chart can check the server's version. Details: [`deploy/headscale/README.md`](../headscale/README.md), *Post-quantum handshakes*.
+
 ## Installing it
 
 Never `helm install` by hand. An estate vendors this chart byte-identical into its private deployments
