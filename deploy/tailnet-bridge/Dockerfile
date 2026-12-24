@@ -7,7 +7,7 @@
 
 # 🚨 THE PINS. Both upstream release images by DIGEST (the index over amd64 + arm64). A bump changes the
 # version AND the digest together, and is a new LINE (LINE in tailnet-bridge-image.yml).
-ARG TAILSCALE_IMAGE=tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
+ARG TAILSCALE_IMAGE=tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
 ARG CADDY_IMAGE=caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
 
 FROM ${CADDY_IMAGE} AS caddy

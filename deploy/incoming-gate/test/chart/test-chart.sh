@@ -198,7 +198,7 @@ refuse "two targets share a name" "declared twice"                -f "$v" --set 
 refuse "a target's source is unknown" "is not github, graph or proxy"            -f "$v" --set 'targets[0].source=gitlab'
 refuse "a secret is not a vault object name" "is not a vault object name"     -f "$v" --set 'targets[0].secrets[0]=a/b'
 refuse "the image has no digest" "is not an image digest"                 -f "$v" --set image.digest=
-for d in "1.104.4-0000000" "sha256:abc" "latest" "sha256:$(printf 'A%.0s' {1..64})"; do
+for d in "1.106.6-0000000" "sha256:abc" "latest" "sha256:$(printf 'A%.0s' {1..64})"; do
   refuse "image.digest is '$d', not a digest" "is not an image digest"    -f "$v" --set "image.digest=$d"
 done
 refuse "the repository carries a digest" "must not carry a digest"         -f "$v" --set "image.repository=registry.example.com/incoming-gate@sha256:$(printf '0%.0s' {1..64})"
