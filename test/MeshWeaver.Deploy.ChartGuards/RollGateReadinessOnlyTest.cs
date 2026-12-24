@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -48,15 +49,17 @@ public class RollGateReadinessOnlyTest
     /// <summary>
     /// 🚨 The invariant. A refusing bake gate leaves the startup probe GREEN (so nothing kills the
     /// container), turns readiness RED (so the pod stays out of the Service and the roll stalls),
-    /// and still PRINTS on <c>/health</c> (so the operator's instrument is unchanged).
+    /// is still named Unhealthy on <c>/health</c>, and writes its reason to the portal's log.
     /// </summary>
     [Fact]
     public async Task ARefusingBakeGate_HoldsReadiness_AndNeverFailsTheStartupProbe()
     {
         var probes = ChartProbePaths();
 
-        var (startup, startupBody) = await ProbeAsync(probes.Startup, BakeGateRefusing);
-        var (readiness, readinessBody) = await ProbeAsync(probes.Readiness, BakeGateRefusing);
+        var startupLog = new LogSink();
+        var readinessLog = new LogSink();
+        var (startup, startupBody) = await ProbeAsync(probes.Startup, BakeGateRefusing, startupLog);
+        var (readiness, readinessBody) = await ProbeAsync(probes.Readiness, BakeGateRefusing, readinessLog);
         var (liveness, _) = await ProbeAsync(probes.Liveness, BakeGateRefusing);
 
         Assert.True(startup.StatusCode == HttpStatusCode.OK,
@@ -70,11 +73,11 @@ public class RollGateReadinessOnlyTest
         Assert.False(startupBody.StartsWith("Unhealthy", StringComparison.Ordinal),
             "line one of /health is the startup verdict every reader parses; it must agree with the "
             + $"status code, which excludes the roll gate. Body was:\n{startupBody}");
-        Assert.True(startupBody.Contains($"{NodeTypeBakeGateExtensions.HealthCheckName}: Unhealthy", StringComparison.Ordinal)
-                    && startupBody.Contains("Demo/Type", StringComparison.Ordinal),
+        Assert.True(startupBody.Contains($"{NodeTypeBakeGateExtensions.HealthCheckName}: Unhealthy", StringComparison.Ordinal),
             "the refusing gate vanished from /health's body. Moving the VERDICT off the startup probe "
             + "must not remove the READING: /health is the public, past-RLS instrument operators and "
             + $"the fleet watch read the gate on. Body was:\n{startupBody}");
+        AssertReasonIsLogged(startupLog, probes.Startup, NodeTypeBakeGateExtensions.HealthCheckName, Refusal);
 
         Assert.True(readiness.StatusCode == HttpStatusCode.ServiceUnavailable,
             $"the chart's readinessProbe path ('{probes.Readiness}') answered "
@@ -84,6 +87,7 @@ public class RollGateReadinessOnlyTest
         Assert.True(readinessBody.Contains(NodeTypeBakeGateExtensions.HealthCheckName, StringComparison.Ordinal),
             "readiness refused without naming the gate, so the kubelet's probe-failure event says "
             + $"'Unhealthy' and nothing else. Body was:\n{readinessBody}");
+        AssertReasonIsLogged(readinessLog, probes.Readiness, NodeTypeBakeGateExtensions.HealthCheckName, Refusal);
 
         Assert.True(liveness.StatusCode == HttpStatusCode.OK,
             $"the chart's livenessProbe path ('{probes.Liveness}') answered {(int)liveness.StatusCode} "
@@ -123,8 +127,10 @@ public class RollGateReadinessOnlyTest
     {
         var probes = ChartProbePaths();
 
-        var (startup, startupBody) = await ProbeAsync(probes.Startup, RequiredModulesMissing);
-        var (readiness, readinessBody) = await ProbeAsync(probes.Readiness, RequiredModulesMissing);
+        var startupLog = new LogSink();
+        var readinessLog = new LogSink();
+        var (startup, startupBody) = await ProbeAsync(probes.Startup, RequiredModulesMissing, startupLog);
+        var (readiness, readinessBody) = await ProbeAsync(probes.Readiness, RequiredModulesMissing, readinessLog);
         var (liveness, _) = await ProbeAsync(probes.Liveness, RequiredModulesMissing);
 
         Assert.True(startup.StatusCode == HttpStatusCode.OK,
@@ -134,10 +140,10 @@ public class RollGateReadinessOnlyTest
             + "outage kills every image's restarted pods alike. Body was:\n" + startupBody);
         Assert.False(startupBody.StartsWith("Unhealthy", StringComparison.Ordinal),
             $"line one of /health must agree with the startup status code. Body was:\n{startupBody}");
-        Assert.True(startupBody.Contains($"{ProbeEndpoints.RequiredModulesCheckName}: Unhealthy", StringComparison.Ordinal)
-                    && startupBody.Contains("Demo.Module", StringComparison.Ordinal),
+        Assert.True(startupBody.Contains($"{ProbeEndpoints.RequiredModulesCheckName}: Unhealthy", StringComparison.Ordinal),
             "the missing-module reading vanished from /health's body; only the VERDICT moves off the "
             + $"startup probe, never the READING. Body was:\n{startupBody}");
+        AssertReasonIsLogged(startupLog, probes.Startup, ProbeEndpoints.RequiredModulesCheckName, MissingModule);
 
         Assert.True(readiness.StatusCode == HttpStatusCode.ServiceUnavailable,
             $"the chart's readinessProbe path ('{probes.Readiness}') answered "
@@ -145,6 +151,7 @@ public class RollGateReadinessOnlyTest
             + $"go Ready and take traffic. Body was:\n{readinessBody}");
         Assert.True(readinessBody.Contains(ProbeEndpoints.RequiredModulesCheckName, StringComparison.Ordinal),
             $"readiness refused without naming the check. Body was:\n{readinessBody}");
+        AssertReasonIsLogged(readinessLog, probes.Readiness, ProbeEndpoints.RequiredModulesCheckName, MissingModule);
 
         Assert.True(liveness.StatusCode == HttpStatusCode.OK,
             $"the chart's livenessProbe path ('{probes.Liveness}') answered {(int)liveness.StatusCode} "
@@ -210,8 +217,10 @@ public class RollGateReadinessOnlyTest
     {
         var probes = ChartProbePaths();
 
-        var (startup, startupBody) = await ProbeAsync(probes.Startup, ForwarderUnresolvable);
-        var (readiness, readinessBody) = await ProbeAsync(probes.Readiness, ForwarderUnresolvable);
+        var startupLog = new LogSink();
+        var readinessLog = new LogSink();
+        var (startup, startupBody) = await ProbeAsync(probes.Startup, ForwarderUnresolvable, startupLog);
+        var (readiness, readinessBody) = await ProbeAsync(probes.Readiness, ForwarderUnresolvable, readinessLog);
         var (liveness, _) = await ProbeAsync(probes.Liveness, ForwarderUnresolvable);
 
         Assert.True(startup.StatusCode == HttpStatusCode.OK,
@@ -219,9 +228,9 @@ public class RollGateReadinessOnlyTest
             + $"because {ModuleForwarderHealthCheck.HealthCheckName} was Unhealthy. The forwarder check "
             + "takes the replica out of rotation; on the startup probe it would have the kubelet restart "
             + "the container. Body was:\n" + startupBody);
-        Assert.True(startupBody.Contains($"{ModuleForwarderHealthCheck.HealthCheckName}: Unhealthy", StringComparison.Ordinal)
-                    && startupBody.Contains(ForwarderGap, StringComparison.Ordinal),
+        Assert.True(startupBody.Contains($"{ModuleForwarderHealthCheck.HealthCheckName}: Unhealthy", StringComparison.Ordinal),
             $"the forwarder reading vanished from /health's body. Body was:\n{startupBody}");
+        AssertReasonIsLogged(startupLog, probes.Startup, ModuleForwarderHealthCheck.HealthCheckName, ForwarderGap);
 
         Assert.True(readiness.StatusCode == HttpStatusCode.ServiceUnavailable,
             $"the chart's readinessProbe path ('{probes.Readiness}') answered {(int)readiness.StatusCode} "
@@ -229,6 +238,7 @@ public class RollGateReadinessOnlyTest
             + $"Body was:\n{readinessBody}");
         Assert.True(readinessBody.Contains(ModuleForwarderHealthCheck.HealthCheckName, StringComparison.Ordinal),
             $"readiness refused without naming the check. Body was:\n{readinessBody}");
+        AssertReasonIsLogged(readinessLog, probes.Readiness, ModuleForwarderHealthCheck.HealthCheckName, ForwarderGap);
 
         Assert.True(liveness.StatusCode == HttpStatusCode.OK,
             $"the chart's livenessProbe path ('{probes.Liveness}') answered {(int)liveness.StatusCode} "
@@ -285,11 +295,13 @@ public class RollGateReadinessOnlyTest
             () => HealthCheckResult.Unhealthy(Refusal));
 
     private static async Task<(HttpResponseMessage Response, string Body)> ProbeAsync(
-        string route, Action<IServiceCollection> register)
+        string route, Action<IServiceCollection> register, LogSink? log = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         builder.Logging.ClearProviders();
+        if (log is not null)
+            builder.Logging.AddProvider(log);
         builder.AddDefaultHealthChecks();
         register(builder.Services);
 
@@ -303,6 +315,38 @@ public class RollGateReadinessOnlyTest
             var response = await client.GetAsync(route, TestContext.Current.CancellationToken);
             var body = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
             return (response, body);
+        }
+    }
+
+    /// <summary>
+    /// <c>/health</c> and <c>/ready</c> need no sign-in, so they name the check and its status and leave the
+    /// reason to the portal's log. The reason must then BE there: one record, at Warning or above (a lower level
+    /// is not shipped), that names the check and carries its whole description. Otherwise a stalled roll says
+    /// which gate holds it and nobody can read why.
+    /// </summary>
+    private static void AssertReasonIsLogged(LogSink log, string route, string check, string reason) =>
+        Assert.True(log.Records.Any(r => r.Level >= LogLevel.Warning
+                && r.Message.Contains(check, StringComparison.Ordinal)
+                && r.Message.Contains(reason, StringComparison.Ordinal)),
+            $"'{route}' reported {check} Unhealthy and no log record at Warning or above names the check with its "
+            + $"reason ('{reason}'), so the reason is nowhere. Logged:\n"
+            + string.Join('\n', log.Records.Select(r => $"{r.Level}: {r.Message}")));
+
+    private sealed class LogSink : ILoggerProvider, ILogger
+    {
+        public ConcurrentQueue<(LogLevel Level, string Message)> Records { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => logLevel != LogLevel.None;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => Records.Enqueue((logLevel, formatter(state, exception)));
+
+        public void Dispose()
+        {
         }
     }
 
