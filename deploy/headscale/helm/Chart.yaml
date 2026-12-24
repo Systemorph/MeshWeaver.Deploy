@@ -7,4 +7,4 @@ description: >-
 type: application
 version: 0.1.0
 # The upstream release the image carries (deploy/headscale/Dockerfile).
-appVersion: "0.29.7"
+appVersion: "0.29.9"
