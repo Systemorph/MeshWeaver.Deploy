@@ -1,0 +1,31 @@
+enabled: false
+
+image:
+  repository: docker.io/library/traefik
+  # The multi-arch index of v3.8.3. By digest only: a tag can be re-pointed.
+  digest: sha256:1b619d8d1a5b81c0669c88bb131d09e8fbf578f5105e6d4bc516121ef7db0a09
+
+replicas: 2
+
+# The class an Ingress names to be served here. It must differ from every class already in the cluster, and it is
+# never the default class: nothing moves by accident.
+ingressClass: ""             # required, e.g. traefik
+
+# The ONLY namespaces it reads (Ingresses, Services, TLS Secrets). It holds no cluster-wide Secret permission.
+# A namespace must exist before the chart is applied, and adding one restarts the pods.
+namespaces: []               # required, e.g. [portal]
+
+service:
+  type: LoadBalancer         # ClusterIP for an internal controller behind a network node
+  annotations: {}            # e.g. service.beta.kubernetes.io/azure-load-balancer-internal: "true"
+
+# A client may be silent this long while SENDING (uploads, gRPC streams). Traefik's own default is 60 s.
+readTimeout: 3600s
+# Connections get this long to finish when a pod stops.
+drainSeconds: 60
+
+resources:
+  requests: { cpu: 100m, memory: 128Mi }
+  limits: { memory: 512Mi }
+nodeSelector: {}
+tolerations: []

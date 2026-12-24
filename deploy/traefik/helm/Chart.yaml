@@ -1,0 +1,9 @@
+apiVersion: v2
+name: traefik
+description: >-
+  An ingress controller with post-quantum TLS (X25519MLKEM768) that reads ingress-nginx annotations, so an
+  Ingress moves to it by changing its class. Runs beside the existing controller. Renders NOTHING unless
+  `enabled: true`. See deploy/traefik/README.md.
+type: application
+version: 0.1.0
+appVersion: "3.8.3"

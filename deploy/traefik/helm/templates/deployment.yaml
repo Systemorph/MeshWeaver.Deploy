@@ -1,0 +1,98 @@
+{{- if .Values.enabled }}
+{{- include "traefik.validate" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "traefik.fullname" . }}
+  labels: {{- include "traefik.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels: {{- include "traefik.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "traefik.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "traefik.fullname" . }}
+      # 15 s in which a stopping pod still accepts requests (requestacceptgracetimeout below, which does what a
+      # preStop sleep would), then the drain, then a 10 s margin.
+      terminationGracePeriodSeconds: {{ add 25 (int .Values.drainSeconds) }}
+      securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {{- include "traefik.selectorLabels" . | nindent 14 }}
+      containers:
+        - name: traefik
+          image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
+          args:
+            - --global.checknewversion=false
+            - --global.sendanonymoususage=false
+            - --log.format=json
+            - --ping=true
+            - --entrypoints.traefik.address=:9000
+            - --metrics.prometheus=true
+            - --entrypoints.web.address=:8000
+            - --entrypoints.websecure.address=:8443
+            - --entrypoints.websecure.transport.respondingtimeouts.readtimeout={{ .Values.readTimeout }}
+            - --entrypoints.websecure.transport.lifecycle.requestacceptgracetimeout=15s
+            - --entrypoints.websecure.transport.lifecycle.gracetimeout={{ .Values.drainSeconds }}s
+            - --providers.kubernetesingressnginx=true
+            - --providers.kubernetesingressnginx.ingressclass={{ .Values.ingressClass }}
+            - --providers.kubernetesingressnginx.controllerclass={{ include "traefik.controller" . }}
+            - "--providers.kubernetesingressnginx.watchnamespaceselector=kubernetes.io/metadata.name in ({{ join "," .Values.namespaces }})"
+            - --providers.kubernetesingressnginx.httpentrypoint=web
+            - --providers.kubernetesingressnginx.httpsentrypoint=websecure
+          ports:
+            - { name: web, containerPort: 8000 }
+            - { name: websecure, containerPort: 8443 }
+            - { name: ops, containerPort: 9000 }
+          readinessProbe: { httpGet: { path: /ping, port: ops }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /ping, port: ops }, periodSeconds: 10, failureThreshold: 6 }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "traefik.fullname" . }}
+  labels: {{- include "traefik.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {{- include "traefik.selectorLabels" . | nindent 6 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "traefik.fullname" . }}
+  labels: {{- include "traefik.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- if eq .Values.service.type "LoadBalancer" }}
+  # Keeps the client's own address, which source allow-lists and rate limits read.
+  externalTrafficPolicy: Local
+  {{- end }}
+  selector: {{- include "traefik.selectorLabels" . | nindent 4 }}
+  ports:
+    - { name: web, port: 80, targetPort: web }
+    - { name: websecure, port: 443, targetPort: websecure }
+{{- end }}
