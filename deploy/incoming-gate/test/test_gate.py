@@ -867,6 +867,9 @@ class ProxyConfig(Fixture):
         self.assertEqual(self.load(targets=[proxy_target()], publicHost="hooks.example.com").targets["control"].connect_via, "")
 
 
+INBOX_ANSWER = b'{"status":"accepted","signature":"verified","sender":null}'
+
+
 class Upstream(BaseHTTPRequestHandler):
     """The receiver behind a proxy target (plain HTTP in the unit tests; the e2e test proves TLS)."""
     server_version = "upstream-banner/1.0"
@@ -874,6 +877,7 @@ class Upstream(BaseHTTPRequestHandler):
     seen: list = []
     release = threading.Event()
     big = 1024
+    on_request = None   # runs after the request was read, before it is answered
 
     def log_message(self, *a):
         pass
@@ -915,6 +919,16 @@ class Upstream(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         body = self._record()
+        if Upstream.on_request:
+            Upstream.on_request()
+        if self.path == "/api/hooks/chunked":   # as the portal's inbox answers: chunked, no Content-Length
+            self.protocol_version = "HTTP/1.1"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(INBOX_ANSWER), INBOX_ANSWER))
+            return
         out = hashlib.sha256(body).hexdigest().encode()
         self.send_response(201)
         self.send_header("Content-Length", str(len(out)))
@@ -931,6 +945,7 @@ class ProxyFixture(Fixture):
         super().setUp()
         Upstream.seen, ConnectProxy.tunnels = [], []
         Upstream.release = threading.Event()
+        Upstream.on_request = None
         self.up = _serve(Upstream)
         self.tunnel = _serve(ConnectProxy)
         self.servers = [self.up, self.tunnel]
@@ -1241,6 +1256,35 @@ class Proxying(ProxyFixture):
         self.assertTrue(any("record not written" in m and "disk is full" in m for m in logs.output), logs.output)
         # and a refusal (answered by the gate itself) is not turned into a 500 either
         self.assertEqual(self.call("GET", "/control/admin")[0], 404)
+
+    def test_an_answer_without_a_length_ends_although_the_record_store_does_not_answer(self):
+        # MeshWeaver#10054: the receiver stored the delivery and answered; the gate's own queue is busy (its one lock
+        # is held from the moment the receiver has the request). The caller must see the END of the answer, not only
+        # its bytes; the record is written once the queue answers again.
+        self.start(routes=PROXY_ROUTES + [{"method": "POST", "path": "/api/hooks/chunked"}])
+        lock = self.queue._lock
+        Upstream.on_request = lock.acquire
+        s = socket.create_connection(("127.0.0.1", self.front.server_port), timeout=5)
+        try:
+            s.sendall(b"POST /control/api/hooks/chunked HTTP/1.1\r\nHost: hooks.example.com\r\nContent-Length: 2\r\n\r\n{}")
+            data, ended = b"", False
+            try:
+                while not ended:
+                    chunk = s.recv(65536)
+                    data += chunk
+                    ended = not chunk
+            except TimeoutError:
+                pass
+            self.assertTrue(lock.locked(), "the queue answered meanwhile: this proves nothing")
+        finally:
+            s.close()
+            if lock.locked():
+                lock.release()
+        self.assertEqual(data.split(b"\r\n\r\n", 1)[1], INBOX_ANSWER)
+        self.assertNotIn(b"content-length", data.lower())
+        self.assertTrue(ended, "the whole answer arrived, but the connection stayed open behind the record")
+        self.assertEqual([(r["state"], r["lastStatus"]) for r in self.proxy_rows(1)], [("proxied", 200)])
+        self.assertEqual(len(Upstream.seen), 1)
 
     def test_an_error_after_the_answer_started_writes_no_second_response(self):
         def boom(*a, **k):

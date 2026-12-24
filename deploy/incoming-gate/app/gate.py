@@ -27,6 +27,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import sqlite3
 import ssl
 import sys
@@ -1091,6 +1092,17 @@ def answer(h, code: int, body: bytes, extra=(), ctype: str = "text/plain") -> No
     h.close_connection = True
 
 
+def end_answer(h) -> None:
+    """End the answer now: nothing more is sent on this connection. An answer relayed without a Content-Length ends
+    only when the connection does, so whatever runs before the handler returns would keep the caller waiting."""
+    h.close_connection = True
+    try:
+        h.wfile.flush()
+        h.connection.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass   # the caller is already gone
+
+
 class _CallerGone(Exception):
     pass
 
@@ -1135,6 +1147,10 @@ class Gate:
 
         def record(verdict: str, state: str, code: int, reason: str = "") -> None:
             ms = (time.monotonic() - t0) * 1000
+            # The answer ENDS before the record: the record waits for the queue's one lock, and a maintenance pass can
+            # hold that for a minute. The receiver's inbox answers without a length, so its callers had the whole
+            # answer and still timed out waiting for its end (MeshWeaver#10054).
+            end_answer(h)
             # The record follows the answer: a queue that cannot be written (a full volume) loses the record, never
             # the request — the caller already has its answer, and a second answer would corrupt the connection.
             try:
