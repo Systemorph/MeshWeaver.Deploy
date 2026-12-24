@@ -63,3 +63,7 @@ jobs:
         run: python3 "$RUNNER_TEMP/guards/check-pr-secret-preflight.py" --self-test
       - name: Secret preflight — every PR-reachable secret is asserted
         run: python3 "$RUNNER_TEMP/guards/check-pr-secret-preflight.py" --root .
+      - name: Shell scripts — the guard can fail (self-test)
+        run: python3 .github/scripts/check-shell-scripts-parse.py --self-test
+      - name: Shell scripts — every tracked one parses
+        run: python3 .github/scripts/check-shell-scripts-parse.py
