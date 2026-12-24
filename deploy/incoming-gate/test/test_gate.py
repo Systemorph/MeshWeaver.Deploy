@@ -585,6 +585,20 @@ class Lost(Fixture):
         few, many = work_of_one_pass(500), work_of_one_pass(20000)
         self.assertLess(many, few * 2, f"the pass's work grew with the backlog: {few} → {many} steps")
 
+    def test_the_alert_sees_an_old_delivery_awaiting_its_retry_behind_a_full_front(self):
+        # It is due in the future, so every due delivery sorts before it: more of them than the alert reads hid it.
+        self.queue._db.execute("BEGIN")
+        for i in range(gate.STALE_FRONT + 50):
+            at = self.clock.t - 3600 + i
+            self.queue._db.execute("INSERT INTO deliveries(source,target,event,delivery_id,received_at,verdict,state,next_attempt_at,body)"
+                                   " VALUES('github','builds','push',?,?,'accepted','queued',?,x'00')", (f"d{i}", at, at))
+        self.queue._db.execute("INSERT INTO deliveries(source,target,event,delivery_id,received_at,verdict,state,attempts,next_attempt_at,body)"
+                               " VALUES('github','builds','push','stuck',?,'accepted','queued',9,?,x'00')",
+                               (self.clock.t - 86400, self.clock.t + 600))
+        self.queue._db.execute("COMMIT")
+        found = self.queue.stale_undelivered(900, ["builds"])
+        self.assertEqual((found[0][2], found[1][2], len(found)), ("stuck", "d0", 20))
+
     def test_the_batches_drop_every_expired_body_and_no_other(self):
         self.fill(2 * gate.DROP_BATCH + 7, 8, b"x")   # ends inside a batch and inside a group of equal times
         self.fill(4, 1, b"x")

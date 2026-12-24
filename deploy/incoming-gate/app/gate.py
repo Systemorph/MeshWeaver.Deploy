@@ -570,14 +570,16 @@ CREATE TABLE IF NOT EXISTS deliveries (
 CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(state, target, next_attempt_at);
 CREATE INDEX IF NOT EXISTS deliveries_received ON deliveries(received_at);
 -- NO index may be added here for an existing queue: this script runs before the servers listen, and building an index
--- reads every row of a filled queue. One did (deliveries_with_body), outlasted the start-up probe on each start, and
--- the gate never listened. Building it later is no better: SQLite has one writer, so every intake would wait for it.
+-- reads every row of a filled queue. One did (deliveries_with_body) and outlasted the start-up probe; only the second
+-- start got through. Building one later is no better: SQLite has one writer, so every intake would wait for it.
+-- A queue that already has deliveries_with_body KEEPS it: the version that made it names it (INDEXED BY) and builds it
+-- again when it is missing, so dropping it would stall a rollback to that version.
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 
 BODIES_DROPPED_TO = "bodies_dropped_to"   # meta: JSON [received_at, id] of the last row whose body was dropped
-STALE_FRONT = 200                         # waiting deliveries the alert looks at, per target
+STALE_FRONT = 200                         # waiting deliveries the alert looks at, per target: due, and awaiting a retry
 DROP_BATCH = 200                          # rows per hold of the queue lock
 DROP_SECONDS = 20.0                       # one pass's share of the minute; the next pass goes on where it stopped
 
@@ -779,13 +781,16 @@ class Queue:
         """Up to `limit` deliveries waiting longer than `older_than`, the oldest of those found first. Read from the FRONT
         of each target's queue (deliveries_due, in due order), a bounded number: sorting every waiting delivery read
         the whole backlog each minute under the queue lock, so a backlog slowed the very workers that drain it. A
-        delivery never tried is due since it arrived, so a target that is behind has its oldest ones in front."""
-        before = self.clock() - older_than
+        delivery never tried is due since it arrived, so a target that is behind has its oldest ones in front. One that
+        waits for a scheduled retry is due in the FUTURE, behind every due one, so those are read on their own."""
+        now = self.clock()
         found = []
         for t in targets:
-            found += [r for r in self._x("SELECT received_at, target, event, delivery_id, attempts, last_error FROM deliveries"
-                                         " WHERE state=? AND target=? ORDER BY next_attempt_at LIMIT ?", (QUEUED, t, STALE_FRONT)).fetchall()
-                      if r[0] <= before]
+            for due in ("next_attempt_at<=?", "next_attempt_at>?"):
+                found += [r for r in self._x("SELECT received_at, target, event, delivery_id, attempts, last_error FROM deliveries"
+                                             f" WHERE state=? AND target=? AND {due} ORDER BY next_attempt_at LIMIT ?",
+                                             (QUEUED, t, now, STALE_FRONT)).fetchall()
+                          if r[0] <= now - older_than]
         return [r[1:] for r in sorted(found, key=lambda r: r[0])[:limit]]
 
     def recent(self, limit: int = 50) -> list[dict]:

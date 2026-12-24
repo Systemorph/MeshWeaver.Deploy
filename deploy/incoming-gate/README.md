@@ -319,7 +319,7 @@ it. It drops the bodies that left the window from where the last pass stopped (`
 visits only the rows that crossed the line since, in batches of 200 with the lock released in between, for at most
 about 20 s a pass. The first pass on an existing queue has every older record to visit once and may need many minutes'
 passes; until it is through, bodies stay a little past the window. The undelivered alert looks at the
-front of each target's queue (200 deliveries), never at the whole backlog: until 2026-12-24 the pass read and sorted
+front of each target's queue (200 due deliveries and 200 awaiting a retry), never at the whole backlog: until 2026-12-24 the pass read and sorted
 every waiting delivery, so a backlog held the lock for more than a minute at a time and slowed the workers that had to
 drain it. Before the mark, every pass read every older record
 and held the lock for about 20 s of every 80, and GitHub recorded each delivery arriving meanwhile as failed after its
