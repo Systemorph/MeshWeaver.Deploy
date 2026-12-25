@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A stand-in for the two API-server calls headscale-keys makes: GET and merge-PATCH of a Secret.
+"""A stand-in for the API-server calls headscale-keys makes: GET, merge-PATCH and DELETE of a Secret.
 
 Serves http://127.0.0.1:<port>/api/v1/namespaces/<ns>/secrets/<name> from an in-memory store seeded
 with the names given on the command line (as the chart pre-creates them). It refuses a request
@@ -70,6 +70,20 @@ class Handler(BaseHTTPRequestHandler):
         merge(store[name], patch)
         (state / f"{name}.json").write_text(json.dumps(store[name]))
         self.answer(200, store[name])
+
+    def do_DELETE(self):
+        name = self.secret()
+        if not name:
+            return
+        if name.endswith("-nodelete"):  # a Secret the Role cannot delete: the API server refuses the DELETE
+            self.answer(403, {"reason": "Forbidden"})
+            return
+        if name not in store:  # the API server answers 404 for a Secret that is already gone
+            self.answer(404, {"reason": "NotFound"})
+            return
+        store.pop(name)  # gone: every later GET answers 404
+        (state / f"{name}.json").unlink(missing_ok=True)
+        self.answer(200, {"kind": "Status", "status": "Success"})
 
 
 HTTPServer(("127.0.0.1", port), Handler).serve_forever()

@@ -128,7 +128,10 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
 {{- end }}
 {{- end }}
-{{- if .Values.preauthKeys.enabled }}
+{{- if include "headscale.keysSidecar" . }}
+{{- if and (not .Values.preauthKeys.image.repository) (not .Values.preauthKeys.enabled) }}
+{{- fail "preauthKeys.image.repository is required when preauthKeys.withdrawn names a key (<registry>/headscale-keys): the sidecar that expires the key and deletes its Secret needs the image" }}
+{{- end }}
 {{- if not .Values.preauthKeys.image.repository }}
 {{- fail "preauthKeys.image.repository is required when preauthKeys.enabled (<registry>/headscale-keys)" }}
 {{- end }}
@@ -136,11 +139,13 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- if not (regexMatch "^[0-9]+\\.[0-9]+\\.[0-9]+-[0-9a-f]{7,40}$" $kt) }}
 {{- fail (printf "preauthKeys.image.tag %q is not an immutable <headscale version>-<short sha> tag" $kt) }}
 {{- end }}
-{{- if not .Values.preauthKeys.keys }}
+{{- if and .Values.preauthKeys.enabled (not .Values.preauthKeys.keys) (not .Values.preauthKeys.withdrawn) }}
 {{- fail "preauthKeys.keys is empty — declare at least one key, or leave preauthKeys.enabled false" }}
 {{- end }}
 {{- $seen := dict }}
-{{- range $k := .Values.preauthKeys.keys }}
+{{- $declared := list }}
+{{- if .Values.preauthKeys.enabled }}{{- $declared = .Values.preauthKeys.keys | default list }}{{- end }}
+{{- range $k := $declared }}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,30}[a-z0-9])?$" (toString $k.name)) }}
 {{- fail (printf "preauthKeys.keys: name %q is not a short lower-case DNS label" (toString $k.name)) }}
 {{- end }}
@@ -162,7 +167,27 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- fail (printf "preauthKeys.keys[%s]: renewHours (%d) must be at least 1 and below validHours (%d)" $k.name $renew $valid) }}
 {{- end }}
 {{- end }}
+{{- /* WITHDRAWN keys (#6990): short lower-case DNS labels like declared ones, each named once, never also declared. */}}
+{{- $wseen := dict }}
+{{- range $w := (.Values.preauthKeys.withdrawn | default list) }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,30}[a-z0-9])?$" (toString $w)) }}
+{{- fail (printf "preauthKeys.withdrawn: name %q is not a short lower-case DNS label" (toString $w)) }}
 {{- end }}
+{{- if hasKey $wseen (toString $w) }}
+{{- fail (printf "preauthKeys.withdrawn: %q is named twice" (toString $w)) }}
+{{- end }}
+{{- $_ := set $wseen (toString $w) true }}
+{{- if hasKey $seen (toString $w) }}
+{{- fail (printf "preauthKeys: %q is both declared in keys and named in withdrawn - remove it from one of them" (toString $w)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{/* The keys sidecar runs when keys are declared (preauthKeys.enabled) OR a key was withdrawn and its kept Secret must
+     still be pruned (preauthKeys.withdrawn, #6990) - also with the declaration switched off. Renders "true", or nothing. */}}
+{{- define "headscale.keysSidecar" -}}
+{{- if or .Values.preauthKeys.enabled .Values.preauthKeys.withdrawn -}}true{{- end -}}
 {{- end -}}
 
 {{/* The Secret one declared key is kept in. NEVER truncated: a Secret name may be 253 characters, and

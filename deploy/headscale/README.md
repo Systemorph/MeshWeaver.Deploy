@@ -88,8 +88,27 @@ sequenceDiagram
   patch goes from a file (`curl --data-binary @file`), and the consumer mounts the Secret as a file.
 - The image `headscale-keys:<line>-<sha>` is the SAME headscale binary with a shell, curl and jq (the
   server image stays the upstream distroless bytes); both are published from one commit. `test/keys.sh`
-  runs the loop in the build against a real server and a stand-in API server (`test/kube-stub.py`): 20
-  assertions, including a changed declaration, a refused Secret write, and no key in the log.
+  runs the loop in the build against a real server and a stand-in API server (`test/kube-stub.py`): every one an assertion that can fail,
+  among them a changed declaration, a withdrawn key (expired, its Secret deleted), a refused Secret write or delete, and no key in the log.
+
+### Withdrawing a key
+
+Removing a key from `preauthKeys.keys`, or switching `preauthKeys.enabled` off, only stops its renewal: the chart keeps each
+key's Secret (`helm.sh/resource-policy: keep`), so helm never deletes it, and the minted key stays valid in headscale until
+its own expiry. To withdraw a key, name it in `preauthKeys.withdrawn` in the SAME overlay change (one approval):
+
+```yaml
+preauthKeys:
+  withdrawn: [tailnet-bridge]   # removed from `keys` in the same change
+```
+
+The sidecar then, every pass, reads the Secret, expires the key id and any `pending-expire` id in headscale (each confirmed
+against `preauthkeys list`), and only then deletes the Secret. A failed expire or delete fails the pass and is logged; the
+next pass repeats it. The Role gains a second rule - get and delete on exactly the withdrawn Secrets - only while the list is
+non-empty, and the sidecar keeps running with `preauthKeys.enabled: false` (it then only prunes; its image is still required).
+A name that is also declared in `keys` is refused. Once the pass has logged the deletion, remove the name from `withdrawn`;
+a name whose Secret is already gone is a no-op. A key removed from `keys` WITHOUT being named in `withdrawn` is not expired:
+it lapses at its own expiry (at most `validHours` after its last renewal).
 
 ## Declared names — `dns.extraRecords`
 

@@ -21,10 +21,13 @@
 # Inputs (env): KEYS_CONFIG (default /etc/headscale-keys/keys.json — a JSON array of
 #   {name, user, secret, reusable, ephemeral, validHours, renewHours, tags}), HEADSCALE_CONFIG (default
 #   /etc/headscale/config.yaml), KUBE_API (default https://kubernetes.default.svc), KUBE_TOKEN_FILE,
-#   KUBE_CA_FILE, KUBE_NAMESPACE_FILE (default under /var/run/secrets/headscale-keys).
+#   KUBE_CA_FILE, KUBE_NAMESPACE_FILE (default under /var/run/secrets/headscale-keys),
+#   WITHDRAWN_CONFIG (default /etc/headscale-keys/withdrawn.json - a JSON array of {name, secret}: keys withdrawn from the
+#   declaration (#6990); each is expired in headscale and its Secret deleted; an absent file means none).
 set -uo pipefail
 
 KEYS_CONFIG="${KEYS_CONFIG:-/etc/headscale-keys/keys.json}"
+WITHDRAWN_CONFIG="${WITHDRAWN_CONFIG:-/etc/headscale-keys/withdrawn.json}"
 HEADSCALE_CONFIG="${HEADSCALE_CONFIG:-/etc/headscale/config.yaml}"
 KUBE_API="${KUBE_API:-https://kubernetes.default.svc}"
 SA_DIR="${KUBE_SA_DIR:-/var/run/secrets/headscale-keys}"
@@ -194,6 +197,28 @@ retry_orphans() { # → the number of unstored keys that are still valid
   return "$left"
 }
 
+# A WITHDRAWN key (named in WITHDRAWN_CONFIG, moved there in the same overlay change that removed it from the
+# declaration): expire its key id and every pending id, confirmed against headscale; only then delete its Secret.
+withdraw() { # withdraw <{name, secret}> -> 0 when the key is expired and the Secret gone
+  local entry="$1" name secret ns sj ids id left=0
+  name=$(jq -r .name <<<"$entry"); secret=$(jq -r .secret <<<"$entry")
+  ns=$(cat "$KUBE_NAMESPACE_FILE")
+  sj=$(kube GET "/api/v1/namespaces/$ns/secrets/$secret")
+  case "$(cat "$work/code")" in
+    200) ;;
+    404) log "key $name: withdrawn, Secret $secret is already gone"; return 0 ;;
+    *)   log "key $name: reading Secret $secret answered HTTP $(cat "$work/code") $(head -c 200 "$work/curl.err")"; return 1 ;;
+  esac
+  ids=$(jq -r --arg a "$ANN/key-id" --arg p "$ANN/pending-expire" '[.metadata.annotations[$a] // "", .metadata.annotations[$p] // ""] | join(" ")' <<<"$sj")
+  for id in $ids; do revoke "$id" && log "key $name: withdrawn, expired key $id" || left=$((left + 1)); done
+  [ "$left" = 0 ] || { log "key $name: withdrawn but $left key(s) are STILL VALID — headscale refused to expire them; the Secret is kept"; return 1; }
+  kube DELETE "/api/v1/namespaces/$ns/secrets/$secret" >/dev/null
+  case "$(cat "$work/code")" in
+    200|202|404) log "key $name: withdrawn, Secret $secret deleted"; return 0 ;;
+    *) log "key $name: deleting Secret $secret answered HTTP $(cat "$work/code") $(head -c 200 "$work/curl.err")"; return 1 ;;
+  esac
+}
+
 pass() {
   local failed=0 n entry
   # Wait for the server: the socket appears once headscale is serving.
@@ -205,6 +230,16 @@ pass() {
     entry=$(jq -c ".[$i]" "$KEYS_CONFIG")
     ensure_key "$entry" || failed=$((failed + 1))
   done
+  if [ -f "$WITHDRAWN_CONFIG" ]; then
+    if jq -e 'type == "array"' "$WITHDRAWN_CONFIG" >/dev/null 2>&1; then
+      n=$(jq length "$WITHDRAWN_CONFIG")
+      for i in $(seq 0 $((n - 1))); do
+        withdraw "$(jq -c ".[$i]" "$WITHDRAWN_CONFIG")" || failed=$((failed + 1))
+      done
+    else
+      log "$WITHDRAWN_CONFIG is not a JSON array"; failed=$((failed + 1))
+    fi
+  fi
   retry_orphans || failed=$((failed + $?))
   return "$failed"
 }
