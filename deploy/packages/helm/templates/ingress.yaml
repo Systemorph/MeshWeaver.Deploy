@@ -36,14 +36,19 @@ spec:
 ---
 # The SAME host and routes on a second ingress controller, for moving the host from one to the other: test it at the new
 # address (curl --resolve), then change DNS. It reads the TLS Secret the first Ingress's certificate is kept in and
-# carries NO cert-manager annotation, so exactly one Ingress owns the certificate.
+# carries NO cert-manager annotation (one in `annotations` is dropped here), so exactly one Ingress owns the certificate.
+# Other annotations are kept: a second controller may read them (deploy/traefik reads nginx's).
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: {{ printf "%s-second" (include "packages.fullname" . | trunc 56 | trimSuffix "-") }}
   labels:
     {{- include "packages.labels" . | nindent 4 }}
-  {{- with .Values.ingress.annotations }}
+  {{- $own := dict }}
+  {{- range $k, $v := .Values.ingress.annotations }}
+  {{- if not (contains "cert-manager.io/" $k) }}{{ $_ := set $own $k $v }}{{ end }}
+  {{- end }}
+  {{- with $own }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
