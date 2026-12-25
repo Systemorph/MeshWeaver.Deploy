@@ -127,7 +127,27 @@ if ing:
     check(ing["spec"]["tls"] == [{"hosts": ["packages.example.com"], "secretName": "packages-example-tls"}], "its own TLS Secret for its host")
     check(ing["spec"]["ingressClassName"] == "nginx", "the declared ingress class")
 
+    check(sum(d["kind"] == "Ingress" for d in objs) == 1, "no secondClassName: exactly one Ingress")
+
+# ── the same host on a second controller ──
+two = [d for d in docs(merge(BASE, {"ingress": merge(INGRESS, {"secondClassName": "traefik"})})) if d["kind"] == "Ingress"]
+check(len(two) == 2 and len({d["metadata"]["name"] for d in two}) == 2, "secondClassName renders a second Ingress with its own name")
+if len(two) == 2:
+    first, second = sorted(two, key=lambda d: d["spec"]["ingressClassName"])
+    check([first["spec"]["ingressClassName"], second["spec"]["ingressClassName"]] == ["nginx", "traefik"], "one Ingress per class")
+    check(first["spec"]["rules"] == second["spec"]["rules"] and first["spec"]["tls"] == second["spec"]["tls"], "both carry the same host, routes and TLS Secret")
+    check("cert-manager.io/cluster-issuer" in first["metadata"]["annotations"]
+          and "cert-manager.io/cluster-issuer" not in (second["metadata"].get("annotations") or {}), "only the first Ingress owns the certificate")
+
+both = {"cert-manager.io/acme-challenge-type": "http01", "acme.cert-manager.io/http01-edit-in-place": "true",
+        "nginx.ingress.kubernetes.io/proxy-read-timeout": "60"}
+two = {d["spec"]["ingressClassName"]: d["metadata"].get("annotations") or {}
+       for d in docs(merge(BASE, {"ingress": merge(INGRESS, {"secondClassName": "traefik", "annotations": both})})) if d["kind"] == "Ingress"}
+check(set(both) <= set(two["nginx"]), "the first Ingress keeps every declared annotation")
+check(two["traefik"] == {"nginx.ingress.kubernetes.io/proxy-read-timeout": "60"}, "a declared cert-manager annotation never reaches the second Ingress; the others do")
+
 # ── refusals ──
+refused(merge(BASE, {"ingress": merge(INGRESS, {"secondClassName": "nginx"})}), "equals ingress.className", "a second class that is the first")
 for moving in ["v1", "latest", "v1-main", "v1-0a8189", "1.0.0"]:
     refused(merge(BASE, {"image": {"tag": moving}}), "is not an immutable", f"the moving tag '{moving}'")
 refused(merge(BASE, {"image": {"tag": ""}}), "is not an immutable", "no tag")

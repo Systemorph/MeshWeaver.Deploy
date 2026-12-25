@@ -154,6 +154,11 @@ ingress:
   tlsSecretName: packages-example-tls       # this host's OWN TLS Secret
 ```
 
+**Moving the host to another ingress controller:** `ingress.secondClassName` serves the same host, routes and TLS Secret
+on a second class beside the first. Add that controller's namespace to `networkPolicy.ingressNamespaces`, test with
+`curl --resolve <host>:443:<new address> https://<host>/healthz`, then change DNS. The certificate stays with the first
+class: it renews only while DNS points there, so finish the move (swap the two classes) before the next renewal.
+
 Optional: `replicaCount` (2), `cacheSeconds` (60, at most 60), `retryAfterSeconds` (30),
 `registry.port` (8080), `registry.timeoutSeconds` (10), `networkPolicy.dns`, `resources`, probes,
 `imagePullSecrets`, `nodeSelector`/`tolerations`/`affinity`.
