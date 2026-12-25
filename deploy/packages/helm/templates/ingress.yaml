@@ -32,3 +32,37 @@ spec:
                   name: http
           {{- end }}
 {{- end }}
+{{- if and .Values.enabled .Values.ingress.enabled .Values.ingress.secondClassName }}
+---
+# The SAME host and routes on a second ingress controller, for moving the host from one to the other: test it at the new
+# address (curl --resolve), then change DNS. It reads the TLS Secret the first Ingress's certificate is kept in and
+# carries NO cert-manager annotation, so exactly one Ingress owns the certificate.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ printf "%s-second" (include "packages.fullname" . | trunc 56 | trimSuffix "-") }}
+  labels:
+    {{- include "packages.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.secondClassName | quote }}
+  tls:
+    - hosts: [{{ .Values.ingress.host | quote }}]
+      secretName: {{ .Values.ingress.tlsSecretName | quote }}
+  rules:
+    - host: {{ .Values.ingress.host | quote }}
+      http:
+        paths:
+          {{- range .Values.ingress.paths }}
+          - path: {{ .path | quote }}
+            pathType: {{ .pathType }}
+            backend:
+              service:
+                name: {{ include "packages.fullname" $ }}
+                port:
+                  name: http
+          {{- end }}
+{{- end }}
