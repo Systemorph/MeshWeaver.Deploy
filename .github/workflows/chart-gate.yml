@@ -254,6 +254,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: deploy/aks/scripts/test-portal-node-selector.sh
 
+      # What the portal autoscaler scales on: CPU by default, memory only when declared (a pod's memory
+      # does not fall when a pod is added), with a negative control for an ignored switch. No cluster.
+      - name: Assert the portal scales on load and renders a memory trigger only when declared
+        if: ${{ !cancelled() }}
+        run: deploy/aks/scripts/test-portal-scaler-triggers.sh
+
       # The portal's BOUNDED co-location (Memex#1296): one hostname topologySpreadConstraint, maxSkew 1,
       # DoNotSchedule, node affinity and taints Honored, selecting the release's own portal pods — with
       # negative controls for a selector that matches nothing and for taints ignored. No cluster.

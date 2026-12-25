@@ -1464,6 +1464,30 @@ reverted** by a `ScaledObject` with `minReplicaCount: 2` — you conclude the he
 failed when it never ran. `kubectl get scaledobject -n <env>` first, and check
 `PAUSED`.
 
+#### Scale on load, not on memory
+
+The portal scales on **CPU** (`keda.cpuTarget`, percent of the CPU request) and, where declared, on
+waiting queue jobs (`keda.queueDepth`). `keda.memoryTarget` is `0`, which renders no memory trigger.
+
+A scaling signal must fall when a pod is added. A portal pod's memory does not: each pod loads its own
+runtime, modules and hubs, and the runtime keeps the heap it has grown, because the container limit sits
+far above the request. The autoscaler compares the average pod with the request, so once that average
+passes the target, a pod is added, the average stays where it was, and the portal ends at `maxReplicas`
+with almost no CPU in use. On one cluster, adding pods did not lower memory per pod.
+
+CPU does follow work: the autoscaler wants one pod per `cpuTarget` percent of the CPU request in use.
+
+What protects a pod whose memory really runs out is not this trigger. It is the memory limit, the
+runtime's own heap limit (75 % of it), and the alert on a working set above 75 % of the limit
+(`scripts/values.observability.yaml`). That alert exists only where the observability values are
+installed; an installation without them has no early warning.
+
+To keep a memory trigger, declare `keda.memoryTarget`. A value above 100 is valid, because the target is
+a percentage of the request and the limit is higher.
+
+If sessions, not pods, turn out to drive memory, scale on open sessions rather than going back to the
+working set.
+
 #### 🚧 A PAUSED scaler is a FENCE — find out why before you remove it
 
 `autoscaling.keda.sh/paused-replicas: "<n>"` pins the deployment at `n`, **deletes
