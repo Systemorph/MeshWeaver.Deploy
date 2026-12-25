@@ -15,6 +15,7 @@ It runs beside the existing controller and is never the default class.
 | `namespaces` | the only namespaces it reads. It has no cluster-wide permission on Secrets. A namespace must exist first; adding one restarts the pods |
 | `service.type`, `service.annotations` | public or internal load balancer, or `ClusterIP` |
 | `readTimeout` | how long a client may be silent while sending (3600 s; Traefik's default is 60 s) |
+| `hstsSeconds` | `Strict-Transport-Security` on every HTTPS answer (one year, with subdomains, as ingress-nginx sends by default); 0 sends none |
 
 ## It cannot require the hybrid
 
@@ -26,6 +27,8 @@ offers no such value.
 
 - `affinity-mode` and `session-cookie-change-on-failure` are not read. The test measures what a session does
   instead: it stays on its pod, also when pods are added, and moves once to a live pod when its own goes away.
+- Traefik adds no `Strict-Transport-Security` by itself; the chart does (`hstsSeconds`). It also removes the backend's
+  `Server` header, as nginx does.
 - The session cookie is Traefik's own, so a host's open sessions are re-assigned once when it moves.
 
 ## Moving a host
