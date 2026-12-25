@@ -14,6 +14,9 @@ spec:
   template:
     metadata:
       labels: {{- include "traefik.labels" . | nindent 8 }}
+      annotations:
+        # the file below is read at start: a changed one rolls the pods
+        checksum/headers: {{ include "traefik.headers" . | sha256sum }}
     spec:
       serviceAccountName: {{ include "traefik.fullname" . }}
       # 15 s in which a stopping pod still accepts requests (requestacceptgracetimeout below, which does what a
@@ -41,6 +44,9 @@ spec:
             - --entrypoints.websecure.transport.respondingtimeouts.readtimeout={{ .Values.readTimeout }}
             - --entrypoints.websecure.transport.lifecycle.requestacceptgracetimeout=15s
             - --entrypoints.websecure.transport.lifecycle.gracetimeout={{ .Values.drainSeconds }}s
+            - --providers.file.filename=/etc/traefik-headers/headers.yaml
+            - --providers.file.watch=false
+            - --entrypoints.websecure.http.middlewares=response-headers@file
             - --providers.kubernetesingressnginx=true
             - --providers.kubernetesingressnginx.ingressclass={{ .Values.ingressClass }}
             - --providers.kubernetesingressnginx.controllerclass={{ include "traefik.controller" . }}
@@ -57,7 +63,10 @@ spec:
           resources: {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
             - { name: tmp, mountPath: /tmp }
+            - { name: headers, mountPath: /etc/traefik-headers, readOnly: true }
       volumes:
+        - name: headers
+          configMap: { name: {{ include "traefik.fullname" . }}-headers }
         - name: tmp
           emptyDir: {}
       {{- with .Values.nodeSelector }}
@@ -66,6 +75,15 @@ spec:
       {{- with .Values.tolerations }}
       tolerations: {{- toYaml . | nindent 8 }}
       {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "traefik.fullname" . }}-headers
+  labels: {{- include "traefik.labels" . | nindent 4 }}
+data:
+  headers.yaml: |
+    {{- include "traefik.headers" . | nindent 4 }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

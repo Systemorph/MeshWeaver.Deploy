@@ -25,3 +25,18 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- if has .Values.ingressClass (list "nginx" "nginx-internal" "webapprouting.kubernetes.azure.com") }}{{ fail (printf "ingressClass %q belongs to an existing nginx controller — two controllers would fight over its hosts" .Values.ingressClass) }}{{ end }}
 {{- if not .Values.namespaces }}{{ fail "namespaces is required — name each namespace whose Ingresses it serves" }}{{ end }}
 {{- end -}}
+
+{{/* What every HTTPS answer carries. ingress-nginx adds Strict-Transport-Security by itself, Traefik does not, and the
+     applications behind it rely on their controller for it. An empty value removes the header. */}}
+{{- define "traefik.headers" -}}
+http:
+  middlewares:
+    response-headers:
+      headers:
+        customResponseHeaders:
+          Server: ""
+        {{- if gt (int .Values.hstsSeconds) 0 }}
+        stsSeconds: {{ int .Values.hstsSeconds }}
+        stsIncludeSubdomains: true
+        {{- end }}
+{{- end -}}

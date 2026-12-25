@@ -26,6 +26,9 @@ out=$(tls X25519MLKEM768 || true); grep -q 'Negotiated TLS1.3 group: X25519MLKEM
 out=$(tls X25519 || true); grep -qE '(Server Temp Key|Peer Temp Key): X25519|group: X25519$' <<<"$out" && ok "an older client still connects" || { bad "X25519 refused by default"; tail -15 <<<"$out"; }
 code=$(curl -s -o /dev/null -w '%{http_code}' --resolve "$host:18080:127.0.0.1" "http://$host:18080/"); [ "$code" = 308 ] && ok "http redirects to https" || bad "http answered $code, expected 308"
 
+req -D "$tmp/h" -o /dev/null "https://$host:18443/"; grep -qix $'strict-transport-security: max-age=31536000; includesubdomains\r*' "$tmp/h" && ok "https carries HSTS" || { bad "no HSTS on https"; cat "$tmp/h"; }
+[ "$(grep -ci '^strict-transport-security:' "$tmp/h")" = 1 ] && ! grep -qi '^server:' "$tmp/h" && ok "one HSTS header, no Server header" || { bad "duplicate HSTS or a Server header"; cat "$tmp/h"; }
+
 # Without a cookie both pods answer: the control that makes the stickiness below mean something.
 [ "$(for _ in $(seq 1 20); do who; done | sort -u | wc -l | tr -d ' ')" = 2 ] && ok "no cookie: both pods answer" || bad "no cookie: not both pods answer"
 jar=$tmp/jar; first=$(who -c "$jar"); grep -q MEMEX_AFFINITY "$jar" && ok "the affinity cookie is set" || bad "no MEMEX_AFFINITY cookie"

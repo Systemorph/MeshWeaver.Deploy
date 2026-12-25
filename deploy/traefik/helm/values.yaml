@@ -19,6 +19,9 @@ service:
   type: LoadBalancer         # ClusterIP for an internal controller behind a network node
   annotations: {}            # e.g. service.beta.kubernetes.io/azure-load-balancer-internal: "true"
 
+# Strict-Transport-Security (with includeSubDomains) on every HTTPS answer, as ingress-nginx sends by default; 0 = none.
+hstsSeconds: 31536000
+
 # A client may be silent this long while SENDING (uploads, gRPC streams). Traefik's own default is 60 s.
 readTimeout: 3600s
 # Connections get this long to finish when a pod stops.
