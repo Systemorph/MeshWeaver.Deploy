@@ -268,6 +268,32 @@ build_vm_health() {
   if [ -n "$reason" ]; then echo "backlease-sampler: build VM unhealthy: $reason" >&2; printf '%s' "$reason"; else printf ok; fi
 }
 
+# WHY a build VM that does not work is off: prints "paused on purpose: <why>" when something on this Mac says so, else
+# "ok". Reported as health.buildvmPause beside a health.buildvm reading, so control can tell a pause (a warning) from a
+# failure (Hosting BuildVmWatch); a sampler without this field said nothing either way. What counts as a pause:
+#   • the owner turned build jobs off (the back-lease layer carries no enabled Accept__Jobs)
+#   • the build-host governor stopped the VM for an idle-only model (buildhost.json: stopped or draining)
+#   • a marker of the job that paused the builds and removes it when it gives them back, in the home directory:
+#     .<job>-builds-paused or .<job>-colima-<profile>-stopped
+# Constants and a file's own UTC time only: the text is spliced into JSON. A pause ends with its marker, and a marker
+# left behind by a job that died keeps the finding a warning; its time is in the text, so an old one shows.
+build_vm_pause() {
+  local profile="${MEMEX_BUILD_PROFILE:-build}" layer state="$DIR/buildhost.json" f t
+  layer="$(dirname "$DIR")/backlease.yaml"
+  if [ -f "$layer" ] && ! grep -q '__Accept__Jobs__Enabled: "true"' "$layer"; then
+    printf 'paused on purpose: this Mac takes no build jobs'; return 0
+  fi
+  if grep -qE '"state": *"(stopped|draining)"' "$state" 2>/dev/null; then
+    printf 'paused on purpose: the build VM is stopped for an idle-only model'; return 0
+  fi
+  for f in "$HOME"/.*-builds-paused "$HOME"/.*-colima-"$profile"-stopped; do
+    [ -f "$f" ] || continue
+    t="$(date -u -r "$f" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"
+    printf 'paused on purpose: a job on this Mac paused its builds%s' "${t:+ (since $t)}"; return 0
+  done
+  printf ok
+}
+
 health_of() { # name, probe-exit → "ok" or the reason
   if [ "$2" = 0 ]; then printf '"%s":"ok"' "$1"; else printf '"%s":"%s"' "$1" "$3"; fi
 }
@@ -297,8 +323,9 @@ write_sample() {
   local bvm bvm_json="" bvm_rc
   bvm="$(build_vm_health)"
   if [ -n "$bvm" ]; then
-    if [ "$bvm" = ok ]; then bvm_rc=0; else bvm_rc=1; fi
-    bvm_json=",$(health_of buildvm "$bvm_rc" "$bvm")"
+    local pause=ok
+    if [ "$bvm" = ok ]; then bvm_rc=0; else bvm_rc=1; pause="$(build_vm_pause)"; fi
+    bvm_json=",$(health_of buildvm "$bvm_rc" "$bvm"),\"buildvmPause\":\"$pause\""
   fi
   tmp="$OUT.tmp.$$"
   {

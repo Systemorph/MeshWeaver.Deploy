@@ -3640,6 +3640,26 @@ bw | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["health"]["bu
 : > "$BV/colima.fail"
 bw | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["health"]["buildvm"]=="the build VM is not running"' 2>/dev/null \
   && ok "a dead build VM reaches the heartbeat as health.buildvm with the reason" || bad "buildvm failure in readings.json" "$(bw)"
+# WHY it is off (MeshWeaver.Deploy#663): control keeps a deliberate pause a warning, and may page only for a VM nobody paused.
+pause_is() { bw | python3 -c 'import json,sys; d=json.load(sys.stdin)["health"]; sys.exit(0 if d["buildvm"]=="the build VM is not running" and d["buildvmPause"].startswith(sys.argv[1]) else 1)' "$1" 2>/dev/null; }
+[ -e "$BV/colima.fail" ] || : > "$BV/colima.fail"
+pause_is ok && ok "a dead build VM nobody paused says so: health.buildvmPause = ok" || bad "no pause" "$(bw)"
+for m in .job-builds-paused .job-colima-build-stopped; do
+  : > "$BV/home/$m"; pause_is 'paused on purpose: a job on this Mac paused its builds (since 20' && ok "a job's pause marker (~/$m) is reported, with its time" || bad "marker $m" "$(bw)"; rm -f "$BV/home/$m"
+done
+: > "$BV/home/.job-colima-default-stopped"; pause_is ok && ok "a marker for another VM is no pause of the build VM" || bad "other VM's marker" "$(bw)"; rm -f "$BV/home/.job-colima-default-stopped"
+printf '{"state":"stopped","since":"2026-12-24T08:00:00Z","reason":"x"}' > "$BV/dir/buildhost.json"
+pause_is 'paused on purpose: the build VM is stopped for an idle-only model' && ok "a VM the governor stopped is a pause" || bad "governor pause" "$(bw)"
+printf '{"state":"running","since":"2026-12-24T08:00:00Z","reason":"x"}' > "$BV/dir/buildhost.json"
+pause_is ok && ok "…and one it left running is not" || bad "governor running" "$(bw)"; rm -f "$BV/dir/buildhost.json"
+printf 'config:\n  memex_portal:\n    Hosting__BackLease__Accept__Jobs__Enabled: "false"\n' > "$BV/backlease.yaml"
+pause_is 'paused on purpose: this Mac takes no build jobs' && ok "a Mac whose owner turned build jobs off is paused" || bad "jobs off" "$(bw)"
+printf 'config:\n  memex_portal:\n    Hosting__BackLease__Accept__Jobs__Enabled: "true"\n' > "$BV/backlease.yaml"
+pause_is ok && ok "…and one that takes them is not" || bad "jobs on" "$(bw)"
+rm -f "$BV/colima.fail"; : > "$BV/home/.job-builds-paused"
+bw | python3 -c 'import json,sys; d=json.load(sys.stdin)["health"]; assert d["buildvm"]=="ok" and d["buildvmPause"]=="ok"' 2>/dev/null \
+  && ok "a build VM that works reports no pause, whatever marker lies around" || bad "pause on a healthy VM" "$(bw)"
+rm -f "$BV/home/.job-builds-paused" "$BV/backlease.yaml"
 rm -rf "$BV"
 
 echo "── idle-only models: CI first, a large model only while the build VM is stopped for it (Hosting/BackLease §15.9) ──"
