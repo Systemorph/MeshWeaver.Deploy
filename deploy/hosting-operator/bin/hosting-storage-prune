@@ -48,6 +48,13 @@
 #     re-checked in the pod at the moment of deletion;
 #   • the Job carries no secret, mounts no ServiceAccount token, and runs as non-root.
 #
+# WHERE THE WALK RUNS. On the portal's own nodes: the Job takes the portal Deployment's nodeSelector,
+# tolerations and node affinity. Those nodes mount the instance's volumes already. A Job with no rule
+# lands on any untainted node, which includes the cluster's system pool, and a system node that cannot
+# start pods keeps the walk from ever running. When no portal placement can be read the Job PREFERS a
+# node outside the system pool; only a preference, because on a cluster whose one pool is the system
+# pool a hard rule would leave the walk unschedulable.
+#
 # DECLARED, NOT DERIVED: the walker image is pinned below (overridable for a test).
 
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_common.sh"
@@ -116,7 +123,7 @@ if hosting::dry; then
 fi
 
 # ── which claim is /data, and is /data/dumps a separate volume: read off the portal Deployment ──
-dumps_shadowed=0 dumps_claim=""
+dumps_shadowed=0 dumps_claim="" deployments=""
 if [ -n "$named_claim" ]; then
   claim="$named_claim"
   hosting::probe output kubectl -n "$namespace" get pvc "$claim" -o name
@@ -124,13 +131,21 @@ if [ -n "$named_claim" ]; then
     2) hosting::die_refused "PersistentVolumeClaim ${claim} in ${namespace}" ;;
     1) hosting::die "no PersistentVolumeClaim '${claim}' in namespace ${namespace} (${HOSTING_PROBE_ERR:-nothing listed}) — there is no store to measure. This command measures a claim; it never creates one" ;;
   esac
+  # Read for the walk's PLACEMENT only: which claim is measured is already decided above. So a namespace
+  # with no Deployment, or one this identity may not list, costs the placement and never the measurement.
+  if hosting::probe output kubectl -n "$namespace" get deployments -o json; then
+    deployments="$HOSTING_PROBE_OUT"
+  else
+    hosting::log "placement the Deployments of ${namespace} could not be read (${HOSTING_PROBE_ERR:-nothing listed})"
+  fi
 else
   hosting::probe output kubectl -n "$namespace" get deployments -o json
   case $? in
     2) hosting::die_refused "the Deployments of ${namespace}, which say which claim is its data volume" ;;
     1) hosting::die "cannot read the Deployments of ${namespace} (${HOSTING_PROBE_ERR:-nothing listed}) — there is no portal whose data volume could be measured" ;;
   esac
-  volume="$(printf '%s' "$HOSTING_PROBE_OUT" | jq -c '
+  deployments="$HOSTING_PROBE_OUT"
+  volume="$(printf '%s' "$deployments" | jq -c '
     [ .items[] | .spec.template.spec as $s
       | $s.containers[]? | select(.name == "memex-portal")
       | (.volumeMounts // []) as $mounts
@@ -162,6 +177,25 @@ hosting::log "data      $([ -n "$named_claim" ] && echo "named claim" || echo "/
 hosting::log "dumps     $([ "$dumps_shadowed" = 1 ] && echo "/data/dumps → claim ${dumps_claim}: the data share's own dumps/ is shadowed" || echo "no separate dump volume over /data/dumps — the data share's dumps/ is live, never pruned here")"
 hosting::log "walker    ${WALKER_IMAGE}"
 
+# ── where the walk runs: the portal's nodes, else preferably not the system pool ────────────────
+# Of the affinity only nodeAffinity: a portal's pod (anti-)affinity spreads portals, not this Job.
+placement=""
+if [ -n "$deployments" ]; then
+  placement="$(printf '%s' "$deployments" | jq -c '
+    [ .items[]? | .spec.template.spec | select(any(.containers[]?; .name == "memex-portal"))
+      | { nodeSelector, tolerations, affinity: (if (.affinity.nodeAffinity // {}) == {} then null else {nodeAffinity: .affinity.nodeAffinity} end) }
+      | with_entries(select(.value != null and .value != {} and .value != []))
+      | select(has("nodeSelector") or has("affinity")) ]
+    | first // empty')" \
+    || hosting::die "the Deployments of ${namespace} could not be read as JSON (jq failed) — the walk's placement is unknown"
+fi
+if [ -n "$placement" ]; then
+  hosting::log "placement the portal Deployment's: ${placement}"
+else
+  placement='{"affinity":{"nodeAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":100,"preference":{"matchExpressions":[{"key":"kubernetes.azure.com/mode","operator":"NotIn","values":["system"]}]}}]}}}'
+  hosting::log "placement no portal placement in ${namespace} — a node outside the system pool is preferred"
+fi
+
 # ── the walk Job ────────────────────────────────────────────────────────────────────────────────
 pod_script_file="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_storage_prune_pod.sh"
 [ -r "$pod_script_file" ] || hosting::die "the in-pod walker ${pod_script_file} is missing from this operator — refusing to start a Job with nothing to run"
@@ -173,7 +207,7 @@ job="mw-storage-prune-$(date -u +%Y%m%d%H%M%S)"
 manifest="$(jq -n \
   --arg ns "$namespace" --arg job "$job" --arg image "$WALKER_IMAGE" --arg claim "$claim" \
   --arg script "$pod_script" --arg mode "$mode" --arg shadowed "$dumps_shadowed" \
-  --argjson ro "$readonly_mount" --argjson deadline "$JOB_DEADLINE" \
+  --argjson ro "$readonly_mount" --argjson place "$placement" --argjson deadline "$JOB_DEADLINE" \
   --arg budget "$WALK_BUDGET" --arg readCap "$READ_CAP" '
   { apiVersion: "batch/v1", kind: "Job",
     metadata: { name: $job, namespace: $ns,
@@ -188,7 +222,8 @@ manifest="$(jq -n \
             resources: { requests: { cpu: "100m", memory: "64Mi" }, limits: { memory: "256Mi" } },
             securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: false, capabilities: { drop: ["ALL"] } },
             volumeMounts: [ { name: "data", mountPath: "/store", readOnly: $ro } ] } ],
-          volumes: [ { name: "data", persistentVolumeClaim: { claimName: $claim, readOnly: $ro } } ] } } } }')"
+          volumes: [ { name: "data", persistentVolumeClaim: { claimName: $claim, readOnly: $ro } } ] } } } }
+  | .spec.template.spec += $place')"
 
 created=0
 cleanup() {

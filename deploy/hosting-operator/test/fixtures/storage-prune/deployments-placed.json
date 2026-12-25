@@ -1,0 +1,13 @@
+{"items":[
+  {"metadata":{"name":"sidecar-service"},"spec":{"template":{"spec":{
+    "nodeSelector":{"workload":"other"},"containers":[{"name":"sidecar"}]}}}},
+  {"metadata":{"name":"memex-portal-deployment"},"spec":{"template":{"spec":{
+    "nodeSelector":{"workload":"portals"},
+    "tolerations":[{"key":"workload","operator":"Equal","value":"portals"}],
+    "affinity":{
+      "nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[
+        {"matchExpressions":[{"key":"zone","operator":"In","values":["z1"]}]}]}},
+      "podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[
+        {"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"app":"memex-portal"}}}]}},
+    "containers":[{"name":"memex-portal","volumeMounts":[{"name":"data","mountPath":"/data"}]}],
+    "volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"memex-data"}}]}}}}]}
