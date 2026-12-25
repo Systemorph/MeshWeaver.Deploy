@@ -3106,7 +3106,7 @@ case "$a" in
   *" exec "*) printf 'mac-1-proof\n' ;;
   *" rollout restart "*) touch "$IX_LOG/restarted" ;;
   *" rollout status "*) n=$(( $(cat "$IX_LOG/status-n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$IX_LOG/status-n"; [ "$n" -gt "${FAKE_NOT_READY:-0}" ] || { echo 'error: deployment "memex-portal-deployment" exceeded its progress deadline' >&2; exit 1; } ;;
-  *" get pods -l app.kubernetes.io/component=memex-portal "*) printf '{"items":[{"metadata":{"name":"portal-%s","creationTimestamp":"2026-11-08T00:00:00Z"},"status":%s}]}' "$([ -e "$IX_LOG/restarted" ] && echo b || echo a)" "${FAKE_POD_STATUS:-{\}}" ;;
+  *" get pods -l app.kubernetes.io/component=memex-portal "*) [ -n "${FAKE_POD_STATUS:-}" ] || FAKE_POD_STATUS='{}'; printf '{"items":[{"metadata":{"name":"portal-%s","creationTimestamp":"2026-11-08T00:00:00Z"},"status":%s}]}' "$([ -e "$IX_LOG/restarted" ] && echo b || echo a)" "$FAKE_POD_STATUS" ;;
   *" logs portal-a "*) printf '%s\n' "${FAKE_INSTALL_LOG:-[DefaultInstall] reconciled: 1 installed, 0 up to date, 0 failed [Hosting]}" ;;
   *" logs portal-b "*) printf '%s\n' '[DefaultInstall] reconciled: 0 installed, 1 up to date, 0 failed [Hosting]' ;;
   *" get pods "*) printf '{"items":[]}' ;;
@@ -3131,7 +3131,8 @@ config:
     Hosting__ReportTo: "https://control.example.com"
 EOF
 IXB="$IX/home/.memex-local/instances"
-ix() { env PATH="$IX/stubs:$STUBS:$PATH" HOME="$IX/home" MEMEX_LOCAL_HOME="$IX/home/.memex-local" IX_LOG="$IX" MEMEX_LOCAL_SHARE="$HERE/../share" "$@"; }
+# The default install is waited for 30 s here, not 20 min: a stub that answers nonsense must fail a check, not hang the suite.
+ix() { env MEMEX_INSTANCES_ACTIVATE_MAX_S=30 PATH="$IX/stubs:$STUBS:$PATH" HOME="$IX/home" MEMEX_LOCAL_HOME="$IX/home/.memex-local" IX_LOG="$IX" MEMEX_LOCAL_SHARE="$HERE/../share" "$@"; }
 job() {  # job <jobId> <json>
   mkdir -p "$IXB/jobs"; printf '%s' "$2" > "$IXB/jobs/.$1.tmp" && mv "$IXB/jobs/.$1.tmp" "$IXB/jobs/$1.json"; }
 res() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["status"]+"|"+d["message"])' "$IXB/results/$1.json" 2>/dev/null; }
@@ -3182,6 +3183,7 @@ assert all(set(s) == {"name", "status", "detail"} and s["status"] in ("Done", "R
 assert any("signin-microsoft" in a and "00000000-client" in a for a in d["actionsForOwner"]), d["actionsForOwner"]
 assert any("dns.extraRecords" in a for a in d["actionsForOwner"]), d["actionsForOwner"]
 assert len(d["log"]) <= 200
+assert [s["status"] for s in d["steps"] if s["name"] == "Activation"] == ["Done"], d["steps"]
 PY2
 grep -rq 'sign-in-secret-value-0123' "$IXB" && bad "a secret reached the bridge" "$(grep -rl 'sign-in-secret-value-0123' "$IXB")" || ok "no secret reaches the bridge (results, inventory)"
 [ ! -e "$IXB/running/local-instance-proof-create-a.json" ] && ok "a terminal job leaves running/" || bad "running left" ""
