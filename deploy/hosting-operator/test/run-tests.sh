@@ -222,6 +222,20 @@ DNS_MODE=delete dns_case "dns has nothing to delete"                ""          
 dns_case "dns fills a record without an address"   "empty"                   "add-record 203.0.113.2|exit 0"
 FAKE_FAILS=remove-record dns_case "dns fails when the old address stays" "203.0.113.1" "add-record 203.0.113.2|exit 1"
 FAKE_FAILS=add-record dns_case "dns removes nothing when the new one is refused" "203.0.113.1" "exit 1"
+# A rehearsal changes nothing, and where it could not read the zone it says what its plan therefore leaves out.
+dns_dry() { # dns_dry <what> <current> <phrase the output must carry> [phrase it must not carry]
+  local out ops; : > "$_dns/log.ops"
+  out=$(HOSTING_DRY_RUN=true FAKE_A="$2" FAKE_LOG="$_dns/log" PATH="$_dns:$PATH" AZ_DNS_RESOURCE_GROUP=rg \
+    hosting-dns ${DNS_MODE:-$DNS_UPSERT} --zone example.com --host a.example.com 2>&1) || out="exit $? $out"
+  ops=$(cat "$_dns/log.ops")
+  if [ -n "$ops" ] || [[ "$out" == "exit "* ]] || ! grep_in "$out" -qF -- "$3" || { [ -n "${4:-}" ] && grep_in "$out" -qF -- "$4"; }; then
+    bad "$1" "ran '$ops', printed: $out"; else ok "$1"; fi; }
+_unread="a real run removes every other address the name has"
+FAKE_FAILS=" list " dns_dry "dns dry run says an unread zone may mean a removal" "203.0.113.1" "$_unread" "create A record"
+FAKE_FAILS=" list " dns_dry "dns dry run still shows the add when the zone is unread" "203.0.113.1" "DRY-RUN would run: az network dns record-set a add-record"
+dns_dry "dns dry run shows the removal when the zone is read" "203.0.113.1" "remove-record -g rg -z example.com -n a --ipv4-address 203.0.113.1" "$_unread"
+dns_dry "dns dry run plans a create for a missing record" "" "create A record a.example.com" "$_unread"
+FAKE_FAILS=" list " DNS_MODE=delete dns_dry "dns dry run of a delete says the address is unknown" "203.0.113.1" "(currently unknown)" "$_unread"
 refuses "redirect refuses a relative target" "is not an absolute URL" \
   env HOSTING_DRY_RUN=true hosting-redirect suspend --namespace n --host h.example.com --target /paywall
 refuses "deploy refuses a missing values file" "does not exist" \
