@@ -48,9 +48,13 @@ jobs:
           good=(--set enabled=true --set className=traefik --set 'hosts[0].host=portal.example.com,hosts[0].tlsSecret=t,hosts[0].cookieName=C')
           [ "$(helm template s $chart "${good[@]}" | grep -c '^kind: Ingress')" = 3 ] || { echo "::error::expected three Ingresses"; exit 1; }
           ! helm template s $chart "${good[@]}" | grep -q cert-manager || { echo "::error::asks for a certificate nobody configured"; exit 1; }
-          for bad in className= hosts=null 'hosts[0].tlsSecret=' 'hosts[0].certificate.secretName=x' 'hosts[0].host=Portal'; do
+          for bad in className= hosts=null 'hosts[0].tlsSecret=' 'hosts[0].certificate.secretName=x' 'hosts[0].host=Portal' mcpPaths=null; do
             ! helm template s $chart "${good[@]}" --set "$bad" >/dev/null 2>&1 || { echo "::error::second-entry rendered with $bad"; exit 1; }
           done
+          out=$(helm template s $chart "${good[@]}" --set-json 'mcpPaths=[]' 2>&1) && { echo "::error::second-entry rendered with an empty mcpPaths"; exit 1; }
+          grep -q 'mcpPaths must name at least one path' <<<"$out" || { echo "::error::an empty mcpPaths failed without saying why: $out"; exit 1; }
+          helm template s $chart "${good[@]}" --set 'hosts[0].certificate.secretName=n,hosts[0].certificate.clusterIssuer=i' \
+            | grep -qF 'acme.cert-manager.io/http01-override-ingress-ingressclassname: "traefik"' || { echo "::error::the Certificate does not name the second controller"; exit 1; }
       - name: A throwaway cluster
         uses: helm/kind-action@v1.15.2
       - name: The chart on a real cluster

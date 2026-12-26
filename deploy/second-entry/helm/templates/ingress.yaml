@@ -2,6 +2,8 @@
 {{- $v := .Values }}
 {{- if not $v.className }}{{ fail "className is required: the second controller's class" }}{{ end }}
 {{- if not $v.hosts }}{{ fail "hosts is required" }}{{ end }}
+{{- /* Not skipped: "/" would then answer the MCP paths, spread over the pods. */}}
+{{- if not $v.mcpPaths }}{{ fail "mcpPaths must name at least one path: without them the web Ingress answers MCP and spreads one session over the pods" }}{{ end }}
 {{- range $h := $v.hosts }}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+$" (toString $h.host)) }}{{ fail (printf "host %q is not a lower-case DNS name" (toString $h.host)) }}{{ end }}
 {{- range $k := list "tlsSecret" "cookieName" }}{{ if not (index $h $k) }}{{ fail (printf "hosts[%s].%s is required" $h.host $k) }}{{ end }}{{ end }}
@@ -32,6 +34,7 @@ metadata:
     app.kubernetes.io/managed-by: {{ $.Release.Service }}
   annotations:
     # The issuer's own solver names the first controller's class; this one is asked where DNS points.
+    # Honoured from cert-manager v1.20.0; an older one ignores it without an error (README, step 4).
     acme.cert-manager.io/http01-override-ingress-ingressclassname: {{ $v.className | quote }}
 spec:
   secretName: {{ .secretName | quote }}
