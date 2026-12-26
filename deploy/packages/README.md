@@ -171,6 +171,17 @@ issued beside the one in use:
    `ingress.secondTlsSecretName` to the Secret served until now. The new certificate is issued through the new controller,
    which proves the renewal; the second controller keeps serving the old one.
    The old Certificate object is deleted, its Secret stays.
+
+   **If a check fails, change none of these values yet.** Until they change, the certificate in use is untouched and still served.
+   - *DNS still names the first controller, or its TTL has not passed:* wait. If the certificate in use would expire first, point
+     DNS back at the first controller, let the certificate renew there, and start again.
+   - *cert-manager runs with `--enable-certificate-owner-ref`, or the Secret has an `ownerReferences` entry for its Certificate:*
+     remove the flag in cert-manager's own installation. It applies to every certificate it manages, so agree it with whoever
+     runs it. cert-manager then takes its own reference off the Secret by itself (read in v1.20.2); taking it off by hand
+     while the flag is on does not last, because cert-manager puts it back. Read the Secret again and go on only when no
+     reference is left.
+   - *The flag has to stay, or a reference remains:* do not move the renewal this way. Point DNS back at the first controller,
+     where the certificate renews as before.
 2. When the new Certificate is Ready, clear `ingress.secondTlsSecretName`.
 
 Optional: `replicaCount` (2), `cacheSeconds` (60, at most 60), `retryAfterSeconds` (30),

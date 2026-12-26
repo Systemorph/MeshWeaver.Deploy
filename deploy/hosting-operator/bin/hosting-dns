@@ -104,6 +104,8 @@ fi
 
 if [ ${#stale[@]} -gt 0 ]; then
   hosting::log "A record ${record}.${zone} points at ${values[*]}; repointing to ${target}"
+elif ! $known; then
+  hosting::log "point A record ${record}.${zone} at ${target}. The plan below shows only the add: a real run removes every other address the name has, and changes nothing if it already points there alone"
 else
   hosting::log "create A record ${record}.${zone} → ${target}"
 fi
