@@ -193,7 +193,14 @@ refuses "dns refuses a non-IPv4 target"    "is not an IPv4 address" \
 # A repoint adds the new address BEFORE it removes the old one, so the name never has none; a re-run finishes a half-done one.
 _dns=$(mktemp -d); cat > "$_dns/az" <<'AZ'
 #!/usr/bin/env bash
-case "$*" in *" show "*) printf '%s\n' $FAKE_A ;; *"${FAKE_FAILS:-never}"*) exit 1 ;; *) printf '%s ' "$@" | grep -oE '(add|remove)-record|--ipv4-address [0-9.]+' | paste -sd' ' - >> "$FAKE_LOG.ops" ;; esac
+case "$*" in
+  *"${FAKE_FAILS:-never}"*) exit 1 ;;
+  *" list "*)  # as az prints it: every record set of the zone, the field spelled as the CLI's version does
+    jq -n --arg key "${FAKE_KEY:-ARecords}" --arg a "$FAKE_A" '
+      def set($n; $v): {name: $n, ($key): [$v[] | {ipv4Address: .}]};
+      [set("other"; ["198.51.100.9"])] + (if $a == "" then [] else [set("a"; $a / " ")] end)' ;;
+  *) printf '%s ' "$@" | grep -oE '(add|remove)-record|--ipv4-address [0-9.]+' | paste -sd' ' - >> "$FAKE_LOG.ops" ;;
+esac
 AZ
 chmod +x "$_dns/az"
 dns_ops() { : > "$_dns/log.ops"; FAKE_A="$1" FAKE_LOG="$_dns/log" PATH="$_dns:$PATH" AZ_DNS_RESOURCE_GROUP=rg \
@@ -204,6 +211,9 @@ dns_case "dns creates a missing record"            ""                        "ad
 dns_case "dns adds the new address first"          "203.0.113.1"             "add-record 203.0.113.2|remove-record 203.0.113.1|exit 0"
 dns_case "dns finishes a half-done repoint"        "203.0.113.1 203.0.113.2" "remove-record 203.0.113.1|exit 0"
 dns_case "dns keeps a record that is right"        "203.0.113.2"             "exit 0"
+FAKE_KEY=aRecords dns_case "dns reads the older CLI's spelling too" "203.0.113.1" "add-record 203.0.113.2|remove-record 203.0.113.1|exit 0"
+FAKE_KEY=renamed dns_case "dns changes nothing when it cannot find the addresses" "203.0.113.1" "exit 1"
+FAKE_FAILS=" list " dns_case "dns changes nothing when the zone cannot be read" "203.0.113.1" "exit 1"
 FAKE_FAILS=remove-record dns_case "dns fails when the old address stays" "203.0.113.1" "add-record 203.0.113.2|exit 1"
 FAKE_FAILS=add-record dns_case "dns removes nothing when the new one is refused" "203.0.113.1" "exit 1"
 refuses "redirect refuses a relative target" "is not an absolute URL" \

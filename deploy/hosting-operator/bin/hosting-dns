@@ -49,8 +49,21 @@ else
   hosting::die "host '${host}' is not inside zone '${zone}' — refusing to create a record in a zone that does not own the name"
 fi
 
-current="$(az network dns record-set a show -g "$rg" -z "$zone" -n "$record" \
-  --query "aRecords[].ipv4Address" -o tsv 2>/dev/null || true)"
+# 🚨 What the name points at now. Two things this read must not do, because both read as "no record yet": hide a failure
+# (LIST answers an absent name with an empty list, so every error is an error), and depend on how one Azure CLI spells the
+# field (`aRecords` became `ARecords`: on 2026-12-26 a repoint found nothing, and left the name answering with both).
+current=""
+if sets="$(az network dns record-set a list -g "$rg" -z "$zone" -o json)"; then
+  current="$(jq -r --arg name "$record" '
+    .[] | select((.name | ascii_downcase) == ($name | ascii_downcase))
+    | [to_entries[] | select((.key | ascii_downcase) == "arecords") | .value]
+    | if length == 0 or .[0] == null then error("no A values in it") else .[0][].ipv4Address end' <<<"$sets")" \
+    || hosting::die "could not read the addresses of ${record}.${zone} from Azure's answer — nothing was changed"
+elif hosting::dry; then
+  hosting::log "dry run: the zone could not be read, so the current address is unknown"
+else
+  hosting::die "could not read the A records of zone ${zone} — nothing was changed"
+fi
 
 if [ "$mode" = "delete" ]; then
   if [ -z "$current" ]; then
