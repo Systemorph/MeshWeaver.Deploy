@@ -139,9 +139,9 @@ if len(two) == 2:
     check("cert-manager.io/cluster-issuer" in first["metadata"]["annotations"]
           and "cert-manager.io/cluster-issuer" not in (second["metadata"].get("annotations") or {}), "only the first Ingress owns the certificate")
 
-moving = {d["spec"]["ingressClassName"]: d["spec"]["tls"][0]["secretName"]
-          for d in docs(merge(BASE, {"ingress": merge(INGRESS, {"secondClassName": "traefik", "secondTlsSecretName": "in-use"})})) if d["kind"] == "Ingress"}
-check(moving == {"nginx": INGRESS["tlsSecretName"], "traefik": "in-use"}, "secondTlsSecretName changes the second Ingress's Secret only")
+second_tls = {d["spec"]["ingressClassName"]: d["spec"]["tls"][0]["secretName"]
+              for d in docs(merge(BASE, {"ingress": merge(INGRESS, {"secondClassName": "traefik", "secondTlsSecretName": "in-use"})})) if d["kind"] == "Ingress"}
+check(second_tls == {"nginx": INGRESS["tlsSecretName"], "traefik": "in-use"}, "secondTlsSecretName changes the second Ingress's Secret only")
 
 both = {"cert-manager.io/acme-challenge-type": "http01", "acme.cert-manager.io/http01-edit-in-place": "true",
         "nginx.ingress.kubernetes.io/proxy-read-timeout": "60"}

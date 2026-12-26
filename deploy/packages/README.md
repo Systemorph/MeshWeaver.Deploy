@@ -164,9 +164,13 @@ solver runs on the class the ClusterIssuer names. The annotation
 a certificate created with it: cert-manager (read in v1.20.2) never adds it to an existing Certificate. So have a new one
 issued beside the one in use:
 
-1. With DNS on the new controller only, set the annotation, a NEW `ingress.tlsSecretName`, and
+1. Wait until DNS has named only the new controller for longer than the record's TTL: from this step until the new
+   certificate is Ready, the FIRST controller has none for this host. Check that cert-manager runs without
+   `--enable-certificate-owner-ref` (off by default) and that the Secret in use has no `ownerReferences`; with one, it
+   would be deleted together with its Certificate. Then set the annotation, a NEW `ingress.tlsSecretName`, and
    `ingress.secondTlsSecretName` to the Secret served until now. The new certificate is issued through the new controller,
-   which proves the renewal; visitors keep the old one. Its Certificate object is deleted, its Secret stays.
+   which proves the renewal; the second controller keeps serving the old one.
+   The old Certificate object is deleted, its Secret stays.
 2. When the new Certificate is Ready, clear `ingress.secondTlsSecretName`.
 
 Optional: `replicaCount` (2), `cacheSeconds` (60, at most 60), `retryAfterSeconds` (30),
