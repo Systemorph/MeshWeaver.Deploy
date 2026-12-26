@@ -20,6 +20,11 @@
 #   * anything else fails (a denied pull, a network error, a torn pull, a listed-but-missing
 #     bundle) → exit 1 with the reason. The kubelet restarts this container and the portal does not
 #     start on a half-fetched shelf; a fetch that cannot complete must never read as "no bundles".
+#     A DENIED source is named for what it is. The registry edge answers 401 both for a key it does
+#     not accept and for a repository the accepted key's licence does not cover (or that does not
+#     exist) — its token carries no pull right, and the registry has one status for both. So the same
+#     credential is asked for `plugins/releases`, which every accepted key may read: an answer there
+#     means the KEY is good and the SOURCE is not granted; a refusal there means the key itself.
 #
 # Runs in the ORAS image (Alpine + busybox: POSIX sh, no bash, no jq). Configuration is the
 # environment the Deployment renders from `bundles.*`:
@@ -78,6 +83,21 @@ rm -rf "$staging_root"
 mkdir -p "$staging_root" || die "cannot create $staging_root"
 errlog="$staging_root/oras.err"
 
+# refusal <repository> — after a failed oras call: names a denied pull (see "Outcomes"), or says
+# nothing when the failure was not a denial. Reads $errlog; "$@" of the caller is passed on.
+refusal() {
+  repository="$1"; shift
+  grep -Eqi 'status code 40[13]|unauthorized|denied|forbidden' "$errlog" || return 0
+  probe="$staging_root/probe.err"
+  # Any tag answers the question: "not found" is an answer the registry gives only to a reader.
+  if "$oras" resolve "$@" "$registry/plugins/releases:$identity" >/dev/null 2>"$probe" \
+     || grep -Eqi ': not found[[:space:]]*$' "$probe"; then
+    printf '%s' "NOT GRANTED: $registry accepts this pod's registry credential, but its licence does not cover the publication $repository, or no such source exists. The credential is not broken. Remove the source from bundles.sources, or extend the instance's licence to the whole source"
+  elif grep -Eqi 'status code 40[13]|unauthorized|denied|forbidden' "$probe"; then
+    printf '%s' "CREDENTIAL REFUSED: $registry refuses this pod's registry credential for every publication (portal.imagePullSecret): the key is wrong or revoked, or its instance holds no current licence. No source can be fetched with it"
+  fi
+}
+
 fetched=0
 unsealed=0
 for source in $sources; do
@@ -96,7 +116,8 @@ for source in $sources; do
       continue
     fi
     printf '%s\n' "$(cat "$errlog")" >&2
-    die "could not resolve $ref"
+    why=$(refusal "plugins/$repo_source" "$@")
+    die "could not resolve $ref${why:+ — $why}"
   fi
   case "$digest" in
     sha256:*) ;;
