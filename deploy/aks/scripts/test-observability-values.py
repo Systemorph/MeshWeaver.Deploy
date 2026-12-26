@@ -644,6 +644,34 @@ class CheckerVerdictTest(unittest.TestCase):
                 result = self.scrape(bounded_jobs(), alerts=(ALERT, alert))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    # Deploy #751: `__name__=~...` spelled INSIDE a string or a `#` comment is text, not a matcher.
+    # `unresolved_name_matchers` reads the expression string- and comment-aware, as `expression_metrics`
+    # does; a rule that merely MENTIONS a pattern must not turn the gate red.
+    def test_name_label_pattern_inside_a_string_or_a_comment_is_not_a_matcher(self):
+        for where, expr in (
+                ('a backtick string', 'up{note=`__name__=~"container_.*"`} > 0'),
+                ('a double-quoted string', """up{note="__name__=~'container_.*'"} > 0"""),
+                ('a single-quoted string', '''up{note='__name__=~"container_.*"'} > 0'''),
+                ('a comment', 'up > 0  # __name__=~"container_.*"'),
+                ('a comment above the next line', 'up > 0  # __name__=~"container_.*"\n and up > 1')):
+            with self.subTest(inside=where):
+                alert = dict(ALERT, alert='OnlyMentionsIt', expr=expr)
+                result = self.scrape(bounded_jobs(), alerts=(ALERT, alert))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn('selects metrics by', result.stdout)
+
+    def test_name_label_pattern_beside_a_string_or_a_comment_is_still_a_matcher(self):
+        """The reading must not hide a real matcher: outside a string and a comment it is still reported."""
+        for where, expr in (
+                ('after a string', 'up{job="x"} and {__name__=~"container_.*"}'),
+                ('below a comment holding a quote', '''up > 0  # it's a note\n and {__name__=~"container_.*"}'''),
+                ('holding a comment sign in its own pattern', '{__name__=~"container_.*#x"} > 0')):
+            with self.subTest(matcher=where):
+                alert = dict(ALERT, alert='ByPattern', expr=expr)
+                result = self.scrape(bounded_jobs(), alerts=(ALERT, alert))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn('alert `ByPattern` selects metrics by', result.stdout)
+
     def test_lost_default_job_fails(self):
         """The values restate the whole list: dropping kubernetes-nodes loses kubelet_volume_stats_*."""
         jobs = [j for j in bounded_jobs() if j['job_name'] != 'kubernetes-nodes']

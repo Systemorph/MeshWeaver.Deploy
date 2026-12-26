@@ -414,13 +414,26 @@ def is_ci_pool_drop(rule):
 PROMQL_STRING = r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`'
 
 
+# Read once, left to right (Deploy #751): a string and a `#` comment are consumed whole, so a
+# `__name__=~...` spelled inside either is text, and only a `__name__` matcher outside both is
+# yielded. Masking first (as `expression_metrics` does) would lose the matcher's own quoted value, and
+# a `#` inside a string or a quote inside a comment would open the wrong span.
+NAME_MATCHER_SCAN = re.compile(
+    rf'(?P<skip>{PROMQL_STRING}|#[^\n]*)'
+    rf'|__name__\s*(?P<operator>=~|!~|!=|=)\s*(?P<quoted>{PROMQL_STRING})')
+
+
 def unresolved_name_matchers(expr):
     """The `__name__` matchers whose cAdvisor metrics cannot be listed from the expression.
 
     `{__name__=~"container_.*"}` names no metric, so what it reads could never be demanded on the
-    keep-list. A pattern that cannot reach a container_/machine_ name is nobody's business here."""
+    keep-list. A pattern that cannot reach a container_/machine_ name is nobody's business here.
+    A `__name__` pattern spelled inside a string or a `#` comment is text, not a matcher."""
     found = []
-    for operator, quoted in re.findall(rf'__name__\s*(=~|!~|!=|=)\s*({PROMQL_STRING})', expr):
+    for match in NAME_MATCHER_SCAN.finditer(expr):
+        if match['skip']:
+            continue  # inside a string or a comment: text, not a matcher
+        operator, quoted = match['operator'], match['quoted']
         value = quoted[1:-1]
         if operator in ('!=', '!~'):
             found.append(f'__name__{operator}{quoted}')
