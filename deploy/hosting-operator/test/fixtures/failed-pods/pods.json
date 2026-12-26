@@ -1,0 +1,230 @@
+{
+ "apiVersion": "v1",
+ "kind": "List",
+ "items": [
+  {
+   "metadata": {
+    "name": "portal-old-lost",
+    "uid": "00000000-0000-4000-8000-000000000101",
+    "resourceVersion": "900",
+    "creationTimestamp": "2026-09-20T08:00:00Z",
+    "ownerReferences": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "ReplicaSet",
+      "name": "portal-old",
+      "uid": "00000000-0000-4000-8000-000000000011",
+      "controller": true
+     }
+    ]
+   },
+   "status": {
+    "phase": "Failed",
+    "reason": "NodeLost"
+   }
+  },
+  {
+   "metadata": {
+    "name": "portal-old-exit",
+    "uid": "00000000-0000-4000-8000-000000000102",
+    "resourceVersion": "901",
+    "creationTimestamp": "2026-09-20T08:00:00Z",
+    "ownerReferences": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "ReplicaSet",
+      "name": "portal-old",
+      "uid": "00000000-0000-4000-8000-000000000011",
+      "controller": true
+     }
+    ]
+   },
+   "status": {
+    "phase": "Failed",
+    "containerStatuses": [
+     {
+      "name": "app",
+      "state": {
+       "terminated": {
+        "reason": "Error",
+        "exitCode": 137
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "metadata": {
+    "name": "portal-old-running",
+    "uid": "00000000-0000-4000-8000-000000000103",
+    "resourceVersion": "902",
+    "creationTimestamp": "2026-09-20T08:00:00Z",
+    "ownerReferences": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "ReplicaSet",
+      "name": "portal-old",
+      "uid": "00000000-0000-4000-8000-000000000011",
+      "controller": true
+     }
+    ]
+   },
+   "status": {
+    "phase": "Running"
+   }
+  },
+  {
+   "metadata": {
+    "name": "portal-old-done",
+    "uid": "00000000-0000-4000-8000-000000000104",
+    "resourceVersion": "903",
+    "creationTimestamp": "2026-09-20T08:00:00Z",
+    "ownerReferences": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "ReplicaSet",
+      "name": "portal-old",
+      "uid": "00000000-0000-4000-8000-000000000011",
+      "controller": true
+     }
+    ]
+   },
+   "status": {
+    "phase": "Succeeded"
+   }
+  },
+  {
+   "metadata": {
+    "name": "portal-new-live",
+    "uid": "00000000-0000-4000-8000-000000000105",
+    "resourceVersion": "904",
+    "creationTimestamp": "2026-09-20T08:00:00Z",
+    "ownerReferences": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "ReplicaSet",
+      "name": "portal-new",
+      "uid": "00000000-0000-4000-8000-000000000012",
+      "controller": true
+     }
+    ]
+   },
+   "status": {
+    "phase": "Running"
+   }
+  },
+  {
+   "metadata": {
+    "name": "portal-new-failed",
+    "uid": "00000000-0000-4000-8000-000000000106",
+    "resourceVersion": "905",
+    "creationTimestamp": "2026-09-20T08:00:00Z",
+    "ownerReferences": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "ReplicaSet",
+      "name": "portal-new",
+      "uid": "00000000-0000-4000-8000-000000000012",
+      "controller": true
+     }
+    ]
+   },
+   "status": {
+    "phase": "Failed"
+   }
+  },
+  {
+   "metadata": {
+    "name": "rolling-old-failed",
+    "uid": "00000000-0000-4000-8000-000000000107",
+    "resourceVersion": "906",
+    "creationTimestamp": "2026-09-20T08:00:00Z",
+    "ownerReferences": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "ReplicaSet",
+      "name": "rolling-old",
+      "uid": "00000000-0000-4000-8000-000000000013",
+      "controller": true
+     }
+    ]
+   },
+   "status": {
+    "phase": "Failed"
+   }
+  },
+  {
+   "metadata": {
+    "name": "lagging-old-failed",
+    "uid": "00000000-0000-4000-8000-000000000108",
+    "resourceVersion": "907",
+    "creationTimestamp": "2026-09-20T08:00:00Z",
+    "ownerReferences": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "ReplicaSet",
+      "name": "lagging-old",
+      "uid": "00000000-0000-4000-8000-000000000015",
+      "controller": true
+     }
+    ]
+   },
+   "status": {
+    "phase": "Failed"
+   }
+  },
+  {
+   "metadata": {
+    "name": "job-failed",
+    "uid": "00000000-0000-4000-8000-000000000109",
+    "resourceVersion": "908",
+    "creationTimestamp": "2026-09-20T08:00:00Z",
+    "ownerReferences": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "Job",
+      "name": "job",
+      "uid": "00000000-0000-4000-8000-000000000050",
+      "controller": true
+     }
+    ]
+   },
+   "status": {
+    "phase": "Failed"
+   }
+  },
+  {
+   "metadata": {
+    "name": "bare-failed",
+    "uid": "00000000-0000-4000-8000-000000000110",
+    "resourceVersion": "909",
+    "creationTimestamp": "2026-09-20T08:00:00Z"
+   },
+   "status": {
+    "phase": "Failed"
+   }
+  },
+  {
+   "metadata": {
+    "name": "portal-old-going",
+    "uid": "00000000-0000-4000-8000-000000000111",
+    "resourceVersion": "910",
+    "creationTimestamp": "2026-09-20T08:00:00Z",
+    "ownerReferences": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "ReplicaSet",
+      "name": "portal-old",
+      "uid": "00000000-0000-4000-8000-000000000011",
+      "controller": true
+     }
+    ],
+    "deletionTimestamp": "2026-09-29T08:00:00Z"
+   },
+   "status": {
+    "phase": "Failed"
+   }
+  }
+ ]
+}

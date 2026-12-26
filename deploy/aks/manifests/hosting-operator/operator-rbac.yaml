@@ -57,6 +57,13 @@ rules:
   - apiGroups: [""]
     resources: ["pods", "pods/log", "events"]
     verbs: ["get", "list", "watch"]
+  # DELETE on pods: hosting-failed-pods removes a pod a retired generation left in phase Failed
+  # (MeshWeaver.Plugins#8800). RBAC cannot say "Failed only"; the verb does, and it sends the uid and
+  # resourceVersion it judged as preconditions. No new reach: this role already deletes the Deployments,
+  # ReplicaSets and namespaces that own every pod.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["delete"]
   - apiGroups: ["apps"]
     resources: ["deployments", "statefulsets", "replicasets"]
     verbs: ["get", "list", "create", "update", "patch", "delete"]

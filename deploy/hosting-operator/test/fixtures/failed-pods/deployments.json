@@ -1,0 +1,54 @@
+{
+ "apiVersion": "v1",
+ "kind": "List",
+ "items": [
+  {
+   "metadata": {
+    "name": "portal",
+    "uid": "00000000-0000-4000-8000-000000000001",
+    "generation": 7,
+    "annotations": {
+     "deployment.kubernetes.io/revision": "7"
+    }
+   },
+   "spec": {
+    "replicas": 1
+   },
+   "status": {
+    "observedGeneration": 7
+   }
+  },
+  {
+   "metadata": {
+    "name": "rolling",
+    "uid": "00000000-0000-4000-8000-000000000002",
+    "generation": 4,
+    "annotations": {
+     "deployment.kubernetes.io/revision": "4"
+    }
+   },
+   "spec": {
+    "replicas": 1
+   },
+   "status": {
+    "observedGeneration": 4
+   }
+  },
+  {
+   "metadata": {
+    "name": "lagging",
+    "uid": "00000000-0000-4000-8000-000000000003",
+    "generation": 3,
+    "annotations": {
+     "deployment.kubernetes.io/revision": "3"
+    }
+   },
+   "spec": {
+    "replicas": 1
+   },
+   "status": {
+    "observedGeneration": 2
+   }
+  }
+ ]
+}

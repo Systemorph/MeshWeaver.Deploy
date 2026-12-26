@@ -7094,6 +7094,80 @@ refuses_hard "runner reap: a namespace with a metacharacter" "is not a Kubernete
 refuses_hard "runner reap: a runner name with a metacharacter" "is not a Kubernetes name" hosting-runner-reap --namespace arc-runners --execute --runner 'x;y'
 unset _rr_out _rr_rc _rr_calls _rr_st _st_fix
 
+echo "── hosting-failed-pods: only a Failed pod of a superseded ReplicaSet, named and unchanged, is ever removed ──"
+# The RemoveFailedPods action's verb (MeshWeaver.Plugins#8800). The fixture holds two removable pods beside one pod
+# for every reason to keep one: running, succeeded, current generation, a roll in progress, a Deployment whose
+# controller lags, a Job's pod, a bare pod, one already being deleted.
+FP_STUBS="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/stubs/failed-pods" && pwd)"
+FP_FIX="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/fixtures/failed-pods" && pwd)"
+_fp_uid() { printf '00000000-0000-4000-8000-%012d' "$1"; }
+_fp_run() {  # _fp_run [ENV=…] -- <args…>   → _fp_out, _fp_rc, _fp_calls, _fp_body
+  local envs=()
+  while [ $# -gt 0 ] && [ "$1" != "--" ]; do envs+=("$1"); shift; done
+  shift
+  local st; st="$(mktemp -d)"
+  _fp_out="$(env PATH="$FP_STUBS:$PATH" HOSTING_FP_FIXTURE="$FP_FIX" HOSTING_FP_STATE="$st" \
+    HOSTING_FAILED_PODS_WAIT=0 HOSTING_FAILED_PODS_INTERVAL=0 ${envs[@]+"${envs[@]}"} hosting-failed-pods "$@" 2>&1)"; _fp_rc=$?
+  _fp_calls="$(cat "$st/kubectl.log" 2>/dev/null)"
+  _fp_body="$(cat "$st"/delete-*.json 2>/dev/null | jq -c .)"
+  rm -rf "$st"
+}
+_fp_no_delete() { case "$_fp_calls" in *delete*) return 1 ;; *) return 0 ;; esac; }
+_fp_lost="portal-old-lost/$(_fp_uid 101)" _fp_exit="portal-old-exit/$(_fp_uid 102)"
+
+_fp_run HOSTING_DRY_RUN=true -- check --namespace acme
+_fp_named="$(sed -n 's/^::hosting:: failed_pod=//p' <<<"$_fp_out" | paste -sd, -)"
+[ "$_fp_rc" -eq 0 ] && [ "$_fp_named" = "$_fp_lost,$_fp_exit" ] \
+  && ok "the preview names exactly the two Failed pods of the superseded generation, by name and uid" \
+  || bad "failed-pods preview" "rc ${_fp_rc}; named: ${_fp_named}; out: ${_fp_out}"
+case "$_fp_out" in *"failed_pods_removable=2"*) ok "…and counts them" ;; *) bad "failed-pods count" "$_fp_out" ;; esac
+case "$_fp_out" in *"NodeLost"*"Error (exit 137)"*) ok "…with why each one failed" ;; *) bad "failed-pods reasons" "$_fp_out" ;; esac
+_fp_no_delete && ok "a preview removes nothing" || bad "a preview removes nothing" "$_fp_calls"
+for _fp_case in "portal-new-failed/$(_fp_uid 106)|CURRENT generation" "rolling-old-failed/$(_fp_uid 107)|a roll is in progress" \
+    "lagging-old-failed/$(_fp_uid 108)|has not processed yet" "job-failed/$(_fp_uid 109)|belongs to no ReplicaSet" \
+    "bare-failed/$(_fp_uid 110)|belongs to no ReplicaSet" "portal-old-going/$(_fp_uid 111)|already being deleted" \
+    "portal-old-running/$(_fp_uid 103)|its phase is Running, not Failed" "portal-old-done/$(_fp_uid 104)|its phase is Succeeded, not Failed" \
+    "portal-new-live/$(_fp_uid 105)|its phase is Running, not Failed"; do
+  _fp_run -- remove --namespace acme --pod "$_fp_lost" --pod "${_fp_case%%|*}"
+  [ "$_fp_rc" -ne 0 ] && _fp_no_delete && case "$_fp_out" in *"nothing was removed: ${_fp_case%%|*}: "*"${_fp_case#*|}"*) true ;; *) false ;; esac \
+    && ok "remove refuses the whole run for ${_fp_case%%/*}: ${_fp_case#*|}" \
+    || bad "remove refuses ${_fp_case%%/*}" "rc ${_fp_rc}; out: ${_fp_out}; calls: ${_fp_calls}"
+done
+
+_fp_run -- remove --namespace acme --pod "$_fp_lost"
+[ "$_fp_rc" -eq 0 ] && case "$_fp_out" in *"failed_pod_removed=$_fp_lost"*"failed_pods_removed=1"*) true ;; *) false ;; esac \
+  && ok "remove removes the named pod and reads it back as gone" || bad "failed-pods remove" "rc ${_fp_rc}; out: ${_fp_out}"
+[ "$(grep -c delete <<<"$_fp_calls")" = 1 ] && grep_in "$_fp_calls" -q '^delete --raw /api/v1/namespaces/acme/pods/portal-old-lost -f ' \
+  && ok "…and only that one: the second removable pod, which nobody named, stays" || bad "failed-pods delete calls" "$_fp_calls"
+[ "$(jq -r '"\(.kind) \(.preconditions.uid) \(.preconditions.resourceVersion)"' <<<"$_fp_body")" = "DeleteOptions $(_fp_uid 101) 900" ] \
+  && ok "…with the uid and the resourceVersion it read as preconditions, so a changed pod is refused by the server" || bad "failed-pods preconditions" "$_fp_body"
+_fp_run HOSTING_FP_CONFLICT=1 -- remove --namespace acme --pod "$_fp_lost"
+[ "$_fp_rc" -ne 0 ] && case "$_fp_out" in *"failed_pods_removed="*) false ;; *"was refused for $_fp_lost"*) true ;; *) false ;; esac \
+  && ok "a pod that changed since it was read is RED, never reported removed" || bad "failed-pods conflict" "rc ${_fp_rc}; out: ${_fp_out}"
+_fp_run HOSTING_FP_STUCK=1 -- remove --namespace acme --pod "$_fp_lost"
+[ "$_fp_rc" -ne 0 ] && case "$_fp_out" in *"failed_pod_removed="*) false ;; *"is still listed"*) true ;; *) false ;; esac \
+  && ok "a removal that is accepted and does not happen is RED" || bad "failed-pods stuck" "rc ${_fp_rc}; out: ${_fp_out}"
+_fp_run HOSTING_DRY_RUN=true -- remove --namespace acme --pod "$_fp_lost"
+[ "$_fp_rc" -eq 0 ] && _fp_no_delete && case "$_fp_out" in *"DRY-RUN would run: kubectl delete --raw"*) true ;; *) false ;; esac \
+  && ok "a dry run narrates the removal and removes nothing" || bad "failed-pods dry run" "rc ${_fp_rc}; out: ${_fp_out}; calls: ${_fp_calls}"
+_fp_run -- remove --namespace acme --pod "long-gone/$(_fp_uid 999)"
+[ "$_fp_rc" -eq 0 ] && _fp_no_delete && case "$_fp_out" in *"gone      long-gone/"*"failed_pods_removed=0"*) true ;; *) false ;; esac \
+  && ok "a named pod that is already gone is said, not an error" || bad "failed-pods already gone" "rc ${_fp_rc}; out: ${_fp_out}"
+_fp_run -- remove --namespace acme --pod "portal-old-lost/$(_fp_uid 105)"
+[ "$_fp_rc" -ne 0 ] && _fp_no_delete && ok "a removable pod's name with a running pod's uid removes nothing" || bad "failed-pods name/uid mismatch" "rc ${_fp_rc}; out: ${_fp_out}"
+for _fp_res in pods replicasets deployments; do
+  _fp_run "HOSTING_FP_FORBID=$_fp_res" -- check --namespace acme
+  [ "$_fp_rc" -ne 0 ] && case "$_fp_out" in *"::hosting:: failed_pod"*) false ;; *"could not read the $_fp_res of acme"*) true ;; *) false ;; esac \
+    && ok "unreadable $_fp_res are RED, never 'no failed pod'" || bad "failed-pods unreadable $_fp_res" "rc ${_fp_rc}; out: ${_fp_out}"
+done
+refuses_hard "failed pods: needs a mode" "check or remove" hosting-failed-pods --namespace acme
+refuses_hard "failed pods: needs --namespace" "missing required flag --namespace" hosting-failed-pods check
+refuses_hard "failed pods: remove names its pods" "names the pods it removes" hosting-failed-pods remove --namespace acme
+refuses_hard "failed pods: a pod without its uid" "is not <name>/<uid>" hosting-failed-pods remove --namespace acme --pod portal-old-lost
+refuses_hard "failed pods: a pod with a metacharacter" "is not <name>/<uid>" hosting-failed-pods remove --namespace acme --pod "x;y/$(_fp_uid 1)"
+refuses_hard "failed pods: a namespace with a metacharacter" "is not a Kubernetes name" hosting-failed-pods check --namespace 'a;b'
+unset _fp_out _fp_rc _fp_calls _fp_body _fp_named _fp_case _fp_res _fp_lost _fp_exit
+
 echo "── hosting-tailnet-key: a single-use, tagged Headscale key straight into the vault, never shown ──"
 # deploy/headscale/README.md → "Keys for servers". Headscale mints a key for ANY tag (measured, 0.29.7),
 # so the policy check here is the only guard; the key must never be printed or put on an argv.
