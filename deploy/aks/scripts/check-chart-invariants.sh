@@ -430,6 +430,33 @@ else
   report "trustedCertificateAuthorities: the fixture must render the trusted-ca-bundle init container on the portal and the migration Job, SSL_CERT_FILE on memex-portal, memex-migration and memex-migration-rehearsal, a volume per source and the memex-trusted-ca ConfigMap — and the chart defaults none of it (MeshWeaver.Deploy#138)"
 fi
 
+# The migration deadline evidence (MeshWeaver.Deploy#650). The Job's activeDeadlineSeconds must
+# outlast every in-process budget the pod runs — the rehearsal's AND the run container's — plus the
+# startup allowance, so the process always names the step before Kubernetes kills the pod. Read from
+# the chart DEFAULTS render: the rehearsal carries its own MIGRATION_BUDGET_MINUTES, the run container
+# the run budget, and the deadline is their sum plus the allowance and a minute of grace.
+if [ -f "$defaults_render" ] && python3 - "$defaults_render" "$CHART/values.yaml" <<'PY'
+import sys, yaml
+values = yaml.safe_load(open(sys.argv[2]))["migration"]
+jobs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d and d.get("kind") == "Job"
+        and ((d.get("metadata") or {}).get("labels") or {}).get("app.kubernetes.io/component") == "memex-migration"]
+assert len(jobs) == 1, len(jobs)
+spec = jobs[0]["spec"]
+def budget(name):
+    c = [c for c in (spec["template"]["spec"].get("initContainers") or []) + spec["template"]["spec"]["containers"] if c["name"] == name][0]
+    return int([e["value"] for e in c["env"] if e["name"] == "MIGRATION_BUDGET_MINUTES"][0])
+run, rehearsal = budget("memex-migration"), budget("memex-migration-rehearsal")
+assert run == values["budgetMinutes"] and rehearsal == values["rehearsalBudgetMinutes"], (run, rehearsal)
+want = run * 60 + rehearsal * 60 + int(values["startupAllowanceSeconds"]) + 60
+assert spec["activeDeadlineSeconds"] == want, (spec["activeDeadlineSeconds"], want)
+assert spec["activeDeadlineSeconds"] > (run + rehearsal) * 60 + 60, spec["activeDeadlineSeconds"]
+PY
+then
+  ok "the migration Job's deadline outlasts the rehearsal budget, the run budget and the startup allowance together, so the process names the step first"
+else
+  report "migration deadline: the defaults render must give memex-migration-rehearsal MIGRATION_BUDGET_MINUTES = migration.rehearsalBudgetMinutes, memex-migration = migration.budgetMinutes, and activeDeadlineSeconds = both budgets + migration.startupAllowanceSeconds + 60 (MeshWeaver.Deploy#650)"
+fi
+
 # The session-affinity evidence (MeshWeaver#6825). Read by NAME: the record's typed block must reach
 # the portal Ingress — `affinity: cookie` and the cookie name derived from the typed fields,
 # nginxAnnotations over both, ingress.annotations over everything, the AGIC map NOT rendered — and a
@@ -669,6 +696,30 @@ if [ -d "$DB_CHART" ]; then
     sed 's/^/    /' "$db_out.err"
   fi
 fi
+
+# ---------------------------------------------------------------------------
+# The shared AKS overlay names no model and no tier (MeshWeaver.Deploy#689). Its DeepSeek samples on a
+# CHANGE_ME endpoint reached an instance whose record declared one model and no tiers: four sample
+# AI__Tiers__* values (utility → HTTP 404 DeploymentNotFound), three undeclared catalogue models, and a
+# Roll refused by its drop guard. Models and tiers are an installation's DECLARED values, never a
+# default; a key that seeds either, under config.*, is refused here.
+# ---------------------------------------------------------------------------
+seeded="$(python3 - "$REPO/deploy/aks/values.aks.yaml" 2>&1 <<'PY'
+import re, sys, yaml
+doc = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
+seed = re.compile(r"^(AI__Tiers__.+|[A-Za-z]+__Models__\d+|ModelTier__.+)$", re.IGNORECASE)
+hits = [f"config.{comp}.{k}" for comp, keys in (doc.get("config") or {}).items() if isinstance(keys, dict)
+        for k in keys if seed.match(str(k))]
+print("\n".join(hits))
+sys.exit(3 if hits else 0)  # 3, not 1: an uncaught Python error exits 1
+PY
+)"; seed_rc=$?
+case "$seed_rc" in
+  0) ok "values.aks.yaml seeds no model and no tier — an instance's models are its own declared values" ;;
+  3) report "values.aks.yaml seeds models or tiers (a sample becomes an instance's value — #689):"; sed 's/^/    /' <<< "$seeded" ;;
+  # any other exit is the check itself failing (unreadable file, YAML that does not parse): said as such, never as a finding
+  *) report "the model/tier seed check could not read values.aks.yaml (python exit $seed_rc):"; sed 's/^/    /' <<< "$seeded" ;;
+esac
 
 # ---------------------------------------------------------------------------
 # The boot page (templates/memex-portal/boot-page.yaml): what a browser sees while the portal has no

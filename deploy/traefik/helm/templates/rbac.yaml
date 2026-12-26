@@ -1,0 +1,61 @@
+{{- if .Values.enabled }}
+{{- include "traefik.validate" . }}
+{{- $name := include "traefik.fullname" . }}
+{{- $cluster := include "traefik.clusterName" . }}
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: {{ .Values.ingressClass }}
+  labels: {{- include "traefik.labels" . | nindent 4 }}
+spec:
+  controller: {{ include "traefik.controller" . }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels: {{- include "traefik.labels" . | nindent 4 }}
+---
+# Cluster-wide it reads names only: which namespaces and which ingress classes exist.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $cluster }}
+  labels: {{- include "traefik.labels" . | nindent 4 }}
+rules:
+  - { apiGroups: [""], resources: [namespaces], verbs: [get, list, watch] }
+  - { apiGroups: [networking.k8s.io], resources: [ingressclasses], verbs: [get, list, watch] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $cluster }}
+  labels: {{- include "traefik.labels" . | nindent 4 }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $cluster }} }
+subjects:
+  - { kind: ServiceAccount, name: {{ $name }}, namespace: {{ .Release.Namespace }} }
+{{- range $ns := .Values.namespaces | uniq }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $cluster }}
+  namespace: {{ $ns }}
+  labels: {{- include "traefik.labels" $ | nindent 4 }}
+rules:
+  - { apiGroups: [""], resources: [services, secrets, configmaps], verbs: [get, list, watch] }
+  - { apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [get, list, watch] }
+  - { apiGroups: [networking.k8s.io], resources: [ingresses], verbs: [get, list, watch] }
+  - { apiGroups: [networking.k8s.io], resources: [ingresses/status], verbs: [update] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $cluster }}
+  namespace: {{ $ns }}
+  labels: {{- include "traefik.labels" $ | nindent 4 }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $cluster }} }
+subjects:
+  - { kind: ServiceAccount, name: {{ $name }}, namespace: {{ $.Release.Namespace }} }
+{{- end }}
+{{- end }}

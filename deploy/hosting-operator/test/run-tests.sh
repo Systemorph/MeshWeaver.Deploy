@@ -190,6 +190,52 @@ refuses "dns refuses a host outside its zone" "is not inside zone" \
   env AZ_DNS_RESOURCE_GROUP=rg hosting-dns upsert --zone example.com --host evil.other.com --target 1.2.3.4
 refuses "dns refuses a non-IPv4 target"    "is not an IPv4 address" \
   env AZ_DNS_RESOURCE_GROUP=rg hosting-dns upsert --zone example.com --host a.example.com --target not-an-ip
+# A repoint adds the new address BEFORE it removes the old one, so the name never has none; a re-run finishes a half-done one.
+_dns=$(mktemp -d); cat > "$_dns/az" <<'AZ'
+#!/usr/bin/env bash
+case "$*" in
+  *"${FAKE_FAILS:-never}"*) exit 1 ;;
+  *" delete "*) echo delete >> "$FAKE_LOG.ops" ;;
+  *" list "*)  # as az prints it: every record set of the zone, the field spelled as the CLI's version does
+    jq -n --arg key "${FAKE_KEY:-ARecords}" --arg a "$FAKE_A" '
+      def set($n; $v): {name: $n, ($key): [$v[] | {ipv4Address: .}]};
+      [set("other"; ["198.51.100.9"])] + (if $a == "" then [] elif $a == "empty" then [set("a"; [])] else [set("a"; $a / " ")] end)' ;;
+  *) printf '%s ' "$@" | grep -oE '(add|remove)-record|--ipv4-address [0-9.]+' | paste -sd' ' - >> "$FAKE_LOG.ops" ;;
+esac
+AZ
+chmod +x "$_dns/az"
+DNS_UPSERT="upsert --target 203.0.113.2"
+dns_ops() { : > "$_dns/log.ops"; FAKE_A="$1" FAKE_LOG="$_dns/log" PATH="$_dns:$PATH" AZ_DNS_RESOURCE_GROUP=rg \
+  hosting-dns ${DNS_MODE:-$DNS_UPSERT} --zone example.com --host a.example.com >/dev/null 2>&1; local rc=$?
+  { sed 's/--ipv4-address //g' "$_dns/log.ops"; echo "exit $rc"; } | paste -sd'|' -; }
+dns_case() { local got; got=$(dns_ops "$2"); if [ "$got" = "$3" ]; then ok "$1"; else bad "$1" "got '$got', expected '$3'"; fi; }
+dns_case "dns creates a missing record"            ""                        "add-record 203.0.113.2|exit 0"
+dns_case "dns adds the new address first"          "203.0.113.1"             "add-record 203.0.113.2|remove-record 203.0.113.1|exit 0"
+dns_case "dns finishes a half-done repoint"        "203.0.113.1 203.0.113.2" "remove-record 203.0.113.1|exit 0"
+dns_case "dns keeps a record that is right"        "203.0.113.2"             "exit 0"
+FAKE_KEY=aRecords dns_case "dns reads the older CLI's spelling too" "203.0.113.1" "add-record 203.0.113.2|remove-record 203.0.113.1|exit 0"
+FAKE_KEY=renamed dns_case "dns changes nothing when it cannot find the addresses" "203.0.113.1" "exit 1"
+FAKE_FAILS=" list " dns_case "dns changes nothing when the zone cannot be read" "203.0.113.1" "exit 1"
+DNS_MODE=delete dns_case "dns deletes an existing record"           "203.0.113.1" "delete|exit 0"
+DNS_MODE=delete dns_case "dns deletes a record without an address"  "empty"       "delete|exit 0"
+DNS_MODE=delete dns_case "dns has nothing to delete"                ""            "exit 0"
+dns_case "dns fills a record without an address"   "empty"                   "add-record 203.0.113.2|exit 0"
+FAKE_FAILS=remove-record dns_case "dns fails when the old address stays" "203.0.113.1" "add-record 203.0.113.2|exit 1"
+FAKE_FAILS=add-record dns_case "dns removes nothing when the new one is refused" "203.0.113.1" "exit 1"
+# A rehearsal changes nothing, and where it could not read the zone it says what its plan therefore leaves out.
+dns_dry() { # dns_dry <what> <current> <phrase the output must carry> [phrase it must not carry]
+  local out ops; : > "$_dns/log.ops"
+  out=$(HOSTING_DRY_RUN=true FAKE_A="$2" FAKE_LOG="$_dns/log" PATH="$_dns:$PATH" AZ_DNS_RESOURCE_GROUP=rg \
+    hosting-dns ${DNS_MODE:-$DNS_UPSERT} --zone example.com --host a.example.com 2>&1) || out="exit $? $out"
+  ops=$(cat "$_dns/log.ops")
+  if [ -n "$ops" ] || [[ "$out" == "exit "* ]] || ! grep_in "$out" -qF -- "$3" || { [ -n "${4:-}" ] && grep_in "$out" -qF -- "$4"; }; then
+    bad "$1" "ran '$ops', printed: $out"; else ok "$1"; fi; }
+_unread="a real run removes every other address the name has"
+FAKE_FAILS=" list " dns_dry "dns dry run says an unread zone may mean a removal" "203.0.113.1" "$_unread" "create A record"
+FAKE_FAILS=" list " dns_dry "dns dry run still shows the add when the zone is unread" "203.0.113.1" "DRY-RUN would run: az network dns record-set a add-record"
+dns_dry "dns dry run shows the removal when the zone is read" "203.0.113.1" "remove-record -g rg -z example.com -n a --ipv4-address 203.0.113.1" "$_unread"
+dns_dry "dns dry run plans a create for a missing record" "" "create A record a.example.com" "$_unread"
+FAKE_FAILS=" list " DNS_MODE=delete dns_dry "dns dry run of a delete says the address is unknown" "203.0.113.1" "(currently unknown)" "$_unread"
 refuses "redirect refuses a relative target" "is not an absolute URL" \
   env HOSTING_DRY_RUN=true hosting-redirect suspend --namespace n --host h.example.com --target /paywall
 refuses "deploy refuses a missing values file" "does not exist" \
@@ -4257,6 +4303,62 @@ _mg_create="$(grep -n '^kubectl -n fabrikam create -f -' "$_mg_log" | head -1 | 
   || bad "the Job's status is read after it was created" "$(cat "$_mg_log")"
 rm -rf "$_mg_dir"
 
+# 🚨 Systemorph/Memex#1414: a release applied BEFORE the chart gave its migration Job the portal's placement
+# carries a Job with none, and the roll that would apply the newer chart sits behind this step. The Job then
+# takes the SAME release's portal Deployment's nodeSelector / affinity / tolerations — and only when it
+# declares none of the three itself.
+_mg_portal='{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"memex-portal-deployment","labels":{"app.kubernetes.io/component":"memex-portal"}},"spec":{"template":{"spec":{"nodeSelector":{"workload":"silos"},"tolerations":[{"key":"workload","operator":"Equal","value":"silos","effect":"NoSchedule"}],"containers":[{"name":"memex-portal","image":"cr.example.test/memex-portal-ai:1"}]}}}}'
+_mg_new; echo succeeded > "$_mg_dir/outcome"
+jq --argjson p "$_mg_portal" '.items += [$p]' "$MG_FIXTURES/rendered.json" > "$_mg_dir/rendered.json"
+_mg_out="$(_mg_run env)"; _mg_rc=$?
+_mg_c="$_mg_dir/created.json"
+if [ "$_mg_rc" -eq 0 ] && [ "$(jq -c '.spec.template.spec.nodeSelector' "$_mg_c")" = '{"workload":"silos"}' ] \
+   && [ "$(jq -r '.spec.template.spec.tolerations[0].value' "$_mg_c")" = "silos" ] \
+   && [ "$(jq -r '.spec.template.spec.affinity' "$_mg_c")" = "null" ] \
+   && [ "$(jq -r '.spec.template.spec.containers[0].image' "$_mg_c")" = "$_mg_img" ] \
+   && grep_in "$_mg_out" -q "placement the release's Job declares none"; then
+  ok "a release Job with NO placement runs on the release's portal Deployment's nodeSelector and tolerations, and says so"
+else
+  bad "a placement-less release Job inherits the portal's placement" "rc=${_mg_rc} out: ${_mg_out} job: $(cat "$_mg_c" 2>/dev/null)"
+fi
+rm -rf "$_mg_dir"
+# negative control: a Job that declares its own placement keeps it — the portal's is never merged over it
+_mg_new; echo succeeded > "$_mg_dir/outcome"
+jq --argjson p "$_mg_portal" '.items += [$p] | (.items[] | select(.kind=="Job") | .spec.template.spec.nodeSelector) = {"workload":"db"}' \
+  "$MG_FIXTURES/rendered.json" > "$_mg_dir/rendered.json"
+_mg_out="$(_mg_run env)"; _mg_rc=$?
+_mg_c="$_mg_dir/created.json"
+if [ "$_mg_rc" -eq 0 ] && [ "$(jq -c '.spec.template.spec.nodeSelector' "$_mg_c")" = '{"workload":"db"}' ] \
+   && [ "$(jq -r '.spec.template.spec.tolerations' "$_mg_c")" = "null" ] && ! grep_in "$_mg_out" -q "placement the release's Job"; then
+  ok "a release Job that declares its own placement keeps it — nothing of the portal's is merged over it"
+else
+  bad "a Job's own placement wins" "rc=${_mg_rc} out: ${_mg_out} job: $(cat "$_mg_c" 2>/dev/null)"
+fi
+rm -rf "$_mg_dir"
+# an explicit EMPTY affinity counts as none, the same as an empty nodeSelector or tolerations list
+_mg_new; echo succeeded > "$_mg_dir/outcome"
+jq --argjson p "$_mg_portal" '.items += [$p] | (.items[] | select(.kind=="Job") | .spec.template.spec.affinity) = {}' \
+  "$MG_FIXTURES/rendered.json" > "$_mg_dir/rendered.json"
+_mg_out="$(_mg_run env)"; _mg_rc=$?
+_mg_c="$_mg_dir/created.json"
+if [ "$_mg_rc" -eq 0 ] && [ "$(jq -c '.spec.template.spec.nodeSelector' "$_mg_c")" = '{"workload":"silos"}' ] \
+   && grep_in "$_mg_out" -q "placement the release's Job declares none"; then
+  ok "an explicit empty affinity counts as no placement — the Job still inherits the portal's"
+else
+  bad "an empty affinity is no placement" "rc=${_mg_rc} out: ${_mg_out} job: $(cat "$_mg_c" 2>/dev/null)"
+fi
+rm -rf "$_mg_dir"
+# and with no portal Deployment in the release, the Job is created exactly as before (no placement keys)
+_mg_new; echo succeeded > "$_mg_dir/outcome"
+_mg_out="$(_mg_run env)"; _mg_rc=$?
+_mg_c="$_mg_dir/created.json"
+if [ "$_mg_rc" -eq 0 ] && [ "$(jq -c '.spec.template.spec | [.nodeSelector, .affinity, .tolerations]' "$_mg_c")" = '[null,null,null]' ]; then
+  ok "a release with no portal Deployment adds no placement to the Job"
+else
+  bad "no portal Deployment, no placement" "rc=${_mg_rc} job: $(cat "$_mg_c" 2>/dev/null)"
+fi
+rm -rf "$_mg_dir"
+
 # already succeeded for this tag → reported, never re-run
 _mg_new; echo succeeded > "$_mg_dir/job-state"
 _mg_out="$(_mg_run env)"; _mg_rc=$?
@@ -4602,13 +4704,13 @@ _mg_out="$(_mg_run env HOSTING_MIGRATE_SNAPSHOT_AFTER=0 HOSTING_MIGRATE_SNAPSHOT
 _mgd_err="$(grep -m1 '^hosting-migrate: ERROR:' <<< "$_mg_out")"
 if [ "$_mg_rc" -eq 1 ] \
    && grep_in "$_mgd_err" -q 'Cause: Job Failed: DeadlineExceeded — Job was active longer than specified deadline' \
-   && grep_in "$_mgd_err" -Fq "pod ${_mg_job}-dl001 (phase Pending) stuck in init container wait-for-postgres: running (as last seen "; then
-  ok "a Job past its deadline names WHERE its reaped pod was stuck, from the last snapshot"
+   && grep_in "$_mgd_err" -Fq "pod ${_mg_job}-dl001 (phase Pending, node aks-system-1234-vmss000000) stuck in init container wait-for-postgres: running (as last seen "; then
+  ok "a Job past its deadline names WHERE its reaped pod was stuck — container AND node — from the last snapshot"
 else
   bad "a deadline-killed Job's ERROR line names where the pod was stuck" "rc=${_mg_rc} error line: ${_mgd_err} out: ${_mg_out}"
 fi
 if grep_in "$_mg_out" -q 'reaped, or never created) — as last seen while waiting' \
-   && grep_in "$_mg_out" -Fq "  pod ${_mg_job}-dl001: phase Pending" \
+   && grep_in "$_mg_out" -Fq "  pod ${_mg_job}-dl001: phase Pending on node aks-system-1234-vmss000000" \
    && grep_in "$_mg_out" -Fq '    init container wait-for-postgres: running' \
    && grep_in "$_mg_out" -Fq "pod/${_mg_job}-dl001 Normal Pulled" \
    && grep_in "$_mg_out" -Fq "  last lines of pod/${_mg_job}-dl001, read " \
@@ -4873,6 +4975,55 @@ refuses_hard "an ARM read the identity may not make is REFUSED by name, not 'not
   env PATH="$AU_STUBS:$PATH" HOSTING_AKS_FIXTURE="$_au_fix" HOSTING_AKS_STATE="$_au_state" HOSTING_UPGRADE_STATE="$_au_state" \
   hosting-aks-upgrade facts --resource-group memex-aks-rg --cluster example-aks
 
+# MeshWeaver.Deploy#711: a namespace's pod list over the kernel's 128 KiB single-argument limit. Handed to
+# jq through argv it was E2BIG — jq never ran, the row was empty, and facts printed an EMPTY aks_facts=
+# and exited 0. 40 pods with a 4 KiB env each ≈ 200 KiB of kubectl JSON.
+_au_new
+jq --arg pad "$(head -c 4096 /dev/zero | tr '\0' x)" '.items[0] as $p0
+  | .items = [range(0; 40) | . as $i | $p0 | .metadata.name = "memex-portal-big-\($i)"
+      | .spec.containers[0].env = [{name: "PAD", value: $pad}]]' "$AU_FIXTURES/pods-memex.json" > "$_au_fix/pods-memex.json"
+_au_big="$(wc -c < "$_au_fix/pods-memex.json" | tr -d ' ')"
+_au_out="$(_au facts)"; _au_rc=$?
+_au_facts="$(printf '%s\n' "$_au_out" | sed -n 's/.*::hosting:: aks_facts=//p' | base64 -d 2>/dev/null)"
+if [ "$_au_big" -gt 131072 ] && [ "$_au_rc" -eq 0 ] && [ "$(jq -r '.portals[0].pods | length' <<<"$_au_facts" 2>/dev/null)" = "40" ] \
+   && ! grep_in "$_au_out" -q "Argument list too long"; then
+  ok "a pod list over 128 KiB (${_au_big} bytes) reaches the facts whole — no kubectl document goes to jq through argv (#711)"
+else
+  bad "a pod list over 128 KiB reaches the facts whole (#711)" "size=${_au_big} rc=${_au_rc} pods=$(jq -r '.portals[0].pods | length' <<<"$_au_facts" 2>&1) out=$(printf '%s' "$_au_out" | tail -5)"
+fi
+_au_out="$(_au gate --strict)"; _au_rc=$?
+if [ "$_au_rc" -eq 0 ] && grep_in "$_au_out" -q "::hosting:: aks_gate=healthy" && grep_in "$_au_out" -q "healthy: 1 portal(s) converged"; then
+  ok "the gate reads the same 128 KiB+ pod list — its portal counted, not dropped (#711)"
+else
+  bad "the gate reads the same 128 KiB+ pod list (#711)" "rc=${_au_rc} out=$(printf '%s' "$_au_out" | tail -5)"
+fi
+
+# #711, the swallowed half: a portal row that cannot be composed is FATAL — facts exits non-zero and
+# reports NO aks_facts line, rather than an empty one that looks like a read.
+_au_new
+printf '{"items": [ not json' > "$_au_fix/pods-memex.json"
+_au_out="$(_au facts)"; _au_rc=$?
+if [ "$_au_rc" -ne 0 ] && ! grep_in "$_au_out" -q "aks_facts=" && grep_in "$_au_out" -q "hosting-aks-upgrade: ERROR: "; then
+  ok "a portal row that cannot be composed stops facts with an ERROR and no aks_facts line (#711)"
+else
+  bad "a portal row that cannot be composed stops facts (#711)" "rc=${_au_rc} out=$(printf '%s' "$_au_out" | tail -5)"
+fi
+_au_out="$(_au gate --strict)"; _au_rc=$?
+if [ "$_au_rc" -ne 0 ] && ! grep_in "$_au_out" -q "aks_gate=healthy"; then
+  ok "the gate does not call a cluster healthy over a portal row it could not compose (#711)"
+else
+  bad "the gate does not call a cluster healthy over an uncomposed row (#711)" "rc=${_au_rc} out=$(printf '%s' "$_au_out" | tail -5)"
+fi
+# …and an EMPTY pod list (a read that answered nothing) is not slurped into a row of nulls.
+_au_new
+: > "$_au_fix/pods-memex.json"
+_au_out="$(_au facts)"; _au_rc=$?
+if [ "$_au_rc" -ne 0 ] && ! grep_in "$_au_out" -q "aks_facts=" && grep_in "$_au_out" -q "is empty — nothing was read into it"; then
+  ok "an EMPTY pod list stops facts by name — never a portal row of nulls (#711)"
+else
+  bad "an EMPTY pod list stops facts by name (#711)" "rc=${_au_rc} out=$(printf '%s' "$_au_out" | tail -5)"
+fi
+
 # the pre-flight gate
 _au_new
 emits "gate --strict passes a converged, healthy cluster" "::hosting:: aks_gate=healthy" \
@@ -4951,6 +5102,65 @@ if ! grep -q -- '--resolve' "$_au_state/curl.log" 2>/dev/null && grep_in "$_au_o
 else
   bad "a malformed published address never reaches curl" "curl: $(cat "$_au_state/curl.log" 2>/dev/null) / ${_au_out}"
 fi
+
+# 🚨 #685: only the hosts the PORTAL serves are probed. A namespace also holds other services' Ingresses (a
+# webhook intake answering 403, the tailnet coordinator, the registry) and redirect-only hosts (301); a non-200
+# from one of those refused every plan for a healthy fleet.
+_au_new
+jq '.items += [
+      {metadata: {name: "hooks"}, spec: {rules: [{host: "hooks.example.test", http: {paths: [{path: "/", backend: {service: {name: "webhook-intake"}}}]}}]}},
+      {metadata: {name: "old-name", annotations: {"nginx.ingress.kubernetes.io/permanent-redirect": "https://memex.example.test"}},
+       spec: {rules: [{host: "old.example.test", http: {paths: [{path: "/", backend: {service: {name: "memex-portal-service"}}}]}}]}}]' \
+  "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+echo 403 > "$_au_fix/health/hooks.example.test"; echo 301 > "$_au_fix/health/old.example.test"
+_au_out="$(_au gate --strict)"; _au_rc=$?
+if [ "$_au_rc" -eq 0 ] && grep_in "$_au_out" -q "::hosting:: aks_gate=healthy" \
+   && grep -q 'https://memex.example.test/health' "$_au_state/curl.log" 2>/dev/null \
+   && ! grep -q -e 'hooks.example.test' -e 'old.example.test' "$_au_state/curl.log" \
+   && grep_in "$_au_out" -q "hooks.example.test: not served by the portal" && grep_in "$_au_out" -q "old.example.test: not served by the portal"; then
+  ok "only the portal's own hosts are probed: another service's Ingress and a redirect host are skipped, and SAID"
+else
+  bad "only the portal's own hosts are probed" "rc=${_au_rc} curl: $(cat "$_au_state/curl.log" 2>/dev/null) / ${_au_out}"
+fi
+# …and a namespace whose Ingresses name hosts but NONE routes to the portal (a renamed backend) is red, never
+# "nothing to probe → healthy"
+_au_new
+jq '.items[0].spec.rules[0].http.paths[0].backend.service.name = "renamed-portal-service"' "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+refuses "a namespace with Ingress hosts but none routed to the portal is refused, not called healthy" "routes to memex-portal-service" \
+  env PATH="$AU_STUBS:$PATH" HOSTING_AKS_FIXTURE="$_au_fix" HOSTING_AKS_STATE="$_au_state" HOSTING_UPGRADE_STATE="$_au_state" \
+  hosting-aks-upgrade gate --strict --resource-group memex-aks-rg --cluster example-aks
+# 🚨 #733: a portal served only through a rule with NO host left hosts AND other_hosts empty (both lists drop a
+# hostless rule), so the guard above never fired and the gate called an unread portal healthy
+_au_new
+jq '.items[0].spec.rules[0] |= del(.host)' "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+refuses "a portal served only through a hostless Ingress rule is refused, not called healthy" "through a rule with no host" \
+  env PATH="$AU_STUBS:$PATH" HOSTING_AKS_FIXTURE="$_au_fix" HOSTING_AKS_STATE="$_au_state" HOSTING_UPGRADE_STATE="$_au_state" \
+  hosting-aks-upgrade gate --strict --resource-group memex-aks-rg --cluster example-aks
+# …and a hostless portal rule BESIDE a probed portal host is red too: the catch-all's /health is still unread
+_au_new
+jq '.items += [{metadata: {name: "catch-all"}, spec: {rules: [{host: "", http: {paths: [{path: "/", backend: {service: {name: "memex-portal-service"}}}]}}]}}]' \
+  "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+refuses "a hostless portal rule beside a named portal host is refused, naming the Ingress" "with no host: catch-all" \
+  env PATH="$AU_STUBS:$PATH" HOSTING_AKS_FIXTURE="$_au_fix" HOSTING_AKS_STATE="$_au_state" HOSTING_UPGRADE_STATE="$_au_state" \
+  hosting-aks-upgrade gate --strict --resource-group memex-aks-rg --cluster example-aks
+# negative control: a hostless rule routing to ANOTHER backend is not the portal's and does not refuse the gate
+_au_new
+jq '.items += [{metadata: {name: "default-backend"}, spec: {rules: [{http: {paths: [{path: "/", backend: {service: {name: "webhook-intake"}}}]}}]}}]' \
+  "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+_au_out="$(_au gate --strict)"; _au_rc=$?
+if [ "$_au_rc" -eq 0 ] && grep_in "$_au_out" -q "::hosting:: aks_gate=healthy"; then
+  ok "negative control: a hostless rule to another backend leaves a healthy portal healthy"
+else
+  bad "a hostless rule to another backend leaves a healthy portal healthy" "rc=${_au_rc} ${_au_out}"
+fi
+# negative control: a portal-served host that is unhealthy still refuses
+_au_new
+jq '.items += [{metadata: {name: "memex-portal-grpc"}, spec: {rules: [{host: "grpc.example.test", http: {paths: [{path: "/", backend: {service: {name: "memex-portal-service"}}}]}}]}}]' \
+  "$AU_FIXTURES/ingress-memex.json" > "$_au_fix/ingress-memex.json"
+echo 503 > "$_au_fix/health/grpc.example.test"
+refuses "negative control: a second PORTAL host answering 503 still refuses the gate" "health answers 503" \
+  env PATH="$AU_STUBS:$PATH" HOSTING_AKS_FIXTURE="$_au_fix" HOSTING_AKS_STATE="$_au_state" HOSTING_UPGRADE_STATE="$_au_state" \
+  hosting-aks-upgrade gate --strict --resource-group memex-aks-rg --cluster example-aks
 
 # the hops
 _au_new
@@ -7099,6 +7309,26 @@ if command -v openssl >/dev/null 2>&1; then
   case "$_sa_out" in *"enrol_fact key=clientId value=0e5a1d2c-0000-4000-8000-0000000000b1"*"enrol_fact key=tenant value=00000000-0000-4000-8000-0000000000aa"*"enrol_fact key=redirectUris value=https://studio-2.net.example.com/signin-microsoft,"*"https://localhost:8443/signin-microsoft"*) ok "…reported: clientId, tenant and the redirect URIs as enrolment facts" ;; *) bad "per-machine facts" "said: ${_sa_out}" ;; esac
   case "$_sa_out" in *"::hosting:: signin_app=created"*"::hosting:: signin_secret=sealed"*) ok "…and signin_app=created, signin_secret=sealed" ;; *) bad "per-machine outcome facts" "said: ${_sa_out}" ;; esac
   rm -rf "$_sa_state"
+
+  # #668: the create of the principal lands on a replica that has not seen the new app yet — Graph answers "the
+  # backing application … must in the local tenant". That is replication, never a right: waited out, then created.
+  # A `sleep` stub ahead of the az stub: the script's own 10 s ticks are counted, not slept, so the reported
+  # seconds are the script's real arithmetic and the suite stays fast.
+  SA_SLEEP="$(mktemp -d)"; printf '#!/usr/bin/env bash\necho "sleep $*" >> "%s/slept"\n' "$SA_SLEEP" > "$SA_SLEEP/sleep"; chmod +x "$SA_SLEEP/sleep"
+  SA_STUBS_SAVED="$SA_STUBS"; SA_STUBS="$SA_SLEEP:$SA_STUBS"
+  sa HOSTING_SA_SP_LAG=2 -- "${PM_ARGS[@]}"
+  [ "$_sa_rc" -eq 0 ] && [ "$(grep -c 'ad sp create' "$_sa_state/az.log")" -eq 3 ] && [ "$(grep -c '^sleep 10$' "$SA_SLEEP/slept")" -eq 2 ] \
+    && case "$_sa_out" in *"waited    20 s for Graph to replicate app"*"created   the service principal"*) true ;; *) false ;; esac \
+    && ok "per-machine app: a principal create refused as 'backing application … local tenant' is replication — retried until it lands" \
+    || bad "sp create replication retry" "exited ${_sa_rc}: ${_sa_out} az saw: $(cat "$_sa_state/az.log")"
+  rm -rf "$_sa_state"
+  : > "$SA_SLEEP/slept"
+  sa HOSTING_SA_APPS=0e5a1d2c-0000-4000-8000-0000000000c5 HOSTING_SA_SP_LAG=99 HOSTING_GRAPH_REPLICATION_WAIT=30 -- "${PM_ARGS[@]}"
+  SA_STUBS="$SA_STUBS_SAVED"
+  [ "$_sa_rc" -ne 0 ] && [ "$(grep -c '^sleep 10$' "$SA_SLEEP/slept")" -eq 3 ] && case "$_sa_out" in *"Graph replication: app 0e5a1d2c-0000-4000-8000-0000000000c5"*"after 30 s"*"not a missing right"*) case "$_sa_out" in *"needs Microsoft Graph Application.ReadWrite.OwnedBy"*) false ;; *) true ;; esac ;; *) false ;; esac \
+    && ok "…past the wait (a found app too: 3 × 10 s against a 30 s bound) it fails naming Graph replication and the real seconds, never the permission" \
+    || bad "sp create replication message" "exited ${_sa_rc}: ${_sa_out} slept: $(cat "$SA_SLEEP/slept")"
+  rm -rf "$_sa_state" "$SA_SLEEP"
 
   # Found (idempotent): an app of that name exists with a foreign URI; the missing ones are ADDED, the existing kept.
   sa HOSTING_SA_APPS=0e5a1d2c-0000-4000-8000-0000000000c3 HOSTING_SA_REDIRECTS="https://keep.example.test/signin-microsoft" HOSTING_SA_SP=1 -- "${PM_ARGS[@]}"

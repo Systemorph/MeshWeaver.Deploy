@@ -25,7 +25,8 @@ FROM ${SDK_IMAGE} AS build
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
 # The platform's build files and sources — read, never vendored into this repository.
 COPY --from=platform Directory.Build.props Directory.Packages.props nuget.config global.json \
-     MeshWeaverModulePackageVersion.targets MeshWeaverSurfaceManifest.targets /platform/
+     MeshWeaverModulePackageVersion.targets MeshWeaverSurfaceManifest.targets \
+     BannedSymbols*.txt /platform/
 COPY --from=platform src /platform/src
 COPY --from=platform test /platform/test
 WORKDIR /svc

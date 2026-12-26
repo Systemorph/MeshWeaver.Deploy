@@ -146,6 +146,28 @@ class GraphError(Exception):
         self.status = status
 
 
+def name_key(name):
+    """A display name with every dash (hyphen, en dash, em dash, minus …) read as '-' and whitespace collapsed: the
+    form two names a person cannot tell apart in a portal share."""
+    return " ".join(re.sub(r"[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D-]", "-", name or "").split()).casefold()
+
+
+def held_token_names(tokens, declared):
+    """What the AWAITING line says about the tokens Intune DOES hold. A token's name is not a secret (the token is),
+    so the names are listed: an exact-name match that fails silently on an em dash typed as a hyphen is the defect
+    this exists for (MeshWeaver.Deploy#670). A name that differs only in dashes or whitespace is called out; it is
+    still not taken for the declared one — the declared name is the contract, renaming one side is a person's call."""
+    names = sorted({t.get("tokenName") or "" for t in tokens} - {""})
+    if not names:
+        return "Intune holds no enrollment program token yet"
+    near = [n for n in names if name_key(n) == name_key(declared)]
+    said = "Intune holds: " + ", ".join(f'"{n}"' for n in names)
+    if near:
+        said += (f' — "{near[0]}" differs from the declared name only in dashes or whitespace: rename the token in '
+                 "Intune or declare its name in the spec")
+    return said
+
+
 def short(i):
     return (i or "")[:8] + ("…" if i and len(i) > 8 else "")
 
@@ -349,6 +371,12 @@ def validate(spec, spec_dir):
             for k, v in keys.items():
                 if k.startswith("GpuWiredReserveMb") and (isinstance(v, bool) or not isinstance(v, int) or v < 4096):
                     p.append(f"{w}: keys.{k} must be a whole number of MiB of at least 4096 (the bootstrap keeps it from the GPU)")
+            # the Macs that run no local stack (bootstrap 1.18.0): machine ids as the bootstrap derives them (lower-case host
+            # names) — anything else would match no Mac, and the stack would be started again in silence
+            if "NoLocalStackOn" in keys:
+                hosts = keys["NoLocalStackOn"]
+                if not isinstance(hosts, list) or not hosts or not all(isinstance(x, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", x) for x in hosts):
+                    p.append(f"{w}: keys.NoLocalStackOn must be a non-empty list of machine ids (lower-case letters, digits, hyphens; omit it when every Mac runs a local stack)")
             # the bootstrap's pin for the fleet loader (it travels in the profile: minutes, not the agent's 8 h)
             if ("BootstrapCommit" in keys) != ("BootstrapSha256" in keys):
                 p.append(f"{w}: keys.BootstrapCommit and keys.BootstrapSha256 go together (the loader verifies one by the other)")
@@ -1277,7 +1305,8 @@ class Reconcile:
             self.pending += 1
             self.line("AWAITING", what, "awaiting the ABM token — no enrollment program token of this name in Intune "
                       "(the owner exchanges it in two portals: Intune's public key → an ABM MDM server, its server token "
-                      "back to Intune, named exactly as declared)", "nothing")
+                      "back to Intune, named exactly as declared); " + held_token_names(self.g.list(DEP), tok["tokenName"]),
+                      "nothing")
             for pr in ep["profiles"]:
                 self.pending += 1
                 self.line("AWAITING", f"enrollment profile {pr['key']} \"{pr['displayName']}\"", "waits for the ABM token",
@@ -1920,6 +1949,14 @@ def self_test():
         gpu["customProfiles"][0]["keys"]["GpuWiredReserveMbMacStudio"] = badv
         v = validate(gpu, ".")
         expect(f"validate: GpuWiredReserveMbMacStudio = {badv!r} is refused (whole MiB, at least 4096)", any("GpuWiredReserveMbMacStudio" in x for x in v), v)
+    bare = copy.deepcopy(spec)
+    bare["customProfiles"][0]["keys"]["NoLocalStackOn"] = ["studio-2", "studio-3"]
+    expect("validate: NoLocalStackOn with machine ids passes", not validate(bare, "."), validate(bare, "."))
+    expect("validate: …and travels as the comma-separated string the bootstrap reads", build_plist(bare["customProfiles"][0])["PayloadContent"][0].get("NoLocalStackOn") == "studio-2,studio-3")
+    for badv in ("studio-2", [], ["Studio-2"], [2], ["a,b"]):
+        bare["customProfiles"][0]["keys"]["NoLocalStackOn"] = badv
+        v = validate(bare, ".")
+        expect(f"validate: NoLocalStackOn = {badv!r} is refused (a list of machine ids)", any("NoLocalStackOn" in x for x in v), v)
     cls = copy.deepcopy(spec)
     cls["customProfiles"][0]["keys"]["AcceptJobsMacStudio"] = False
     expect("validate: AcceptJobsMacStudio = false passes", not validate(cls, "."), validate(cls, "."))
@@ -2115,6 +2152,18 @@ def self_test():
     rc, lines, g = run(wrong_name, False, ade)
     expect("ADE (negative control): a token of ANOTHER name is not taken for the declared one — still AWAITING",
            rc == 0 and any(ln.startswith("AWAITING") for ln in lines), lines)
+    expect("ADE: the AWAITING line names the tokens Intune holds (#670), and says when it holds none",
+           any(ln.startswith("AWAITING") and '"Some other token"' in ln and "differs" not in ln for ln in lines)
+           and any(ln.startswith("AWAITING") and "holds no enrollment program token" in ln
+                   for ln in run(copy.deepcopy(base), False, ade)[1]), lines)
+    hyphen = copy.deepcopy(base)
+    hyphen["dep"] = {"t0": {"id": "t0", "tokenName": "Fleet -  Apple Business Manager", "tokenExpirationDateTime": "2099-01-01T00:00:00Z"}}
+    rc, lines, g = run(hyphen, True, ade)
+    expect("ADE: a token whose name differs only in a hyphen for the em dash (and whitespace) is called out by name on "
+           "the AWAITING line, and is still not taken for the declared one — nothing written",
+           rc == 0 and not any(DEP in w[1] for w in g.writes)
+           and any(ln.startswith("AWAITING") and '"Fleet -  Apple Business Manager"' in ln
+                   and "only in dashes or whitespace" in ln for ln in lines), lines)
 
     def with_token(**over):
         t = copy.deepcopy(base)

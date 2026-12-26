@@ -172,6 +172,8 @@ Environment (rendered by the chart from `buildHosts.*`):
                                jobs opt-in and ceilings (MeshWeaver.Plugins Hosting/BackLease §13.2) — control refuses an
                                unnamed claim on a leased channel (`mac`). Unset = the claim names no machine; a value that
                                is not a lower-case DNS label of at most 32 characters is REFUSED at start-up, never dropped
+  MW_BUILD_STAGE_STOP_GRACE_SECONDS  a TIMED-OUT stage is sent SIGTERM inside its sandbox and given this long to run its
+                               EXIT trap (the diagnostics hand-back) before its tree is killed             default 60
   MW_BUILD_CACHE               the shared cache volume                    default /cache
   MW_BUILD_WORK                the per-run work root                       default /work
   MW_BUILD_READY_FILE          written once the host is staged (readiness) default /tmp/build-host-ready
@@ -277,7 +279,61 @@ MSBUILD = re.compile(
 WFCMD = re.compile(r"^::(?P<sev>error|warning)(?:\s+(?P<props>[^:]*))?::(?P<msg>.*)$")
 CODE_IN_MSG = re.compile(r"^(?P<code>[A-Z]{2,}\d{2,})\b[:\s]*(?P<rest>.*)$")
 # vstest console: `  Passed Ns.Class.Test [12 ms]` / `  Failed …` / `  Skipped …`
-VSTEST = re.compile(r"^\s*(?P<o>Passed|Failed|Skipped)\s+(?P<test>[^\s\[][^\[]*?)\s*(?:\[(?P<d>[^\]]*)\])?\s*$")
+# 🚨 NOT a test: a tool's own `Failed to …` sentence. NuGet prints `  Failed to download package 'X' from '…'` on a
+# transient download timeout it then retries, and that line was counted as a failed test named "to download package …"
+# (MeshWeaver.Deploy#658). No fully-qualified test name begins with the word `to`/`while`.
+# 🚨 A RESULT CARRIES ITS DURATION: vstest prints every outcome as `<Outcome> <test> [<duration>]`, and that bracket is
+# what tells a result from a log message that merely starts with the word. ASP.NET Core's connection manager logs
+# `      Failed disposing connection <id>.` when a test host tears a socket down; with the bracket optional it was
+# counted as a failed test named "disposing connection <id>." — five of them turned an exit-0 portal-hosts stage red
+# (MeshWeaver.Deploy#738). The duration must READ as one (`12 ms`, `< 1 ms`, `1 s`, `2m 3s`), never any bracket.
+_DURATION = r"<?\s*\d[\d.]*\s*(?:ms|s|m|h)(?:\s+\d[\d.]*\s*(?:ms|s|m|h))*"
+# vstest leaves the bracket out when the duration is ZERO (its console logger formats none for a default TimeSpan),
+# which is what a skipped test usually reports. A bare line therefore still counts, but only when its name is
+# one fully-qualified identifier (`Ns.Class.Method`, optionally with `(args)`). A log sentence has spaces before any
+# parenthesis, and `disposing connection <id>.` is not a dotted name.
+# 🚨 …and only in vstest's OWN layout (MeshWeaver.Deploy#740). A method-call-shaped log line such as
+# `Failed Some.Component.Dispose(circuit: 'x')` has EXACTLY the shape of an xunit theory name (`Case(c: 'x')` — xunit
+# names every argument and formats a char as `'x'`), so no argument grammar can tell the two apart. What does is who
+# wrote the line: vstest's console logger prefixes every result with exactly TWO spaces (its fixed result prefix), a
+# Microsoft.Extensions.Logging console message line is indented by six and a plain Console line by none. So the bare
+# form must start with exactly two spaces, and its arguments must be ONE balanced, quote-aware group ending the line
+# (`Case(x: "a (b")` is one group, nested calls to ANY depth too; `Foo(a) and Bar(b)` is not — Python's `re` cannot
+# recurse, so the regex only reads the quoted tail and `_balanced_args` checks the nesting). A two-space log line shaped like a qualified call
+# stays indistinguishable from a result — the bracketed form, which carries a duration, has no such residue.
+_BARE_QUOTED = r"""(?:[^"'\\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
+_BARE_ARGS = r"\(" + _BARE_QUOTED + r"*\)"   # quote-aware; that the parentheses BALANCE is _balanced_args' job
+VSTEST = re.compile(r"^(?:\s*(?P<o>Passed|Failed|Skipped)\s+(?!(?:to|while)\s)(?P<test>[^\s\[].*?)\s*\[(?P<d>"
+                    + _DURATION + r")\]|  (?P<ob>Passed|Failed|Skipped) (?P<bare>[A-Za-z_][\w`]*(?:\.[\w`<>+-]+)+(?:"
+                    + _BARE_ARGS + r")?))\s*$")
+
+
+def _balanced_args(name: str) -> bool:
+    """A bare result's `(args)` tail is ONE group: outside quotes the parentheses never close before the end and
+    close exactly at it. `Case(x: Wrap(Inner(1)))` → True; `Dispose(a) then Run(b)` and `Dispose(a))` → False."""
+    k = name.find("(")
+    if k < 0:
+        return True
+    depth, quote, esc = 0, "", False
+    for pos, ch in enumerate(name[k:], k):
+        if quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return pos == len(name) - 1
+    return False
+
+
 # xunit (v2/v3 console): `    Ns.Class.Test [FAIL]`
 XUNIT = re.compile(r"^\s*(?P<test>\S[^\[]*?)\s+\[(?P<o>FAIL|PASS|SKIP)\]\s*$")
 SUMMARY = re.compile(r"^\s*((Passed|Failed|Skipped)!\s+-|Total tests:|=== TEST EXECUTION SUMMARY ===|Test Run (Successful|Failed|Aborted))")
@@ -495,8 +551,10 @@ class OutputParser:
             return out
 
         m = VSTEST.match(line)
+        if m and m.group("bare") and not _balanced_args(m.group("bare")):
+            m = None
         if m and not SUMMARY.match(line):
-            return self._test(m.group("o"), m.group("test"), m.group("d"))
+            return self._test(m.group("o") or m.group("ob"), m.group("test") or m.group("bare"), m.group("d"))
         m = XUNIT.match(line)
         if m:
             return self._test(m.group("o"), m.group("test"), None)
@@ -5742,6 +5800,11 @@ class Host:
             self.run_deadline = float(env.get("MW_BUILD_RUN_DEADLINE_SECONDS", str(DEFAULT_RUN_DEADLINE)) or DEFAULT_RUN_DEADLINE)
         except ValueError:
             self.run_deadline = float(DEFAULT_RUN_DEADLINE)
+        # A timed-out stage's last chance to hand back its diagnostics (_kill): SIGTERM inside the sandbox, then this long.
+        try:
+            self.stop_grace = max(0.0, float(env.get("MW_BUILD_STAGE_STOP_GRACE_SECONDS", "") or DEFAULT_STAGE_STOP_GRACE_SECONDS))
+        except ValueError:
+            self.stop_grace = DEFAULT_STAGE_STOP_GRACE_SECONDS
         # Fan-out: how many of a `parallel` run's stages may be in flight at once (checked against the cgroup at start).
         self.stage_slots_text = (env.get("MW_BUILD_STAGE_SLOTS", "1") or "1").strip()
         try:
@@ -7776,6 +7839,7 @@ class Host:
         threading.Thread(target=reader, daemon=True).start()
         deadline = started + st["timeoutMinutes"] * 60
         timed_out = False
+        asked = 0                                   # processes inside the sandbox a timeout asked to stop (_kill)
 
         try:
             while True:
@@ -7785,7 +7849,7 @@ class Host:
                 except queue.Empty:
                     if self.clock() > deadline and not timed_out:
                         timed_out = True
-                        _kill(proc)
+                        asked = _kill(proc, self.stop_grace)
                     sink.add([])
                     continue
                 if ln is None:
@@ -7793,7 +7857,7 @@ class Host:
                 sink.add(parser.feed(ln))
                 if self.clock() > deadline and not timed_out:
                     timed_out = True
-                    _kill(proc)
+                    asked = _kill(proc, self.stop_grace)
             # EOF is NOT exit: a stage can close its stdout and keep running. The deadline holds
             # until the process tree is gone, and the events keep flowing meanwhile.
             while True:
@@ -7805,7 +7869,7 @@ class Host:
                     sink.add([])
                     if self.clock() > deadline and not timed_out:
                         timed_out = True
-                        _kill(proc)
+                        asked = _kill(proc, self.stop_grace)
         except Lost:
             _kill(proc)
             raise
@@ -7817,11 +7881,20 @@ class Host:
             self.deliver(sink)
             return False
         events = parser.finish()
-        ok = rc == 0 and not timed_out
+        # 🚨 A COUNTED failed test reds the stage whatever the exit code (MeshWeaver.Deploy#658; "timeouts ARE test
+        # failures"): a runner that swallows a failure, or a script that ends `|| true`, must never turn it green.
+        failed_tests = parser.tests["failed"]
+        ok = rc == 0 and not timed_out and failed_tests == 0
         if not ok and parser.errors == 0 and parser.tests["failed"] == 0:
             # nothing structured explains the failure — the tail is the evidence
             events += [{"kind": "line", "text": "│ " + t} for t in parser.tail if t.strip()]
-        note = f"timed out after {st['timeoutMinutes']:g} min" if timed_out else ""
+        note = ""
+        if timed_out:
+            note = (f"timed out after {st['timeoutMinutes']:g} min — {asked} process(es) inside the sandbox asked to stop "
+                    f"(SIGTERM) and given up to {self.stop_grace:g} s to hand back diagnostics" if asked
+                    else f"timed out after {st['timeoutMinutes']:g} min — killed (nothing inside the sandbox was asked to stop first)")
+        if rc == 0 and not timed_out and failed_tests:
+            note = f"{failed_tests} test(s) failed although the stage exited 0 — a counted failure is red"
         # An abandoned run hands nothing over and posts no verdict: the hand-over itself stops at its next step too.
         abandoned()
         if ok and hand_over is not None:
@@ -8103,21 +8176,82 @@ def api_receipt_problem(answer: object, unit: str, digest: str, size: int) -> Op
     return None
 
 
-def _kill(proc: subprocess.Popen) -> None:
+def _descendants(pid: int) -> list[int]:
+    """Every process below `pid` (children first-level first), read from /proc where it exists, else `ps` (macOS, the
+    self-test). Best effort: a process table that cannot be read answers []."""
+    parent: dict[int, int] = {}
+    try:
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try:
+                    with open(f"/proc/{d}/stat") as fh:
+                        st = fh.read()
+                    parent[int(d)] = int(st[st.rindex(")") + 2:].split()[1])
+                except (OSError, ValueError, IndexError):
+                    continue
+    except OSError:
+        try:
+            out = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True, timeout=10).stdout
+            for ln in out.splitlines():
+                f = ln.split()
+                if len(f) == 2 and f[0].isdigit() and f[1].isdigit():
+                    parent[int(f[0])] = int(f[1])
+        except (OSError, subprocess.SubprocessError):
+            return []
+    children: dict[int, list[int]] = {}
+    for c, p in parent.items():
+        children.setdefault(p, []).append(c)
+    out_: list[int] = []
+    todo = list(children.get(pid, []))
+    while todo:
+        c = todo.pop(0)
+        if c not in out_:
+            out_.append(c)
+            todo += children.get(c, [])
+    return out_
+
+
+# How long a TIMED-OUT stage is given, after SIGTERM reached the processes inside its sandbox, to finish its EXIT trap —
+# the hand-back of logs, .trx, the phase trace and dumps a hung stage needs most (MeshWeaver.Deploy#648). Seconds.
+DEFAULT_STAGE_STOP_GRACE_SECONDS = 60.0
+
+
+def _kill(proc: subprocess.Popen, grace: float = 0.0) -> int:
     """End the stage's whole tree: bwrap is the session leader, and --die-with-parent plus the PID
-    namespace take everything under it down with it."""
+    namespace take everything under it down with it.
+
+    🚨 A signal to bwrap's group never reaches the stage: `--new-session` puts the stage in a session of its own, and
+    bwrap dying takes its PID namespace down with SIGKILL — so the stage's EXIT trap never ran and a timed-out stage
+    handed back nothing (MeshWeaver.Deploy#648). With `grace` > 0 the processes INSIDE the sandbox are sent SIGTERM
+    first (bash runs its EXIT trap on it) and given up to `grace` seconds to exit before the group is ended. Returns how many
+    processes inside were asked to stop (0: none — no grace, or nothing below the leader), so the verdict says what was done."""
+    signalled = 0
+    if grace > 0 and proc.poll() is None:
+        for pid in _descendants(proc.pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                signalled += 1
+            except (OSError, ProcessLookupError):
+                continue
+    if signalled:                                   # nothing inside to ask (the leader IS the stage): no wait
+        end = time.monotonic() + grace
+        while time.monotonic() < end:
+            if proc.poll() is not None:
+                return signalled
+            time.sleep(0.1)
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except (OSError, ProcessLookupError):
-        return
+        return signalled
     for _ in range(100):
         if proc.poll() is not None:
-            return
+            return signalled
         time.sleep(0.1)
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (OSError, ProcessLookupError):
         pass
+    return signalled
 
 
 def main(argv: list[str]) -> int:
@@ -8417,6 +8551,85 @@ def self_test() -> int:
           f.get("file") == "test/QueueTest.cs" and f.get("line") == 42, f)
     check("vstest/duration", tests[0]["durationMs"] == 12 and f.get("durationMs") == 1000, tests)
     check("vstest/summary not a result", t.tests == {"passed": 1, "failed": 1, "skipped": 1}, t.tests)
+    # NuGet's own `Failed to …` sentences are not results (MeshWeaver.Deploy#658: one was counted as a failed test whose
+    # suite read "to download package 'Microsoft.Extensions.Diagnostics.9.0.0' from …")
+    nu = OutputParser("/work/run2/src", "modules")
+    nu_out: list[dict] = []
+    for ln in ["  Failed to download package 'Microsoft.Extensions.Diagnostics.9.0.0' from 'https://api.nuget.org/v3-flatcontainer/x'.",
+               "  Failed while retrieving information about 'X' from remote source 'https://api.nuget.org/v3/index.json'."]:
+        nu_out += nu.feed(ln)
+    nu_out += nu.finish()
+    check("vstest/a NuGet 'Failed to …' line is not a test result",
+          nu.tests == {"passed": 0, "failed": 0, "skipped": 0} and not any(e["kind"] == "test-finished" for e in nu_out),
+          (nu.tests, nu_out))
+    # An ASP.NET Core log message is not a result either (MeshWeaver.Deploy#738): the connection manager's
+    # `Failed disposing connection <id>.` — exactly as a portal-hosts stage printed it — was counted five times as a
+    # failed test whose suite read "disposing connection <id>". No duration bracket, no result.
+    al = OutputParser("/work/run2/src", "portal-hosts")
+    al_out: list[dict] = []
+    for ln in ["fail: Microsoft.AspNetCore.Http.Connections.Internal.HttpConnectionManager[4]",
+               "      Failed disposing connection BIzlLv_OEh8WjzBxN2plNw.",
+               "      System.ObjectDisposedException: Cannot access a disposed object.",
+               "  Failed disposing connection rMNXTRAgtS1YD_FRtSi27g.",
+               "Failed disposing connection _ZSENhkhI3vCJuu5XMAk3Q.",
+               "  Failed reading the frame [socket closed]",
+               "  Passed MeshWeaver.DeviceRelay.Test.RelaySocketTest.Connects [40 ms]"]:
+        al_out += al.feed(ln)
+    al_out += al.finish()
+    check("vstest/an ASP.NET 'Failed disposing connection <id>.' log line is not a test result",
+          al.tests == {"passed": 1, "failed": 0, "skipped": 0}
+          and [e["test"] for e in al_out if e["kind"] == "test-finished"] == ["MeshWeaver.DeviceRelay.Test.RelaySocketTest.Connects"],
+          (al.tests, al_out))
+    # vstest prints no bracket for a zero duration — a bare result with a qualified name still counts
+    bz = OutputParser("/w", "portal-hosts")
+    bzo = bz.feed("  Skipped MeshWeaver.Hosting.Test.QueueTest.Later") + bz.feed('  Failed Ns.T.Case(x: "a b")') + bz.finish()
+    check("vstest/a zero-duration result printed without a bracket still counts",
+          bz.tests == {"passed": 0, "failed": 1, "skipped": 1}
+          and [e["test"] for e in bzo if e["kind"] == "test-finished"] == ["MeshWeaver.Hosting.Test.QueueTest.Later", 'Ns.T.Case(x: "a b")'],
+          (bz.tests, bzo))
+    # A method-call-shaped LOG line is no result either (MeshWeaver.Deploy#740): `Failed Some.Component.Dispose(...)`
+    # is a dotted name with parenthesised arguments, exactly a theory name's shape, so only vstest's own two-space
+    # layout lets a bare line through. As a logger prints it (six spaces, or none), and with its arguments not one
+    # balanced group, it is not counted …
+    ml = OutputParser("/w", "portal-hosts")
+    mlo: list[dict] = []
+    for ln in ["      Failed Some.Component.Dispose(circuit: 'x')",
+               "Failed Some.Component.Dispose(circuit: 'x')",
+               "\tFailed Some.Component.Dispose(circuit: 'x')",
+               "   Failed Some.Component.Dispose(circuit: 'x')",
+               "  Failed Some.Component.Dispose(a) then Other.Thing.Run(b)",
+               "  Failed Some.Component.Dispose(circuit: 'x'",
+               "  Failed Some.Component.Dispose(circuit: 'x'))",
+               "  Failed Some.Component.Dispose(a(b)) then Other.Run(c(d))"]:
+        mlo += ml.feed(ln)
+    mlo += ml.finish()
+    check("vstest/a dotted-name-with-parens log line is not a test result",
+          ml.tests == {"passed": 0, "failed": 0, "skipped": 0} and not any(e["kind"] == "test-finished" for e in mlo),
+          (ml.tests, mlo))
+    # … while vstest's own bare results with theory arguments still count — quoted parens, chars, nested calls
+    # (the negative control: a regex that dropped the bare form altogether would fail HERE, not above)
+    vt = OutputParser("/w", "portal-hosts")
+    vto: list[dict] = []
+    for ln in ["  Failed Ns.T.Case(circuit: 'x')",
+               '  Failed Ns.T.Case(x: "a (b", y: \')\')',
+               "  Skipped Ns.T.Case(kind: Kind.A, items: [1, 2], at: Wrap(3))",
+               "  Failed Ns.T.Deep(x: Wrap(Inner(Leaf(1, \")\"))))",
+               "::mw-lane::3::  Passed Ns.T.Plain"]:
+        vto += vt.feed(ln)
+    vto += vt.finish()
+    check("vstest/vstest's own bare results with theory arguments still count",
+          vt.tests == {"passed": 1, "failed": 3, "skipped": 1}
+          and [e["test"] for e in vto if e["kind"] == "test-finished"]
+          == ["Ns.T.Case(circuit: 'x')", 'Ns.T.Case(x: "a (b", y: \')\')',
+              "Ns.T.Case(kind: Kind.A, items: [1, 2], at: Wrap(3))", "Ns.T.Plain",
+              'Ns.T.Deep(x: Wrap(Inner(Leaf(1, ")"))))'],   # a failure stays pending until finish(): lane 3 is another lane
+          (vt.tests, vto))
+    # …while a real failure whose (theory) name carries spaces and brackets still counts, duration and all
+    th = OutputParser("/w", "portal-hosts")
+    tho = th.feed('  Failed Ns.T.Case(input: "a [b] c") [2m 3s]') + th.finish()
+    check("vstest/a theory result with spaces and brackets in its name is still a result",
+          th.tests["failed"] == 1 and tho and tho[0]["test"] == 'Ns.T.Case(input: "a [b] c")' and tho[0]["durationMs"] == 123000,
+          (th.tests, tho))
     # Two LANES interleaved (Deploy#47): lane 1's failure message arrives AFTER lane 2 started its own suite,
     # and lane 2's results arrive while lane 1's failure is still pending. Each result keeps its own lane's
     # suite and its own failure detail.
@@ -10056,7 +10269,8 @@ def self_test() -> int:
             kw.setdefault("nuget_feeds", NugetFeeds(stand_in_feed))
             # a pull-request run merges onto a base: a fake git that resolves and merges cleanly
             kw.setdefault("git_runner", lambda args, env_: (0, "e" * 40 + "\n" if "rev-parse" in args else ""))
-            return Host(env if "env" not in kw else kw.pop("env"), api, log=lambda s: None, sandbox=_EnvSandbox(),
+            kw.setdefault("sandbox", _EnvSandbox())
+            return Host(env if "env" not in kw else kw.pop("env"), api, log=lambda s: None,
                         leftovers=lambda: [], sleep=lambda s: None, **kw)
 
         # ── the deployment tree's WRITER and its READERS (§7.3b), on a real host loop over real git: nothing claimable → the host
@@ -12004,6 +12218,73 @@ def self_test() -> int:
         check("run/EOF is not exit: a silent stage past its timeout is killed and red",
               fin and fin[0]["state"] == "failed" and "timed out" in fin[0]["summary"] and time.monotonic() - t0 < 20,
               (fin, time.monotonic() - t0))
+
+        # ── a TIMED-OUT stage still hands back its diagnostics (MeshWeaver.Deploy#648). The stand-in is shaped like bwrap:
+        #    the stage runs in a session of its OWN (--new-session), and the leader dying takes everything inside down with
+        #    SIGKILL (--die-with-parent + the PID namespace) — so a signal to the leader's group never reaches the stage's
+        #    EXIT trap. The host must signal the processes INSIDE first and wait its grace. ──
+        class _BwrapShapedSandbox(_EnvSandbox):
+            WRAP = ("import os, signal, subprocess, sys\n"
+                    "p = subprocess.Popen(sys.argv[1:], start_new_session=True)\n"
+                    "def die(*_):\n"
+                    "    try:\n"
+                    "        os.killpg(p.pid, signal.SIGKILL)\n"
+                    "    except OSError:\n"
+                    "        pass\n"
+                    "    os._exit(137)\n"
+                    "signal.signal(signal.SIGTERM, die)\n"
+                    "sys.exit(p.wait())\n")
+
+            def argv(self, command, checkout, outputs, env, **kw):
+                inner = super().argv(command, checkout, outputs, env, **kw)
+                return [sys.executable, "-c", self.WRAP, *inner]
+
+        handed = os.path.join(tmp, "timeout-handed-back")
+        trap_cmd = f"trap 'echo collected > {handed}' EXIT; sleep 30"
+        posted.clear()
+        t0 = time.monotonic()
+        host(api_ev(), env=dict(env_s, MW_BUILD_STAGE_STOP_GRACE_SECONDS="8"), sandbox=_BwrapShapedSandbox(),
+             checkout=checkout_with({"stages": [
+                 {"name": "hung", "kind": "test", "command": trap_cmd, "timeoutMinutes": 0.02}]})).run(claim)
+        fin = [e for _, evs in posted for e in evs if e["kind"] == "stage-finished"]
+        check("run/timeout: the stage's EXIT trap ran — its diagnostics are handed back, not lost to the teardown",
+              os.path.exists(handed), (fin, os.path.exists(handed)))
+        check("run/timeout: still red, naming the stop and its grace",
+              fin and fin[0]["state"] == "failed" and "timed out" in fin[0]["summary"] and "asked to stop (SIGTERM)" in fin[0]["summary"]
+              and time.monotonic() - t0 < 20, (fin, time.monotonic() - t0))
+        # negative control: with no grace the host ends the leader's group at once — exactly the old teardown — and the
+        # trap never runs (this is what every timed-out stage did before #648)
+        os.path.exists(handed) and os.remove(handed)
+        posted.clear()
+        host(api_ev(), env=dict(env_s, MW_BUILD_STAGE_STOP_GRACE_SECONDS="0"), sandbox=_BwrapShapedSandbox(),
+             checkout=checkout_with({"stages": [
+                 {"name": "hung", "kind": "test", "command": trap_cmd, "timeoutMinutes": 0.02}]})).run(claim)
+        time.sleep(0.5)
+        fin = [e for _, evs in posted for e in evs if e["kind"] == "stage-finished"]
+        check("run/timeout negative control: without the stop grace the bwrap-shaped teardown loses the EXIT trap",
+              not os.path.exists(handed), os.path.exists(handed))
+        check("run/timeout: a kill that asked nothing inside to stop says so, never claims a SIGTERM",
+              fin and "nothing inside the sandbox was asked to stop first" in fin[0]["summary"] and "SIGTERM" not in fin[0]["summary"], fin)
+
+        # ── a COUNTED failed test reds the stage whatever the exit code (MeshWeaver.Deploy#658) ──
+        posted.clear()
+        host(api_ev(), env=env_s, checkout=checkout_with({"stages": [
+            {"name": "swallowed", "kind": "test",
+             "command": "echo '  Failed Ns.Suite.Breaks [12 ms]'; echo '  Passed Ns.Suite.Holds [3 ms]'; exit 0"}]})).run(claim)
+        fin = [e for _, evs in posted for e in evs if e["kind"] == "stage-finished"]
+        check("run/a stage that counts a failed test is red although it exited 0",
+              fin and fin[0]["state"] == "failed" and "1 test(s) failed although the stage exited 0" in fin[0]["summary"], fin)
+        # …and NuGet's transient `Failed to download package` (retried, restore green) is no test at all: the stage stays green
+        posted.clear()
+        host(api_ev(), env=env_s, checkout=checkout_with({"stages": [
+            {"name": "restored", "kind": "test",
+             "command": "echo \"  Failed to download package 'Microsoft.Extensions.Diagnostics.9.0.0' from "
+                        "'https://api.nuget.org/v3-flatcontainer/x'.\"; echo '  Passed Ns.Suite.Holds [3 ms]'; exit 0"}]})).run(claim)
+        fin = [e for _, evs in posted for e in evs if e["kind"] == "stage-finished"]
+        tf_ = [e for _, evs in posted for e in evs if e["kind"] == "test-finished"]
+        check("run/a NuGet 'Failed to download package' line is not a failed test",
+              fin and fin[0]["state"] == "succeeded" and [e["outcome"] for e in tf_] == ["passed"]
+              and not any("download package" in e["suite"] or "download package" in e["test"] for e in tf_), (fin, tf_))
 
         # an API outage across stage-finished: held, retried, delivered BEFORE run-finished
         order_ev: list[str] = []

@@ -202,6 +202,9 @@ readonly OVERLAY="$LOCAL_HOME/values.local.yaml"
 # registry's bundles. A separate file rather than a block inside the overlay because the overlay is
 # the user's (generated once, hand-edited) and YAML has no safe append into a nested map.
 readonly REGISTRY_FILE="$LOCAL_HOME/registry.yaml"
+# The source name the registry is configured under — the first-party source every managed deployment names
+# (PluginCatalog:Registries:0:Name=Plugins) and the wizard's default selection (Plugins/*) is written against.
+readonly REGISTRY_SOURCE_NAME="Plugins"
 # ── BACK-LEASE — this Mac is offered back to the fleet (MeshWeaver.Plugins Hosting/BackLease) ────
 # Written by `memex-local backlease enroll`, read by helm_deploy as one more values layer AFTER the
 # registry file: Hosting__Deployment + Hosting__ReportTo (the control instance) arm the portal's
@@ -709,10 +712,34 @@ write_registry_file() {
 # (Admin ▸ Instance grants) — see Doc/Architecture/PluginRegistry.
 pluginCatalog:
   registryUrl: "$url"
+  # The same registry, NAMED: every InstallByDefault entry is <Source>/<Package> (the fleet-host
+  # template's Plugins/Hosting, the wizard's Plugins/*), and the platform matches <Source> against the
+  # NAMES of its registries. registryUrl alone is one source named by its URL, so nothing matched
+  # (MeshWeaver.Deploy#742). The URL is the same; the registry decides what this install is granted.
+  registries:
+    - name: "$REGISTRY_SOURCE_NAME"
+      url: "$url"
+      ref: "HEAD"
 ${instance_id_line}  homeUrl: "https://${HOSTNAME_LOCAL}"
 ${secrets}
 YAML
   chmod 600 "$REGISTRY_FILE"
+}
+
+# 🚨 A registry file written before MeshWeaver.Deploy#742 carries registryUrl only — one source named by its
+# URL, against which no <Source>/<Package> entry can ever match ("N InstallByDefault pattern(s) name a source
+# this installation does not have … Configured sources: [https://…]"), so the first instance installed
+# neither the fleet-host template's Plugins/Hosting nor the wizard's Plugins/*. Rewritten here, in place, with
+# its URL, bootstrap key and pinned id kept — so an install picks the named source up on its next deploy,
+# with nobody re-running `memex-local registry`. A file that already names its registries is left alone.
+ensure_registry_source_named() {
+  registry_mode || return 0
+  grep -q '^  registries:' "$REGISTRY_FILE" && return 0
+  local key
+  key="$(awk '$1 == "PluginCatalog__BootstrapKey:" { gsub(/"/, "", $2); print $2; exit }' "$REGISTRY_FILE" 2>/dev/null)"
+  write_registry_file "$(registry_url)" "$key" "$(registry_instance_id)"
+  unset key
+  info "REGISTRY MODE: the registry is now also configured as the named source '$REGISTRY_SOURCE_NAME' (its <Source>/<Package> entries match it — MeshWeaver.Deploy#742)"
 }
 
 # Whether the registry file carries a bootstrap key (else the registration is OPEN).
@@ -5339,6 +5366,7 @@ helm_deploy() {
   #    Self-registry mode keeps today's per-source "<name>/*" entries, assembled below.
   local mode_args=() internal_args=()
   if registry_mode; then
+    ensure_registry_source_named
     # The tracked registry-mode layer first (self-update from the public GHCR, MeshWeaver.Deploy#65),
     # then the per-install registry file. Both are -f layers, so the user's overlay still wins.
     mode_args=(-f "$share_dir/values.local.registry-mode.yaml" -f "$REGISTRY_FILE" --set-json 'pluginCatalog.installByDefault=[]')
@@ -5524,8 +5552,35 @@ readonly OLLAMA_TUNING_ENV=(OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0)
 # A launchd login agent running `ollama serve` (bound to loopback unless it must not be): it starts at
 # login and restarts on exit, which the nohup'd process it replaces never did (a rebooted Mac had no model).
 # The FALLBACK — `brew services start ollama` is preferred (start_ollama).
+# The ollama binary a LaunchAgent may name: a STABLE path, never the per-process tool selection (tools_activate's
+# $TMPDIR/memex-tools.XXXXXX, which `command -v` answers first and the CLI's exit removes). A fleet Mac's agent pointed
+# there: after any restart launchd answered `78: EX_CONFIG` and nothing served models (control triage, 2026-12-06). The
+# resolver's own path is the copy it chose — Homebrew's bin/ link (stable across `brew upgrade`) or the vendored one.
+ollama_stable_bin() {
+  local line kind path
+  if line="$(tool_resolve ollama 2>/dev/null)"; then
+    IFS=$'\t' read -r _ kind path _ <<<"$line"
+    case "$kind" in existing|vendored) ;; *) path="" ;; esac
+  fi
+  [ -n "${path:-}" ] || path="$(command -v ollama 2>/dev/null)" || return 1
+  case "$path" in "${MEMEX_TOOLS_SELECTED:-/nonexistent}"/*|*/memex-tools.*/*) path="$(readlink "$path" 2>/dev/null)" || return 1 ;; esac
+  case "$path" in /*) ;; *) return 1 ;; esac
+  case "$path" in */memex-tools.*/*) return 1 ;; esac
+  printf '%s' "$path"
+}
+
+# 0 when memex-local's Ollama agent names a program that is missing or lives in a temporary tool selection.
+ollama_agent_program_stale() {
+  [ -f "$OLLAMA_PLIST_DST" ] || return 1
+  local prog
+  prog="$(python3 -I -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["ProgramArguments"][0])' "$OLLAMA_PLIST_DST" 2>/dev/null)" || return 1
+  case "$prog" in */memex-tools.*/*) return 0 ;; esac
+  [ -x "$prog" ] || return 0
+  return 1
+}
+
 install_ollama_agent() {                 # $1 = bind address (default 127.0.0.1 — never LAN-wide unless it must be)
-  local bin; bin="$(command -v ollama)" || die "ollama is not on PATH — brew install ollama"
+  local bin; bin="$(ollama_stable_bin)" || die "ollama is not on PATH at a stable path — brew install ollama"
   mkdir -p "$HOME/Library/LaunchAgents" "$LOCAL_HOME"
   cat > "$OLLAMA_PLIST_DST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -5622,12 +5677,14 @@ setup_ollama() {
     start_ollama
   else
     info "ollama already serving on :11434"
-    # memex-local's own agent written before the tuning env existed: rewrite it (same bind) and restart.
-    if [ -f "$OLLAMA_PLIST_DST" ] && ! grep -q 'OLLAMA_KV_CACHE_TYPE' "$OLLAMA_PLIST_DST" 2>/dev/null; then
+    # memex-local's own agent written before the tuning env existed, or naming a binary that is gone or lives in a
+    # temporary tool selection (it serves now, but no restart would bring it back): rewrite it (same bind) and restart.
+    if [ -f "$OLLAMA_PLIST_DST" ] && { ! grep -q 'OLLAMA_KV_CACHE_TYPE' "$OLLAMA_PLIST_DST" 2>/dev/null || ollama_agent_program_stale; }; then
       local bind; bind="$(grep -Eo '<string>[0-9.]+:11434</string>' "$OLLAMA_PLIST_DST" | head -1 | sed -E 's#<string>([0-9.]+):11434</string>#\1#')" || bind=""
-      info "memex-local's Ollama agent predates the tuning (${OLLAMA_TUNING_ENV[*]}) — rewriting it and restarting Ollama"
+      if ollama_agent_program_stale; then info "memex-local's Ollama agent names a binary that does not survive a restart — rewriting it onto $(ollama_stable_bin || echo '?') and restarting Ollama"
+      else info "memex-local's Ollama agent predates the tuning (${OLLAMA_TUNING_ENV[*]}) — rewriting it and restarting Ollama"; fi
       install_ollama_agent "${bind:-127.0.0.1}"
-      ollama_wait_ready || warn "ollama did not come back on :11434 after the tuning restart"
+      ollama_wait_ready || warn "ollama did not come back on :11434 after the rewrite"
     fi
     # An Ollama that is ALREADY running is not trusted to be on loopback: an earlier memex-local bound
     # every interface, and a hand-started or brew-services Ollama may carry OLLAMA_HOST=0.0.0.0.
@@ -9108,8 +9165,12 @@ cmd_autoroll() {
   <key>StandardErrorPath</key><string>${AUTOROLL_LOG}</string>
 </dict></plist>
 PLIST
-      launchctl unload "$AUTOROLL_PLIST" >/dev/null 2>&1 || true
-      launchctl load "$AUTOROLL_PLIST"
+      # through the ONE launchd rule (share/launchd-agent.sh): gui/<uid> at the console, a Background copy in user/<uid>
+      # over SSH — `launchctl load` aborted without a word on a Mac nobody was logged in at
+      if ! la_load "$AUTOROLL_PLIST"; then
+        warn "Auto-roll NOT running: the agent '$AUTOROLL_LABEL' is written ($AUTOROLL_PLIST) but not loaded — the line above names why and what loads it"
+        return 1
+      fi
       if [ "$source" = "acr" ]; then
         ok "Auto-roll ON (source=acr) — polling $ACR/memex-portal-ai:$AUTOROLL_ACR_TAG every ${AUTOROLL_ACR_INTERVAL_MIN}m + local builds every 30s; newer image → re-migrate then rollout restart. Log: $AUTOROLL_LOG"
       else
@@ -9117,20 +9178,20 @@ PLIST
       fi
       ;;
     down)
-      launchctl unload "$AUTOROLL_PLIST" >/dev/null 2>&1 || true
+      la_unload "$AUTOROLL_PLIST"
       rm -f "$AUTOROLL_PLIST" "$AUTOROLL_TICK_SCRIPT"
       ok "Auto-roll OFF (portal stays on its current image)."
       ;;
     status)
-      if launchctl list 2>/dev/null | grep -q "$AUTOROLL_LABEL"; then
+      if la_loaded "$AUTOROLL_LABEL"; then
         # Surface the agent's LAST EXIT STATUS — "RUNNING" alone hides a tick that fails every pass
-        # (e.g. launchd can't exec the program). launchctl prints `"LastExitStatus" = N;`.
+        # (e.g. launchd can't exec the program). `launchctl print` names it `last exit code = N`.
         local last_exit
-        last_exit="$(launchctl list "$AUTOROLL_LABEL" 2>/dev/null | sed -n 's/.*"LastExitStatus" = \([0-9-]*\).*/\1/p')"
+        last_exit="$(launchctl print "$(la_domain_of "$AUTOROLL_LABEL")/$AUTOROLL_LABEL" 2>/dev/null | sed -n 's/.*last exit code = \([0-9-]*\).*/\1/p' | head -1)"
         if [ -n "$last_exit" ] && [ "$last_exit" != "0" ]; then
-          warn "Auto-roll: LOADED but last tick exited $last_exit (failing every pass — check $AUTOROLL_LOG)"
+          warn "Auto-roll: LOADED ($(la_where "$AUTOROLL_LABEL")) but last tick exited $last_exit (failing every pass — check $AUTOROLL_LOG)"
         else
-          ok "Auto-roll: RUNNING"
+          ok "Auto-roll: RUNNING ($(la_where "$AUTOROLL_LABEL"))"
         fi
       else
         info "Auto-roll: stopped"

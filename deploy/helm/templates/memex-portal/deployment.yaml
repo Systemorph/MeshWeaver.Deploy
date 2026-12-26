@@ -131,7 +131,18 @@ spec:
       # server drops both fields, and the constraint would count tainted nodes of other pools as empty
       # domains — every second pod per node Pending. There the chart keeps the preferred anti-affinity
       # alone, as before (the chart's kubeVersion floor is lower than 1.26).
-{{- if semverCompare ">=1.26-0" .Capabilities.KubeVersion.Version }}
+      # 🚨 Rendered ONLY with a declared portal.nodeSelector (MeshWeaver.Deploy#699/#700). The
+      # constraint counts EVERY node the pod may run on as a domain, whatever its free capacity. With
+      # no selector that is every untainted node of every pool: small nodes that can never host a
+      # portal hold no portal pod, so the global minimum is 0, and the surge pod may only go to a node
+      # with no pod of the release — a node too small for its request. It stays Pending, and with
+      # maxUnavailable 0 no roll of that instance ever completes (measured on an estate taking the
+      # chart from main: two days without a completed update, until it declared the selector). The
+      # selector is what makes "the nodes the pod may run on" the portal pool, so the bound is
+      # rendered with it, and an instance without one keeps the preferred anti-affinity alone.
+      # Record dependency: a deployment record that wants the bound declares `portalNodeSelector`
+      # (rendered here as portal.nodeSelector).
+{{- if and (semverCompare ">=1.26-0" .Capabilities.KubeVersion.Version) (.Values.portal).nodeSelector }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname

@@ -127,10 +127,14 @@ traffic inside the VM with Linux `tc`, so nothing on the Mac or the router needs
 
 | What | How |
 |---|---|
-| Uploads | an HTB token bucket on the VM's uplink device caps internet-bound traffic, with `fq_codel` under it |
-| Downloads | the same cap on an `ifb` device the uplink's ingress is redirected to (image pulls, NuGet, git) |
-| Marking | DSCP CS1 (lower effort) on every internet-bound packet, for routers and Wi-Fi that honour it |
-| Exempt | the VM's on-link subnet: the Mac itself (gateway, port forwards, kube API) |
+| Uplinks | EVERY device a default route leaves through, IPv4 and IPv6. A VM with the extra `col0` interface sends IPv6 there, and before #655 that traffic went uncapped and unmarked |
+| Uploads | each uplink's egress is redirected into ONE `ifb` (`ifb-mw-up`), where an HTB token bucket with `fq_codel` under it caps internet-bound traffic. The cap is a total across uplinks, not one per device |
+| Downloads | the same cap on a second `ifb` (`ifb-mw`) that every uplink's ingress is redirected to (image pulls, NuGet, git) |
+| Marking | DSCP CS1 (lower effort) on every internet-bound packet, IPv4 (`iptables`) and IPv6 (`ip6tables`), for routers and Wi-Fi that honour it |
+| Exempt | the uplinks' on-link subnets (the Mac itself: gateway, port forwards, kube API), plus IPv6 link-local and multicast |
+
+`deploy/homebrew/test/netshape-netns-test.sh` runs the rendered in-VM script as root against real devices in
+network namespaces, with an IPv4 uplink and a separate IPv6 uplink. The Linux job of `homebrew.yml` runs it.
 
 The cap is `MEMEX_NET_SHARE_PCT` (default 25) percent of the link in each direction, never below
 `MEMEX_NET_MIN_KBIT` (default 2000) when it is derived from a measurement. The link is measured ONCE per Mac

@@ -154,6 +154,36 @@ ingress:
   tlsSecretName: packages-example-tls       # this host's OWN TLS Secret
 ```
 
+**Moving the host to another ingress controller:** `ingress.secondClassName` serves the same host, routes and TLS Secret
+on a second class beside the first. Add that controller's namespace to `networkPolicy.ingressNamespaces`, test with
+`curl --resolve <host>:443:<new address> https://<host>/healthz`, then change DNS.
+
+**Then move the renewal, before the certificate's next one.** An HTTP-01 challenge is asked wherever DNS points, but the
+solver runs on the class the ClusterIssuer names. The annotation
+`acme.cert-manager.io/http01-ingress-ingressclassname: <second class>` in `ingress.annotations` changes that, and only for
+a certificate created with it: cert-manager (read in v1.20.2) never adds it to an existing Certificate. So have a new one
+issued beside the one in use:
+
+1. Wait until DNS has named only the new controller for longer than the record's TTL: from this step until the new
+   certificate is Ready, the FIRST controller has none for this host. Check that cert-manager runs without
+   `--enable-certificate-owner-ref` (off by default) and that the Secret in use has no `ownerReferences`; with one, it
+   would be deleted together with its Certificate. Then set the annotation, a NEW `ingress.tlsSecretName`, and
+   `ingress.secondTlsSecretName` to the Secret served until now. The new certificate is issued through the new controller,
+   which proves the renewal; the second controller keeps serving the old one.
+   The old Certificate object is deleted, its Secret stays.
+
+   **If a check fails, change none of these values yet.** Until they change, the certificate in use is untouched and still served.
+   - *DNS still names the first controller, or its TTL has not passed:* wait. If the certificate in use would expire first, point
+     DNS back at the first controller, let the certificate renew there, and start again.
+   - *cert-manager runs with `--enable-certificate-owner-ref`, or the Secret has an `ownerReferences` entry for its Certificate:*
+     remove the flag in cert-manager's own installation. It applies to every certificate it manages, so agree it with whoever
+     runs it. cert-manager then takes its own reference off the Secret by itself (read in v1.20.2); taking it off by hand
+     while the flag is on does not last, because cert-manager puts it back. Read the Secret again and go on only when no
+     reference is left.
+   - *The flag has to stay, or a reference remains:* do not move the renewal this way. Point DNS back at the first controller,
+     where the certificate renews as before.
+2. When the new Certificate is Ready, clear `ingress.secondTlsSecretName`.
+
 Optional: `replicaCount` (2), `cacheSeconds` (60, at most 60), `retryAfterSeconds` (30),
 `registry.port` (8080), `registry.timeoutSeconds` (10), `networkPolicy.dns`, `resources`, probes,
 `imagePullSecrets`, `nodeSelector`/`tolerations`/`affinity`.

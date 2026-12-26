@@ -40,6 +40,21 @@ loki:
   #    taints (verified 2026-08-12), so a plain nodeSelector is enough — no tolerations needed.
   nodeSelector:
     agentpool: system
+  # 🚨 NODE QUARANTINE — the same exclusion as prometheus.server.affinity below, for the same node
+  # (Systemorph/Memex#1399). loki-0 still runs on aks-system-84391003-vmss000000 because its sandbox
+  # predates the node's CNS fault; any re-apply of this release restarts it (a config checksum change),
+  # and the replacement would be scheduled onto the node with the fewest requests, which is the one
+  # that cannot give it a pod IP. Loki would then stay ContainerCreating and mw-log-watcher would go
+  # blind. DROP THIS BLOCK together with Prometheus's once the owner has repaired that node.
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: NotIn
+                values:
+                  - aks-system-84391003-vmss000000
 
   # 3. DURABLE STORE. With the default emptyDir, ANY reschedule — eviction, node upgrade, a chart
   #    upgrade — silently wipes every log the cluster has. This is the single change that would have
@@ -118,6 +133,19 @@ loki:
   #    render intact and the render check passes it. The Loki binary is what rejects it
   #    (`field ingestor not found in type loki.ConfigWrapper`), which is why that half exists.
   config:
+    # 5. THE gRPC MESSAGE CAP BETWEEN QUERIER AND QUERY FRONTEND (Deploy #688). The single binary
+    #    still runs both and hands every query result from one to the other over gRPC, and Loki's
+    #    server caps BOTH directions at 4,194,304 bytes by default (`loki -help`, 2.9.3: recv AND send). A result over it is refused
+    #    with ResourceExhausted, RETRIED, and the client sees only a timeout — so one large page
+    #    turns into repeated full-size work inside the very process that then misses its liveness
+    #    probe. Measured 2026-12-02: a one-minute portal-namespace query_range at limit 5000 (~9.4 MB)
+    #    hung past 170 s, while the same minute in 2 s slices answered in ~50 ms each, and Loki's
+    #    own size-refusal count matched the log watcher's failed collections hour by hour.
+    #    64 MiB holds a 5,000-line page of the fleet's longest lines with headroom; it bounds ONE
+    #    message, not resident memory (the 3Gi limit above is unaffected by an unused cap).
+    server:
+      grpc_server_max_recv_msg_size: 67108864
+      grpc_server_max_send_msg_size: 67108864
     compactor:
       retention_enabled: true
     limits_config:
@@ -189,7 +217,63 @@ prometheus:
   server:
     nodeSelector:
       agentpool: system
-    # Bound the TSDB before the 8 GiB volume fills. Time retention alone can stall:
+    # 🚨 NODE QUARANTINE — keep Prometheus off a system node whose pod network is dead (2026-12-21).
+    # Since 2026-12-19 system node aks-system-84391003-vmss000000 starts NO pod: its node-local Azure
+    # CNS (localhost:10090) refuses every sandbox IP request, so cilium-cni fails
+    # `FailedCreatePodSandBox`, while the node itself stays Ready. Because nothing runs there it has
+    # the fewest requests, and the scheduler's least-allocated score sends every new pod to it:
+    # Prometheus has sat ContainerCreating on it since 2026-12-19 07:01Z (read
+    # Ops/Actions/nodeevents-monitoring-1399-prometheus-20261221), the fleet watch has had no
+    # replica counts since, and the line-4 promotion gate reads CouldNotEvaluate. A memory bound
+    # alone does not move it; this exclusion does, and Recreate (the chart's server strategy)
+    # replaces the stuck pod on the other system node. The node itself is repaired by the owner
+    # (restart CNS, or cordon + reimage — Systemorph/Memex#1399). DROP THIS BLOCK once that node
+    # starts pods again: with two healthy system nodes it only halves where Prometheus may run.
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: kubernetes.io/hostname
+                  operator: NotIn
+                  values:
+                    - aks-system-84391003-vmss000000
+    # 🚨 A MEMORY BOUND, SO PROMETHEUS FAILS ALONE. Until 2026-12-19 the server declared no resources
+    # at all: BestEffort, no limit, on the two-node system pool (4 vCPU / 16 GiB each) that also
+    # carries Loki, Grafana, CoreDNS and the `az aks command invoke` pods. On 2026-12-15..18 one
+    # system node's free memory fell 6.7 GB -> 0.2 GB with Prometheus its largest tenant, and when
+    # it died at ~03:00Z on 12-18 that node got 11 GB back at once; the other system node was
+    # rebooted twice by AKS, the replacement Prometheus pods were evicted ~2,860 times, and Loki and
+    # the portals' readiness reads went down with the pool. Without a limit, Prometheus's growth is
+    # NODE memory pressure, and the kubelet answers that by evicting its neighbours.
+    # With the limit, the same growth is an OOMKill of this one container, restarted in place;
+    # the request reserves its share on the node so the scheduler does not overcommit the pool.
+    # 📏 RAISED TO 10Gi ON 2026-12-21 (Systemorph/Memex#1399): at 4Gi it could not start. After the
+    # 07:21Z apply the new pod (loki-prometheus-server-85994c476b-sns5j, vmss000001) was OOMKilled
+    # 12 times in 40 minutes (exit 137, CrashLoopBackOff, Ops/Actions/nodeevents-monitoring-1399-
+    # after-1408-20261221). On start Prometheus replays its WAL, and that WAL holds the head of the
+    # ~11 GB process that died on 12-18. A server that cannot finish the replay never serves the
+    # fewer-series fix either. 10Gi fits beside the rest of vmss000001: that node's working set is
+    # 2.7-3.0 GiB without Prometheus (AKS node_memory_working_set_bytes, 12-21), and a D4s_v3 on
+    # 1.34 with maxPods 60 has ~14.6 GiB allocatable. The 6Gi request reserves most of it, so the
+    # scheduler does not stack other pods into the replay's room. The limit still makes overgrowth
+    # an OOMKill of this container, never node pressure. Fewer series remains the real cure: read
+    # `prometheus_tsdb_head_series` and the top metric names once it answers, then lower this.
+    # It DID OOMKill at 10Gi: the 11:09Z pod (loki-prometheus-server-84fdcd8749-ltlvx) was killed at
+    # anon-rss 10.46 GB, still in "Replaying WAL", five restarts by 11:17Z
+    # (Ops/Actions/nodeevents-monitoring-1399-rs-warnings-20261221). See storagePath below.
+    # 📏 KEPT AT 10Gi when the scrape was bounded (Deploy #735, serverFiles below). Fewer series should
+    # need far less, but nothing has measured it yet: lower this only after a reading of
+    # `prometheus_tsdb_head_series` and the container's working set under the bounded scrape (a day
+    # of it, so the 2-hourly head compaction is in the window). Lowering on a guess risks the same
+    # OOM crash-loop that left the promotion gate blind on 2026-12-19..21.
+    resources:
+      requests:
+        cpu: 250m
+        memory: 6Gi
+      limits:
+        memory: 10Gi
+    # Bound the TSDB before the volume fills. Time retention alone can stall:
     # its cutoff advances with the newest compacted block, and compaction needs
     # free disk. Keep 25% available for WAL/head growth and temporary compaction
     # files. Prometheus removes the oldest complete blocks when either bound wins.
@@ -198,11 +282,32 @@ prometheus:
     # does nothing for it. install-observability.sh detects that crash and clears the TSDB
     # (disposable metrics) before upgrading — see its "full volume" section.
     retention: 15d
+    # 📏 16Gi, not 8Gi (2026-12-22, Systemorph/Memex#1399): on 12-22 the 8Gi claim had 1.08 GB free of
+    # 8.35 GB (Ops/Actions/nodeevents-monitoring-8230-prom-down-20261222), because it carries two
+    # TSDBs that cannot be replayed, and a third one with a 2GB budget does not fit beside them. The
+    # claim belongs to a Deployment, so helm grows it in place; it can never shrink again.
     persistentVolume:
       enabled: true
-      size: 8Gi
+      size: 16Gi
+    # 🆕 A FRESH TSDB BESIDE THE OLD ONE, DELETING NOTHING (2026-12-21, Systemorph/Memex#1399). The
+    # TSDB at the volume root (/data: blocks up to 2026-12-18 00:00Z plus a WAL of the ~11 GB head
+    # that died on 12-18) cannot be replayed inside 10Gi, and a Prometheus that never finishes the
+    # replay leaves the fleet's promotion gate blind (Ops/Promotion/v4 CouldNotEvaluate since
+    # 12-19 07:01Z). Pointing --storage.tsdb.path at a NEW directory on the same claim starts an
+    # empty TSDB. The old one stays on the disk, untouched, so this is not a delete. Removing this key
+    # points back at it. Clearing /data's old blocks and WAL for good is the owner's decision. Until
+    # that happens, the old TSDBs share this volume, hence the 2GB budget below.
+    # 🚨 A FRESH TSDB ALONE WAS NOT THE CURE. tsdb-20261221 ran about 19.5 h under the UNBOUNDED scrape;
+    # its server was OOMKilled at 10Gi on 2026-12-22 ~15:01Z and then on every restart at "Replaying
+    # WAL" (13 restarts by 15:50Z). The scrape bound below (serverFiles, Deploy #735) had been declared
+    # but not applied, and it cannot shrink a WAL already on disk. So the release that applies it must
+    # ALSO start on an empty directory: tsdb-20261222. Nothing is deleted; both old TSDBs stay.
+    storagePath: /data/tsdb-20261222
     extraArgs:
-      storage.tsdb.retention.size: 6GB
+      # 2GB, not 6GB, while two old TSDBs (~7.3 GB together on 12-22) still sit on the volume:
+      # 7.3 + 2 GB leaves about 7 GB of 16Gi (17.2 GB) for the WAL and compaction. Back to 6GB once
+      # the old TSDBs are cleared.
+      storage.tsdb.retention.size: 2GB
   alertmanager:
     nodeSelector:
       agentpool: system
@@ -248,6 +353,62 @@ prometheus:
                 description: >-
                   Either every watched pod is genuinely silent, or the pipeline is broken upstream of
                   Loki. mw-log-watcher cannot tell those apart from an empty query result.
+
+        # 🚨 ALERT ON THE LOG STORE'S DISK BEFORE IT FILLS (Deploy #675). Retention is age-based
+        # only (14 days, above) — Loki enforces NO size cap, so ingestion growth fills the volume
+        # silently. On 2026-11-19 it did: `mkdir /data/loki/boltdb-shipper-cache/index_20776: no
+        # space left on device`, every query_range answered 500, and the cause was named a week
+        # later because nothing watched the volume. kubelet_volume_stats_* come from the kubelet
+        # metrics the chart's default `kubernetes-nodes` job already scrapes, so this needs no new
+        # scrape and does not read FROM Loki — it stays loud while Loki is down.
+        # 🚨 NOT VERIFIED AGAINST THE LIVE PROMETHEUS (it could not be read when this was written):
+        # the only evidence a rule is armed is GET /api/v1/rules naming it, and the only evidence
+        # its series exist is a query of kubelet_volume_stats_available_bytes for storage-loki-0.
+        - name: log-store
+          rules:
+            - alert: LokiStoreDiskLow
+              expr: >-
+                kubelet_volume_stats_available_bytes{namespace="monitoring",persistentvolumeclaim="storage-loki-0"}
+                / kubelet_volume_stats_capacity_bytes{namespace="monitoring",persistentvolumeclaim="storage-loki-0"}
+                < 0.15
+              for: 15m
+              labels:
+                severity: warning
+              annotations:
+                summary: The Loki store has less than 15% free — shorten retention or grow the claim now
+                description: >-
+                  Loki enforces only age-based retention, so a growing ingestion rate fills its volume
+                  silently. At 0% the index cache cannot be written, every query answers 500 and the
+                  boltdb index can be left truncated (2026-11-19). Grow storage-loki-0 or shorten
+                  loki.config.limits_config.retention_period through a governed observability release.
+            - alert: LokiStoreDiskFull
+              expr: >-
+                kubelet_volume_stats_available_bytes{namespace="monitoring",persistentvolumeclaim="storage-loki-0"}
+                / kubelet_volume_stats_capacity_bytes{namespace="monitoring",persistentvolumeclaim="storage-loki-0"}
+                < 0.05
+              for: 5m
+              labels:
+                severity: critical
+              annotations:
+                summary: The Loki store is nearly full — queries fail and the index may be corrupted next
+                description: >-
+                  Below 5% free the next index-cache write can fail with `no space left on device`.
+                  Act before it reaches zero: a full volume corrupted the store on 2026-11-19 and
+                  needed a governed reset.
+            - alert: LokiStoreFillsWithinTwoDays
+              # Trend, not level: fires while there is still room, when the last 6 h of growth
+              # projects the free space to zero within 48 h.
+              expr: >-
+                predict_linear(kubelet_volume_stats_available_bytes{namespace="monitoring",persistentvolumeclaim="storage-loki-0"}[6h], 172800)
+                < 0
+              for: 1h
+              labels:
+                severity: warning
+              annotations:
+                summary: At the current ingestion rate the Loki store fills within two days
+                description: >-
+                  Linear projection of the last six hours of free space on storage-loki-0 reaches zero
+                  within 48 hours. Retention is age-based only, so this will not resolve by itself.
 
         # 🚨 ALERT ON A REPLICA THAT DEGRADES WHILE STAYING READY (MeshWeaver#2194, items 4-5).
         # 2026-08-25, ns memex-cloud: two portal pods climbed 2.7 GB → 17.2 and 20.4 GB over four
@@ -416,3 +577,373 @@ prometheus:
                   PortalReplicaWorkingSetDiverged this fires when EVERY replica is heavy, which is the
                   state the divergence ratio cannot represent. See
                   Doc/Architecture/WhyAGcBoundPodStaysInRotation.
+
+    # 🚨 A BOUNDED SCRAPE (Deploy #735, after Systemorph/Memex#1399). The server's memory is its HEAD
+    # SERIES, and the chart's default jobs give it every metric cAdvisor exports (one series per
+    # container per name, more per network interface or block device) from EVERY node, the CI pools
+    # included, whose short-lived build pods mint new series all day. On 2026-12-15..18 the process
+    # grew to ~11 GB, took a system node with it, and left a WAL no 10Gi container could replay.
+    #
+    # Five amendments, and nothing else differs from the chart's defaults:
+    #   1. kubernetes-nodes-cadvisor keeps ONLY the cAdvisor names something reads:
+    #        container_memory_working_set_bytes, container_cpu_usage_seconds_total,
+    #        machine_cpu_cores, machine_memory_bytes — MeshWeaver.Plugins
+    #          Hosting/InstanceAction/Source/ObservationQueries.cs (release + resource samples);
+    #        container_spec_memory_limit_bytes — the PortalHeapEnteringGcDefenceBand alert above;
+    #        the first two also feed the estate's Grafana dashboards (cluster pods, overview).
+    #      A reader of a NEW cAdvisor metric adds it here in the same change, or it reads nothing.
+    #   2. kubernetes-nodes-cadvisor, kubernetes-pods and kubernetes-pods-slow take no target on the
+    #      CI pools (cibuildu24, cibuildv6, cidind). Promtail is kept off those pools for the same
+    #      reason (see the promtail section). The CI namespaces are still read: every CI query in
+    #      ObservationQueries.cs is kube-state-metrics, scraped by kubernetes-service-endpoints.
+    #   3. kubernetes-nodes keeps ONLY kubelet_volume_stats_*: the log-store disk alerts above and
+    #      Hosting's volume reads. No other kubelet metric has a reader.
+    #   4. kubernetes-apiservers keeps ONLY apiserver_requested_deprecated_apis. No alert, dashboard or
+    #      Hosting query reads any other API server metric (hosting-aks-upgrade asks the server itself).
+    #   5. kubernetes-service-endpoints drops the pods of ONE retired ReplicaSet, all of them Evicted.
+    # Every other kube-state-metrics and node-exporter series is kept: the promotion check, the fleet
+    # watch and the dashboards read them.
+    #
+    # Why the WHOLE list is here: the prometheus subchart (19.7.2) has no per-job override, and Helm
+    # replaces a list rather than merging it. So this is the chart's own `scrape_configs`, copied from
+    # its render, with the amendments marked ↓ AMENDED. check-observability-values.py renders the
+    # chart's defaults beside this file and fails if any job differs from them other than by those
+    # amendments, if a job is lost, if a required metric is not kept, or if a CI-pool target survives.
+    prometheus.yml:
+      scrape_configs:
+      - job_name: prometheus
+        static_configs:
+        - targets:
+          - localhost:9090
+      - job_name: kubernetes-apiservers
+        bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        kubernetes_sd_configs:
+        - role: endpoints
+        relabel_configs:
+        - action: keep
+          regex: default;kubernetes;https
+          source_labels:
+          - __meta_kubernetes_namespace
+          - __meta_kubernetes_service_name
+          - __meta_kubernetes_endpoint_port_name
+        scheme: https
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          insecure_skip_verify: true
+        # ↓ AMENDED (Memex#1399): nothing reads the API server's histograms through Prometheus.
+        metric_relabel_configs:
+        - action: keep
+          source_labels:
+          - __name__
+          regex: apiserver_requested_deprecated_apis
+      - job_name: kubernetes-nodes
+        bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        kubernetes_sd_configs:
+        - role: node
+        relabel_configs:
+        - action: labelmap
+          regex: __meta_kubernetes_node_label_(.+)
+        - replacement: kubernetes.default.svc:443
+          target_label: __address__
+        - regex: (.+)
+          replacement: /api/v1/nodes/$1/proxy/metrics
+          source_labels:
+          - __meta_kubernetes_node_name
+          target_label: __metrics_path__
+        scheme: https
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          insecure_skip_verify: true
+        # ↓ AMENDED (Memex#1399): only the volume readings of the kubelet have a reader.
+        metric_relabel_configs:
+        - action: keep
+          source_labels:
+          - __name__
+          regex: kubelet_volume_stats_.+
+      - job_name: kubernetes-nodes-cadvisor
+        bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        kubernetes_sd_configs:
+        - role: node
+        # ↓ AMENDED (Deploy #735): no target on a CI pool. Its short-lived build pods churn series
+        #   that nothing reads; the CI namespaces are read through kube-state-metrics instead.
+        relabel_configs:
+        - action: drop
+          source_labels:
+          - __meta_kubernetes_node_label_agentpool
+          regex: cibuildu24|cibuildv6|cidind
+        - action: labelmap
+          regex: __meta_kubernetes_node_label_(.+)
+        - replacement: kubernetes.default.svc:443
+          target_label: __address__
+        - regex: (.+)
+          replacement: /api/v1/nodes/$1/proxy/metrics/cadvisor
+          source_labels:
+          - __meta_kubernetes_node_name
+          target_label: __metrics_path__
+        scheme: https
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          insecure_skip_verify: true
+        # ↓ AMENDED (Deploy #735): the keep-list. Every name here has a reader (see the block comment).
+        metric_relabel_configs:
+        - action: keep
+          source_labels:
+          - __name__
+          regex: container_cpu_usage_seconds_total|container_memory_working_set_bytes|container_spec_memory_limit_bytes|machine_cpu_cores|machine_memory_bytes
+      - job_name: kubernetes-service-endpoints
+        honor_labels: true
+        kubernetes_sd_configs:
+        - role: endpoints
+        relabel_configs:
+        - action: keep
+          regex: true
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_scrape
+        - action: drop
+          regex: true
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_scrape_slow
+        - action: replace
+          regex: (https?)
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_scheme
+          target_label: __scheme__
+        - action: replace
+          regex: (.+)
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_path
+          target_label: __metrics_path__
+        - action: replace
+          regex: (.+?)(?::\d+)?;(\d+)
+          replacement: $1:$2
+          source_labels:
+          - __address__
+          - __meta_kubernetes_service_annotation_prometheus_io_port
+          target_label: __address__
+        - action: labelmap
+          regex: __meta_kubernetes_service_annotation_prometheus_io_param_(.+)
+          replacement: __param_$1
+        - action: labelmap
+          regex: __meta_kubernetes_service_label_(.+)
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_namespace
+          target_label: namespace
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_service_name
+          target_label: service
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_pod_node_name
+          target_label: node
+        # ↓ AMENDED (Memex#1399): 3,472 Evicted pods of ONE retired Prometheus ReplicaSet (2026-12-18).
+        #   kube-state-metrics v2.8.0 exports about 22 series for each, forever. Only that exact
+        #   ReplicaSet of `monitoring` is dropped. Remove this rule once those pods are deleted.
+        metric_relabel_configs:
+        - action: drop
+          source_labels:
+          - namespace
+          - pod
+          regex: monitoring;loki-prometheus-server-78cd68884f-.+
+      - job_name: kubernetes-service-endpoints-slow
+        honor_labels: true
+        kubernetes_sd_configs:
+        - role: endpoints
+        relabel_configs:
+        - action: keep
+          regex: true
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_scrape_slow
+        - action: replace
+          regex: (https?)
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_scheme
+          target_label: __scheme__
+        - action: replace
+          regex: (.+)
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_path
+          target_label: __metrics_path__
+        - action: replace
+          regex: (.+?)(?::\d+)?;(\d+)
+          replacement: $1:$2
+          source_labels:
+          - __address__
+          - __meta_kubernetes_service_annotation_prometheus_io_port
+          target_label: __address__
+        - action: labelmap
+          regex: __meta_kubernetes_service_annotation_prometheus_io_param_(.+)
+          replacement: __param_$1
+        - action: labelmap
+          regex: __meta_kubernetes_service_label_(.+)
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_namespace
+          target_label: namespace
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_service_name
+          target_label: service
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_pod_node_name
+          target_label: node
+        scrape_interval: 5m
+        scrape_timeout: 30s
+      - job_name: prometheus-pushgateway
+        honor_labels: true
+        kubernetes_sd_configs:
+        - role: service
+        relabel_configs:
+        - action: keep
+          regex: pushgateway
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_probe
+      - job_name: kubernetes-services
+        honor_labels: true
+        kubernetes_sd_configs:
+        - role: service
+        metrics_path: /probe
+        params:
+          module:
+          - http_2xx
+        relabel_configs:
+        - action: keep
+          regex: true
+          source_labels:
+          - __meta_kubernetes_service_annotation_prometheus_io_probe
+        - source_labels:
+          - __address__
+          target_label: __param_target
+        - replacement: blackbox
+          target_label: __address__
+        - source_labels:
+          - __param_target
+          target_label: instance
+        - action: labelmap
+          regex: __meta_kubernetes_service_label_(.+)
+        - source_labels:
+          - __meta_kubernetes_namespace
+          target_label: namespace
+        - source_labels:
+          - __meta_kubernetes_service_name
+          target_label: service
+      - job_name: kubernetes-pods
+        honor_labels: true
+        kubernetes_sd_configs:
+        - role: pod
+        # ↓ AMENDED (Deploy #735): no target on a CI pool. Its short-lived build pods churn series
+        #   that nothing reads; the CI namespaces are read through kube-state-metrics instead.
+        relabel_configs:
+        - action: drop
+          source_labels:
+          - __meta_kubernetes_pod_node_name
+          regex: aks-(cibuildu24|cibuildv6|cidind)-.+
+        - action: keep
+          regex: true
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_scrape
+        - action: drop
+          regex: true
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_scrape_slow
+        - action: replace
+          regex: (https?)
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_scheme
+          target_label: __scheme__
+        - action: replace
+          regex: (.+)
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_path
+          target_label: __metrics_path__
+        - action: replace
+          regex: (\d+);(([A-Fa-f0-9]{1,4}::?){1,7}[A-Fa-f0-9]{1,4})
+          replacement: '[$2]:$1'
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_port
+          - __meta_kubernetes_pod_ip
+          target_label: __address__
+        - action: replace
+          regex: (\d+);((([0-9]+?)(\.|$)){4})
+          replacement: $2:$1
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_port
+          - __meta_kubernetes_pod_ip
+          target_label: __address__
+        - action: labelmap
+          regex: __meta_kubernetes_pod_annotation_prometheus_io_param_(.+)
+          replacement: __param_$1
+        - action: labelmap
+          regex: __meta_kubernetes_pod_label_(.+)
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_namespace
+          target_label: namespace
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_pod_name
+          target_label: pod
+        - action: drop
+          regex: Pending|Succeeded|Failed|Completed
+          source_labels:
+          - __meta_kubernetes_pod_phase
+      - job_name: kubernetes-pods-slow
+        honor_labels: true
+        kubernetes_sd_configs:
+        - role: pod
+        # ↓ AMENDED (Deploy #735): no target on a CI pool. Its short-lived build pods churn series
+        #   that nothing reads; the CI namespaces are read through kube-state-metrics instead.
+        relabel_configs:
+        - action: drop
+          source_labels:
+          - __meta_kubernetes_pod_node_name
+          regex: aks-(cibuildu24|cibuildv6|cidind)-.+
+        - action: keep
+          regex: true
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_scrape_slow
+        - action: replace
+          regex: (https?)
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_scheme
+          target_label: __scheme__
+        - action: replace
+          regex: (.+)
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_path
+          target_label: __metrics_path__
+        - action: replace
+          regex: (\d+);(([A-Fa-f0-9]{1,4}::?){1,7}[A-Fa-f0-9]{1,4})
+          replacement: '[$2]:$1'
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_port
+          - __meta_kubernetes_pod_ip
+          target_label: __address__
+        - action: replace
+          regex: (\d+);((([0-9]+?)(\.|$)){4})
+          replacement: $2:$1
+          source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_port
+          - __meta_kubernetes_pod_ip
+          target_label: __address__
+        - action: labelmap
+          regex: __meta_kubernetes_pod_annotation_prometheus_io_param_(.+)
+          replacement: __param_$1
+        - action: labelmap
+          regex: __meta_kubernetes_pod_label_(.+)
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_namespace
+          target_label: namespace
+        - action: replace
+          source_labels:
+          - __meta_kubernetes_pod_name
+          target_label: pod
+        - action: drop
+          regex: Pending|Succeeded|Failed|Completed
+          source_labels:
+          - __meta_kubernetes_pod_phase
+        scrape_interval: 5m
+        scrape_timeout: 30s

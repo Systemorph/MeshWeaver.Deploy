@@ -72,7 +72,12 @@ memex-local up        # or `update` on an existing install
 ```
 
 `~/.memex-local/registry.yaml` (0600) then carries `pluginCatalog.registryUrl` /
-`instanceId` — and the bootstrap key, when one was given; `helm_deploy` layers it last. On
+`instanceId`, the same registry as the NAMED source `pluginCatalog.registries[{name: Plugins, url, ref}]`, and
+the bootstrap key, when one was given; `helm_deploy` layers it last. 🚨 The name is what makes anything install:
+every `InstallByDefault` entry is `<Source>/<Package>` (the fleet-host template's `Plugins/Hosting`, the wizard's
+`Plugins/*`), and the platform matches `<Source>` against its registries' NAMES; with `registryUrl` alone the one
+source is named by its URL and nothing matched (MeshWeaver.Deploy#742). A file written before that fix is rewritten
+by `helm_deploy` on the next `up`/`update` with its URL, key and id kept. On
 first boot the portal registers itself (presenting the key **once** if it has one), is issued
 its own instance key (stored encrypted in its database, so it survives every `update`),
 installs everything it is granted and lands the modules; `verify --repair` performs the one
@@ -84,8 +89,8 @@ ask for — see
 
 **What installs at first boot in registry mode is the first-run wizard's decision, not the
 chart's.** `helm_deploy` clears the chart's `pluginCatalog.installByDefault` (`["Plugins/*"]`)
-in this mode: the registry source is named by its URL, so that pattern named a source the
-install does not have (`[DefaultInstall] 1 InstallByDefault pattern(s) name a source this
+in this mode: when the registry source was still named by its URL (before #742), that pattern named a source the
+install did not have (`[DefaultInstall] 1 InstallByDefault pattern(s) name a source this
 installation does not have`) while overriding the packages the person ticked in the wizard.
 The instance manifest the wizard writes carries the selection instead. Self-registry mode keeps
 its per-source `<name>/*` entries.
@@ -474,6 +479,16 @@ instance, so any fresh pod may start a newer build than the instance's database 
 not complete fails the operation and nothing is restarted. `memex-local update`, after it moved the images, runs
 `instances follow-images`: the same migrate-then-restart for every running instance (a stopped one migrates at its
 `start`).
+
+**The instances follow the first instance.** The first instance also moves by itself: its in-pod self-update rolls it
+onto an explicit version tag, and nothing used to re-render the further instances. One of them kept running an older
+build behind a `:latest` that `IfNotPresent` never re-pulls, until the package catalogue refused every package for its
+platform floor. So the executor compares each running instance's portal image with the first instance's every
+`MEMEX_INSTANCES_FOLLOW_S` (default 600 s; `0` turns it off) while it is idle. For an instance that differs it files an
+ordinary `update` job (`local-instance-<name>-follow-<time>`, requestedBy `memex-local`), which runs the same
+migrate-then-restart, and its result lands in `results/`. Nothing is filed when the first instance's image cannot be
+read, for a stopped instance, or while such a job is still waiting. `memex-local instances follow-first` runs one pass
+by hand.
 
 **Refused** (nothing changed, exit 3): a name not `^[a-z][a-z0-9-]{1,22}[a-z0-9]$`, a reserved one (`memex
 control build e2e www api default monitoring ingress-nginx kube-system`, `kube-*`), a package not

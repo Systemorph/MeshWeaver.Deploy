@@ -75,7 +75,7 @@ jobs:
       - name: memex-local parses
         run: bash -n deploy/homebrew/bin/memex-local
       - name: shellcheck (memex-local)
-        run: shellcheck -S warning deploy/homebrew/bin/memex-local deploy/homebrew/test/run-tests.sh
+        run: shellcheck -S warning deploy/homebrew/bin/memex-local deploy/homebrew/test/run-tests.sh deploy/homebrew/test/netshape-netns-test.sh
       # The instances executor (share/instances.py) runs under macOS's /usr/bin/python3 — 3.9 on current macOS —
       # so it must parse at that grammar, not only at this runner's newer one.
       - name: instances.py parses (Python 3.9 grammar)
@@ -88,6 +88,13 @@ jobs:
       # can never reach by execution — the heredoc backtick and macOS bash 3.2's empty-array abort.
       - name: Behaviour tests (memex-local)
         run: deploy/homebrew/test/run-tests.sh
+      # The in-VM network shaper (share/vm-netshape.sh) runs as root inside a Colima VM, which no runner has — but
+      # this runner IS Linux with root, so the rendered script runs against real devices in network namespaces:
+      # an IPv4 uplink and a separate IPv6 uplink (col0), the shape that left IPv6 uncapped (MeshWeaver.Deploy#655).
+      - name: Network shaper against real devices (netns, root)
+        run: |
+          sudo apt-get install -y -qq iproute2 iptables >/dev/null
+          sudo deploy/homebrew/test/netshape-netns-test.sh
 
   install:
     name: brew install + test (macOS)

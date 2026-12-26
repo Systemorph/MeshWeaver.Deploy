@@ -6,9 +6,9 @@ name: headscale image
 # by hand. Design: deploy/headscale/README.md.
 #
 # 🚨 THE TAGS, and which one an overlay names.
-#   0.29.7-<short sha>  immutable — what an estate's values file names. The chart values an approved
+#   0.29.9-<short sha>  immutable — what an estate's values file names. The chart values an approved
 #                       ApplyChart binds carry this tag, so the approval binds the bytes that run.
-#   0.29.7              moving — the line, for a laptop `docker pull`. Never name it in an overlay (the
+#   0.29.9              moving — the line, for a laptop `docker pull`. Never name it in an overlay (the
 #                       chart refuses it): IfNotPresent + a moving tag is two nodes running two builds.
 # The line is the upstream Headscale release; a bump of the pinned digest is a new line (the platform
 # repository's .github/release-channels.json declares it, with this repository as its writer, so
@@ -48,9 +48,11 @@ concurrency:
 
 env:
   ACR: meshweaver.azurecr.io
-  LINE: "0.29.7"
-  # The stock client the join test runs: this Headscale release's recommended minimum (its release notes).
+  LINE: "0.29.9"
+  # The OLDER client of the join and mixed-client tests: the last line without the hybrid handshake.
   TAILSCALE_CLIENT: tailscale/tailscale:v1.104.4
+  # The first line with the hybrid post-quantum handshake; v1.106.4+ also reports it (test/mixed-clients.sh).
+  TAILSCALE_CLIENT_HYBRID: tailscale/tailscale:v1.106.6
 
 jobs:
   # Pull requests: build and prove — nothing from a PR reaches ACR, and this job holds no secret
@@ -92,7 +94,7 @@ jobs:
           set -euo pipefail
           cat > ci-values.yaml <<'EOF'
           enabled: true
-          image: { repository: registry.example.com/headscale, tag: "0.29.7-0000000" }
+          image: { repository: registry.example.com/headscale, tag: "0.29.9-0000000" }
           host: headscale.example.com
           ingress: { className: nginx, clusterIssuer: letsencrypt }
           dns:
@@ -135,6 +137,22 @@ jobs:
           none=$(docker exec ts tailscale dns query nosuch.mac.tailnet.internal A 2>&1 || true)
           ! grep -q '100\.64\.0\.77' <<<"$none" || { echo "::error::an UNDECLARED name answered the record's address"; exit 1; }
           echo "a stock Tailscale client joined the chart's config: $ip, 1 node online; MagicDNS serves the declared extra record"
+      # Joining is not reaching: before 0.29.8 a v1.106 client joined and then could not connect to an older one.
+      # The negative control is the last release with that defect, which must fail on the mixed pairs and only there.
+      - name: Old and new Tailscale clients reach each other, two new ones post-quantum
+        run: |
+          set -euo pipefail
+          mkdir -p mixcfg
+          python3 -c "import yaml,os; d=yaml.safe_load(open('cm.yaml'))['data']; [open(os.path.join('mixcfg',k),'w').write(v) for k,v in d.items()]"
+          chmod -R a+rX mixcfg
+          deploy/headscale/test/mixed-clients.sh headscale:ci mixcfg
+          code=0
+          deploy/headscale/test/mixed-clients.sh \
+            headscale/headscale@sha256:11f81665e842809db9fe3006a38c56a66e968baa5abd4bac498e86445572b970 mixcfg > mixed-negative.log 2>&1 || code=$?
+          cat mixed-negative.log
+          [ "$code" -eq 1 ] || { echo "::error::expected 0.29.7 to fail its assertions (exit 1), got $code"; exit 1; }
+          grep -q '^ok   newa -> newb$' mixed-negative.log && grep -q '^FAIL newa -> old: ' mixed-negative.log && grep -q '^FAIL old -> newb: ' mixed-negative.log \
+            || { echo "::error::0.29.7 failed, but not on exactly the mixed pairs"; exit 1; }
       - name: Chart renders nothing by default, the objects when enabled, and refuses what it cannot run
         run: |
           set -euo pipefail
@@ -162,7 +180,7 @@ jobs:
           refuse() { local why="$1"; shift
             if helm template hs deploy/headscale/helm "$@" >/dev/null 2>&1; then echo "::error::rendered although $why"; exit 1; fi; }
           refuse "enabled without image.tag"            -f ci-values.yaml --set image.tag=
-          for moving in 0.29.7 latest 0.29.7-main 0.29.7-0a81; do
+          for moving in 0.29.9 latest 0.29.9-main 0.29.9-0a81; do
             refuse "image.tag is the moving '$moving'"   -f ci-values.yaml --set "image.tag=$moving"
           done
           refuse "host is missing"                      -f ci-values.yaml --set host=
@@ -216,7 +234,7 @@ jobs:
           assert set(by) == {"headscale", "keys"}, f"containers {set(by)}"
           assert not any(m["name"] == "keys-token" for m in by["headscale"].get("volumeMounts", [])), "the server container mounts the keys token"
           assert any(m["name"] == "keys-token" for m in by["keys"]["volumeMounts"]), "the keys sidecar has no token"
-          assert by["keys"]["image"].endswith("headscale-keys:0.29.7-0000000"), f"keys image {by['keys']['image']}"
+          assert by["keys"]["image"].endswith("headscale-keys:0.29.9-0000000"), f"keys image {by['keys']['image']}"
           sec = next(d for d in docs if d["kind"] == "Secret")
           assert sec["metadata"]["annotations"].get("helm.sh/resource-policy") == "keep", "the key Secret is not kept"
           assert not sec.get("data"), "the chart rendered key material"
