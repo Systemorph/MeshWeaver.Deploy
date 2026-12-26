@@ -836,6 +836,14 @@ auth:
     expect(r.returncode == 1 and not (root / IDENTITY).exists(), f"bundle-fetch with a licence that does not cover the source exits 1 and writes nothing (exit {r.returncode})")
     r = run(["sh", str(FETCH)], env=dict(fenv, BUNDLES_REGISTRY_CONFIG=str(cfgs["pro"])))
     expect(r.returncode == 1 and not (root / IDENTITY).exists(), f"bundle-fetch with a plan-scoped licence cannot take the publication whole (exit {r.returncode})")
+    # …and it says WHICH refusal: the edge answers 401 for an ungranted source and for a bad key alike.
+    for account, source, want in (("pro", "Plugins", "NOT GRANTED"), ("edu", "Plugins", "NOT GRANTED"),
+                                  ("full", "no-such-source", "NOT GRANTED"), ("none", "Plugins", "CREDENTIAL REFUSED"),
+                                  ("publisher-wrong", "Plugins", "CREDENTIAL REFUSED")):
+        other = "CREDENTIAL REFUSED" if want == "NOT GRANTED" else "NOT GRANTED"
+        r = run(["sh", str(FETCH)], env=dict(fenv, BUNDLES_REGISTRY_CONFIG=str(cfgs[account]), BUNDLES_SOURCES=source))
+        expect(r.returncode == 1 and want in r.stderr and other not in r.stderr and not (root / IDENTITY).exists(),
+               f"bundle-fetch as {account} for {source} exits 1 saying {want} (exit {r.returncode}, stderr: {r.stderr.strip()[-300:]})")
     r = run(["sh", str(FETCH)], env=dict(fenv, BUNDLES_REGISTRY_CONFIG=str(cfgs["full"])))
     expect(r.returncode == 0 and tree(root / IDENTITY / "Plugins") == tree(pub), f"bundle-fetch with the pod's credential materialises the publication byte for byte (exit {r.returncode}, stderr: {r.stderr.strip()[:200]})")
     r = run(["sh", str(FETCH)], env=dict(fenv, BUNDLES_ROOT=str(work / "root-anon")))

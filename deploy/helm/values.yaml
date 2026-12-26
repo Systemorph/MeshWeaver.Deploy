@@ -739,6 +739,10 @@ portal:
 # A source whose tag is absent for the identity is UNSEALED: the init container logs it, writes
 # nothing for that source and exits 0 — the pre-warm compiles that source as it does today. Any
 # other failure (a denied pull, a network error, a torn publication) exits 1 and holds the pod.
+# List ONLY sources the instance's licence covers WHOLE (a plan-less `<Source>/*` grant): a
+# plan-scoped or single-package grant does not reach a source's publication, and one source that is
+# not granted holds the pod (the log then says NOT GRANTED, as opposed to CREDENTIAL REFUSED). Never
+# list `meshweaver-content`: that is the platform's own content bake, and the portal image carries it.
 # `packageHost` (below) switches the same container to the package host's HTTP API instead.
 bundles:
   registry: ""                    # e.g. cr.meshweaver.cloud — set ⇒ the init container renders
