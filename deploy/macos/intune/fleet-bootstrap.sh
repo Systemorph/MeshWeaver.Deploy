@@ -64,6 +64,11 @@
 # AcceptTokens FAILS (exit 1, named in the log) before it installs anything. Jobs NO ⇒ no build host (no build VM,
 # runners, priority agent); tokens NO ⇒ no token models beyond the portal's own chat model.
 #
+# NO LOCAL STACK, optional (1.18.0): NoLocalStackOn (a list of machine ids; environment FLEET_NO_LOCAL_STACK_ON) names the
+# Macs that keep everything this script installs — tools, private network, GPU limit, back-lease agent — but run no local
+# instance: `memex-local up`, the join and the build host are skipped, and only the back-lease agent is loaded. It never
+# STOPS what already runs. For a Mac whose memory belongs to a model run.
+#
 # OPERATOR SSH, optional: OperatorSshKeys (a profile array of OpenSSH public keys, or one string of newline-separated
 # keys; environment FLEET_OPERATOR_SSH_KEYS, newline-separated). Accepted: one line each, ssh-ed25519 /
 # ecdsa-sha2-nistp{256,384,521} / ssh-rsa, no options prefix, never private key material. Absent ⇒ not configured.
@@ -75,7 +80,7 @@
 # every command that would change the machine instead of running it.
 set -uo pipefail
 
-readonly FLEET_BOOTSTRAP_VERSION="1.17.2"
+readonly FLEET_BOOTSTRAP_VERSION="1.18.0"
 readonly BREW_PREFIX="${FLEET_BREW_PREFIX:-/opt/homebrew}"
 readonly TAILSCALED_LABEL="com.meshweaver.fleet.tailscaled"
 readonly TAILSCALED_PLIST="${FLEET_LAUNCHDAEMONS_DIR:-/Library/LaunchDaemons}/${TAILSCALED_LABEL}.plist"
@@ -1200,8 +1205,21 @@ step_signin_install() {
   write_reading signin failed "internal on: $(last_said "$out")"; return 1
 }
 
+# Is this Mac ($1, its machine id) one the profile keeps without a local stack (NoLocalStackOn)? 0 = yes.
+no_local_stack() {
+  local list; list="$(pref_list "$(setting FLEET_NO_LOCAL_STACK_ON NoLocalStackOn)" | tr '[:upper:]' '[:lower:]')"
+  [ -n "$1" ] && [ -n "$list" ] || return 1
+  case ",$list," in *",$1,"*) return 0 ;; esac
+  return 1
+}
+
 step_memex() {
   local user="$1" machine="$2" control registry home mlocal
+  if no_local_stack "$machine"; then
+    log "memex: $machine is in NoLocalStackOn — no local stack is started, joined or attached to the build queue here (what already runs is not stopped)"
+    write_reading local-stack off "NoLocalStackOn names $machine"; return 0
+  fi
+  write_reading local-stack on "not in NoLocalStackOn"
   control="$(setting FLEET_CONTROL_URL ControlUrl)"; registry="$(setting FLEET_REGISTRY_URL RegistryUrl)"
   home="$(user_home "$user")"; mlocal="$BREW_PREFIX/bin/memex-local"
   [ -n "$control" ] || { STEP_STAGE="join"; log "memex: WAITING for ControlUrl (the com.memex.local configuration profile) — the join is not filed without it"; write_reading join skipped "no ControlUrl in the com.memex.local profile"; return 0; }
@@ -1460,13 +1478,17 @@ stop_held_forward() {
 }
 
 step_background_agents() {
-  local user="$1" uid dir f label loaded=0 failed="" n=0 owner
+  local user="$1" uid dir f label loaded=0 failed="" n=0 owner bare=""
+  no_local_stack "$(machine_id)" && bare=1
   uid="$(id -u "$user" 2>/dev/null)" || return 0
   dir="$(user_home "$user")/.memex-local/launchd-bg"
   [ -d "$dir" ] || return 0
   for f in "$dir"/*.plist; do
     [ -f "$f" ] || continue
-    n=$((n + 1)); label="$(basename "$f" .plist)"
+    label="$(basename "$f" .plist)"
+    # without a local stack only the back-lease agent has work: the others serve or start what is meant to stay off
+    if [ -n "$bare" ] && [ "$label" != com.memex.local.backlease ]; then log "launchd: $label not loaded — this Mac is in NoLocalStackOn"; continue; fi
+    n=$((n + 1))
     owner="$(stat -f%Su "$f" 2>/dev/null || stat -c%U "$f" 2>/dev/null || true)"
     if [ -L "$f" ] || [ "$owner" != "$user" ]; then log "launchd: REFUSED $f — not a regular file owned by $user"; failed="$failed $label"; continue; fi
     if launchctl print "gui/$uid" >/dev/null 2>&1 && launchctl print "gui/$uid/$label" >/dev/null 2>&1; then

@@ -51,6 +51,7 @@ HERE, naming the key — never a pod that starts and answers 503 for want of a v
 {{- if $v.ingress.enabled -}}
 {{- if not $v.ingress.host }}{{ fail "ingress.host is required when ingress.enabled" }}{{ end -}}
 {{- if not $v.ingress.className }}{{ fail "ingress.className is required when ingress.enabled" }}{{ end -}}
+{{- if eq (toString $v.ingress.className) (toString $v.ingress.secondClassName) }}{{ fail "ingress.secondClassName equals ingress.className — it names the OTHER controller the host is moving to" }}{{ end -}}
 {{- if not $v.ingress.clusterIssuer }}{{ fail "ingress.clusterIssuer is required when ingress.enabled — the cert-manager ClusterIssuer that issues this host's certificate" }}{{ end -}}
 {{- if not $v.ingress.tlsSecretName }}{{ fail "ingress.tlsSecretName is required when ingress.enabled — this host's OWN TLS Secret" }}{{ end -}}
 {{- if not $v.ingress.paths }}{{ fail "ingress.paths is empty — the Ingress routes /v1 (Prefix) and /healthz (Exact)" }}{{ end -}}

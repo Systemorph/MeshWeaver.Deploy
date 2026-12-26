@@ -371,6 +371,12 @@ def validate(spec, spec_dir):
             for k, v in keys.items():
                 if k.startswith("GpuWiredReserveMb") and (isinstance(v, bool) or not isinstance(v, int) or v < 4096):
                     p.append(f"{w}: keys.{k} must be a whole number of MiB of at least 4096 (the bootstrap keeps it from the GPU)")
+            # the Macs that run no local stack (bootstrap 1.18.0): machine ids as the bootstrap derives them (lower-case host
+            # names) — anything else would match no Mac, and the stack would be started again in silence
+            if "NoLocalStackOn" in keys:
+                hosts = keys["NoLocalStackOn"]
+                if not isinstance(hosts, list) or not hosts or not all(isinstance(x, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", x) for x in hosts):
+                    p.append(f"{w}: keys.NoLocalStackOn must be a non-empty list of machine ids (lower-case letters, digits, hyphens; omit it when every Mac runs a local stack)")
             # the bootstrap's pin for the fleet loader (it travels in the profile: minutes, not the agent's 8 h)
             if ("BootstrapCommit" in keys) != ("BootstrapSha256" in keys):
                 p.append(f"{w}: keys.BootstrapCommit and keys.BootstrapSha256 go together (the loader verifies one by the other)")
@@ -1943,6 +1949,14 @@ def self_test():
         gpu["customProfiles"][0]["keys"]["GpuWiredReserveMbMacStudio"] = badv
         v = validate(gpu, ".")
         expect(f"validate: GpuWiredReserveMbMacStudio = {badv!r} is refused (whole MiB, at least 4096)", any("GpuWiredReserveMbMacStudio" in x for x in v), v)
+    bare = copy.deepcopy(spec)
+    bare["customProfiles"][0]["keys"]["NoLocalStackOn"] = ["studio-2", "studio-3"]
+    expect("validate: NoLocalStackOn with machine ids passes", not validate(bare, "."), validate(bare, "."))
+    expect("validate: …and travels as the comma-separated string the bootstrap reads", build_plist(bare["customProfiles"][0])["PayloadContent"][0].get("NoLocalStackOn") == "studio-2,studio-3")
+    for badv in ("studio-2", [], ["Studio-2"], [2], ["a,b"]):
+        bare["customProfiles"][0]["keys"]["NoLocalStackOn"] = badv
+        v = validate(bare, ".")
+        expect(f"validate: NoLocalStackOn = {badv!r} is refused (a list of machine ids)", any("NoLocalStackOn" in x for x in v), v)
     cls = copy.deepcopy(spec)
     cls["customProfiles"][0]["keys"]["AcceptJobsMacStudio"] = False
     expect("validate: AcceptJobsMacStudio = false passes", not validate(cls, "."), validate(cls, "."))

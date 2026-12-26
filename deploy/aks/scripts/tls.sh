@@ -7,7 +7,7 @@
 #   az aks command invoke -g <rg> -n <cluster> --command "LE_EMAIL=$LE_EMAIL INGRESS_HOST=$INGRESS_HOST bash tls.sh" --file tls.sh
 set -uo pipefail
 NS=memex
-: "${LE_EMAIL:?set LE_EMAIL for the Let's Encrypt account}"
+: "${LE_EMAIL:?set LE_EMAIL for the ACME account}"
 HOST="${INGRESS_HOST:-portal.example.com}"
 
 helm repo add jetstack https://charts.jetstack.io >/dev/null 2>&1 || true
