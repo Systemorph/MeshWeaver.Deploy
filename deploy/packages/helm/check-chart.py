@@ -139,6 +139,10 @@ if len(two) == 2:
     check("cert-manager.io/cluster-issuer" in first["metadata"]["annotations"]
           and "cert-manager.io/cluster-issuer" not in (second["metadata"].get("annotations") or {}), "only the first Ingress owns the certificate")
 
+moving = {d["spec"]["ingressClassName"]: d["spec"]["tls"][0]["secretName"]
+          for d in docs(merge(BASE, {"ingress": merge(INGRESS, {"secondClassName": "traefik", "secondTlsSecretName": "in-use"})})) if d["kind"] == "Ingress"}
+check(moving == {"nginx": INGRESS["tlsSecretName"], "traefik": "in-use"}, "secondTlsSecretName changes the second Ingress's Secret only")
+
 both = {"cert-manager.io/acme-challenge-type": "http01", "acme.cert-manager.io/http01-edit-in-place": "true",
         "nginx.ingress.kubernetes.io/proxy-read-timeout": "60"}
 two = {d["spec"]["ingressClassName"]: d["metadata"].get("annotations") or {}
@@ -148,6 +152,7 @@ check(two["traefik"] == {"nginx.ingress.kubernetes.io/proxy-read-timeout": "60"}
 
 # ── refusals ──
 refused(merge(BASE, {"ingress": merge(INGRESS, {"secondClassName": "nginx"})}), "equals ingress.className", "a second class that is the first")
+refused(merge(BASE, {"ingress": merge(INGRESS, {"secondTlsSecretName": "in-use"})}), "without ingress.secondClassName", "a second Secret with no second Ingress")
 for moving in ["v1", "latest", "v1-main", "v1-0a8189", "1.0.0"]:
     refused(merge(BASE, {"image": {"tag": moving}}), "is not an immutable", f"the moving tag '{moving}'")
 refused(merge(BASE, {"image": {"tag": ""}}), "is not an immutable", "no tag")

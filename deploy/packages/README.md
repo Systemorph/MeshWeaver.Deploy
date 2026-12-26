@@ -156,8 +156,18 @@ ingress:
 
 **Moving the host to another ingress controller:** `ingress.secondClassName` serves the same host, routes and TLS Secret
 on a second class beside the first. Add that controller's namespace to `networkPolicy.ingressNamespaces`, test with
-`curl --resolve <host>:443:<new address> https://<host>/healthz`, then change DNS. The certificate stays with the first
-class: it renews only while DNS points there, so finish the move (swap the two classes) before the next renewal.
+`curl --resolve <host>:443:<new address> https://<host>/healthz`, then change DNS.
+
+**Then move the renewal, before the certificate's next one.** An HTTP-01 challenge is asked wherever DNS points, but the
+solver runs on the class the ClusterIssuer names. The annotation
+`acme.cert-manager.io/http01-ingress-ingressclassname: <second class>` in `ingress.annotations` changes that, and only for
+a certificate created with it: cert-manager (read in v1.20.2) never adds it to an existing Certificate. So have a new one
+issued beside the one in use:
+
+1. With DNS on the new controller only, set the annotation, a NEW `ingress.tlsSecretName`, and
+   `ingress.secondTlsSecretName` to the Secret served until now. The new certificate is issued through the new controller,
+   which proves the renewal; visitors keep the old one. Its Certificate object is deleted, its Secret stays.
+2. When the new Certificate is Ready, clear `ingress.secondTlsSecretName`.
 
 Optional: `replicaCount` (2), `cacheSeconds` (60, at most 60), `retryAfterSeconds` (30),
 `registry.port` (8080), `registry.timeoutSeconds` (10), `networkPolicy.dns`, `resources`, probes,
