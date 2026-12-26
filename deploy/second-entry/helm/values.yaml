@@ -1,0 +1,28 @@
+enabled: false
+
+# The second controller's class, e.g. traefik (deploy/traefik).
+className: ""                # required
+
+# The portal's Service, in this release's namespace.
+service:
+  name: memex-portal-service
+  port: 8080
+  grpcPort: 8081             # 0 = no gRPC Ingress
+
+hosts: []                    # required
+#  - host: portal.example.com
+#    tlsSecret: portal-tls   # the Secret this host is served with. The portal's own is fine while testing.
+#    cookieName: PORTAL_AFFINITY
+#    # Only once DNS names the second controller ALONE: a new certificate, its challenge answered by className, issued
+#    # into a NEW Secret while tlsSecret keeps serving. When it is Ready, set tlsSecret to that name and keep this.
+#    certificate: { secretName: portal-second-tls, clusterIssuer: letsencrypt-prod }
+
+# Paths of the web Ingress besides /, as the portal's own has them.
+extraPaths: []               # e.g. [{ path: /next, portName: next }]
+
+# One pod answers all of these: MCP sessions and their sign-in live in one pod's memory.
+mcpPaths: [/mcp, /register, /authorize, /token]
+# The one method that is native gRPC; gRPC-web stays on the web Ingress.
+grpcPath: /meshweaver.v1.Mesh/Open
+
+timeoutSeconds: 3600

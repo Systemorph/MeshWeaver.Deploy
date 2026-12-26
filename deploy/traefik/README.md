@@ -29,6 +29,9 @@ offers no such value.
   instead: it stays on its pod, also when pods are added, and moves once to a live pod when its own goes away.
 - Traefik adds no `Strict-Transport-Security` by itself; the chart does (`hstsSeconds`). It also removes the backend's
   `Server` header, as nginx does.
+- `proxy-body-size` is applied only together with `proxy-request-buffering: "on"`, which spools every upload to the
+  controller first. Without it nothing here limits an upload (measured on 3.8.3): the application must, as the portal
+  does (Kestrel's 30 MB, and its own limit on each upload route).
 - The session cookie is Traefik's own, so a host's open sessions are re-assigned once when it moves.
 
 ## Moving a host
