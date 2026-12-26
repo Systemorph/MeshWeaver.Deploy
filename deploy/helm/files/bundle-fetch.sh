@@ -91,10 +91,10 @@ refusal() {
   probe="$staging_root/probe.err"
   # Any tag answers the question: "not found" is an answer the registry gives only to a reader.
   if "$oras" resolve "$@" "$registry/plugins/releases:$identity" >/dev/null 2>"$probe" \
-     || grep -q ': not found$' "$probe"; then
+     || grep -Eqi ': not found[[:space:]]*$' "$probe"; then
     printf '%s' "NOT GRANTED: $registry accepts this pod's registry credential, but its licence does not cover the publication $repository, or no such source exists. The credential is not broken. Remove the source from bundles.sources, or extend the instance's licence to the whole source"
   elif grep -Eqi 'status code 40[13]|unauthorized|denied|forbidden' "$probe"; then
-    printf '%s' "CREDENTIAL REFUSED: $registry does not accept this pod's registry credential at all (portal.imagePullSecret); no source can be fetched with it"
+    printf '%s' "CREDENTIAL REFUSED: $registry refuses this pod's registry credential for every publication (portal.imagePullSecret): the key is wrong or revoked, or its instance holds no current licence. No source can be fetched with it"
   fi
 }
 
