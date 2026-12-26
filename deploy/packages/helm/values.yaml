@@ -62,6 +62,8 @@ ingress:
   enabled: false
   host: ""              # required when enabled, e.g. packages.example.com
   className: ""         # required when enabled
+  secondClassName: ""   # optional: serve the same host on a second controller too, while the host moves (its namespace
+                        # must be in networkPolicy.ingressNamespaces). The certificate stays with the first.
   clusterIssuer: ""     # required when enabled: the cert-manager ClusterIssuer (cert-manager.io/cluster-issuer)
   tlsSecretName: ""     # required when enabled: this host's OWN TLS Secret, written by cert-manager
   annotations: {}

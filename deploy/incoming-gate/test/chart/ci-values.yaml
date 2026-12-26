@@ -1,6 +1,6 @@
 # The chart test's values: neutral samples only.
 enabled: true
-image: { repository: registry.example.com/incoming-gate, digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000", tag: "1.104.4-0000000" }
+image: { repository: registry.example.com/incoming-gate, digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000", tag: "1.106.6-0000000" }
 host: hooks.example.com
 ingress: { clusterIssuer: letsencrypt, sourceRanges: ["192.0.2.0/24", "2001:db8::/32"] }
 keyVault: { vaultName: kv-example, tenantId: "<tenant-id>", identityClientId: "<client-id>" }

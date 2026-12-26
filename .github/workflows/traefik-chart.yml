@@ -1,0 +1,49 @@
+name: Traefik chart
+
+# Proves deploy/traefik on a throwaway cluster: post-quantum TLS, the portal's sticky sessions, pod loss, a
+# long-idle WebSocket, and what the controller may not read. Publishes nothing: the image is the upstream one,
+# by digest. Not a required gate, so the path filter is correct here. Design: deploy/traefik/README.md.
+on:
+  pull_request:
+    paths:
+      - deploy/traefik/**
+      - .github/workflows/traefik-chart.yml
+  push:
+    branches: [main]
+    paths:
+      - deploy/traefik/**
+      - .github/workflows/traefik-chart.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: traefik-chart-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  chart:
+    name: Traefik chart (post-quantum TLS, sticky sessions, least privilege)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+        with:
+          version: v3.16.3
+      - name: Renders nothing by default, and refuses what it cannot run
+        run: |
+          set -euo pipefail
+          [ -z "$(helm template edge deploy/traefik/helm | grep '^kind:' || true)" ] || { echo "::error::rendered objects with enabled: false"; exit 1; }
+          good=(--set enabled=true --set ingressClass=traefik --set 'namespaces={app}')
+          helm template edge deploy/traefik/helm "${good[@]}" >/dev/null
+          for bad in ingressClass=nginx ingressClass=webapprouting.kubernetes.azure.com ingressClass= namespaces=null image.digest=v3; do
+            ! helm template edge deploy/traefik/helm "${good[@]}" --set "$bad" >/dev/null 2>&1 || { echo "::error::rendered with $bad"; exit 1; }
+          done
+      - name: A throwaway cluster
+        uses: helm/kind-action@v1.15.2
+      - name: The chart on a real cluster
+        run: |
+          python3 -m pip install --quiet websocket-client
+          deploy/traefik/test/run.sh

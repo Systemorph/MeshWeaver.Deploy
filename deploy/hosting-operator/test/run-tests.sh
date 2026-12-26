@@ -190,6 +190,22 @@ refuses "dns refuses a host outside its zone" "is not inside zone" \
   env AZ_DNS_RESOURCE_GROUP=rg hosting-dns upsert --zone example.com --host evil.other.com --target 1.2.3.4
 refuses "dns refuses a non-IPv4 target"    "is not an IPv4 address" \
   env AZ_DNS_RESOURCE_GROUP=rg hosting-dns upsert --zone example.com --host a.example.com --target not-an-ip
+# A repoint adds the new address BEFORE it removes the old one, so the name never has none; a re-run finishes a half-done one.
+_dns=$(mktemp -d); cat > "$_dns/az" <<'AZ'
+#!/usr/bin/env bash
+case "$*" in *" show "*) printf '%s\n' $FAKE_A ;; *"${FAKE_FAILS:-never}"*) exit 1 ;; *) printf '%s ' "$@" | grep -oE '(add|remove)-record|--ipv4-address [0-9.]+' | paste -sd' ' - >> "$FAKE_LOG.ops" ;; esac
+AZ
+chmod +x "$_dns/az"
+dns_ops() { : > "$_dns/log.ops"; FAKE_A="$1" FAKE_LOG="$_dns/log" PATH="$_dns:$PATH" AZ_DNS_RESOURCE_GROUP=rg \
+  hosting-dns upsert --zone example.com --host a.example.com --target 203.0.113.2 >/dev/null 2>&1; local rc=$?
+  { sed 's/--ipv4-address //g' "$_dns/log.ops"; echo "exit $rc"; } | paste -sd'|' -; }
+dns_case() { local got; got=$(dns_ops "$2"); if [ "$got" = "$3" ]; then ok "$1"; else bad "$1" "got '$got', expected '$3'"; fi; }
+dns_case "dns creates a missing record"            ""                        "add-record 203.0.113.2|exit 0"
+dns_case "dns adds the new address first"          "203.0.113.1"             "add-record 203.0.113.2|remove-record 203.0.113.1|exit 0"
+dns_case "dns finishes a half-done repoint"        "203.0.113.1 203.0.113.2" "remove-record 203.0.113.1|exit 0"
+dns_case "dns keeps a record that is right"        "203.0.113.2"             "exit 0"
+FAKE_FAILS=remove-record dns_case "dns fails when the old address stays" "203.0.113.1" "add-record 203.0.113.2|exit 1"
+FAKE_FAILS=add-record dns_case "dns removes nothing when the new one is refused" "203.0.113.1" "exit 1"
 refuses "redirect refuses a relative target" "is not an absolute URL" \
   env HOSTING_DRY_RUN=true hosting-redirect suspend --namespace n --host h.example.com --target /paywall
 refuses "deploy refuses a missing values file" "does not exist" \
