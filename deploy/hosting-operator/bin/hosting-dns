@@ -72,10 +72,9 @@ hosting::need_flag target "$target"
 # 🚨 The new value is added BEFORE the old one goes. The other way round the name has no address for a few seconds, and a
 # resolver that asks in that window remembers "no address" for the zone's negative-cache time. With both values listed,
 # every answer is one that works: a name is repointed only to an address that already serves it.
-mapfile -t values <<<"$current"
+read -r -d '' -a values <<<"$current" || true  # one address per word, however az separates them
 stale=() present=false
 for value in "${values[@]}"; do
-  [ -n "$value" ] || continue
   if [ "$value" = "$target" ]; then present=true; else stale+=("$value"); fi
 done
 
@@ -96,7 +95,7 @@ if ! $present; then
     --ipv4-address "$target" --output none \
     || hosting::die "could not add A record ${record} → ${target} in zone ${zone}"
 fi
-for value in ${stale[@]+"${stale[@]}"}; do
+for value in "${stale[@]}"; do
   hosting::do az network dns record-set a remove-record -g "$rg" -z "$zone" -n "$record" \
     --ipv4-address "$value" --keep-empty-record-set --output none \
     || hosting::die "added ${target}, but could not remove the old value ${value} — ${record}.${zone} answers with both; run the same step again"
