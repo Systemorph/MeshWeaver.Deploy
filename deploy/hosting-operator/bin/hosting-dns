@@ -69,23 +69,37 @@ hosting::need_flag target "$target"
 [[ "$target" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
   || hosting::die "target '${target}' is not an IPv4 address. It comes from \$INGRESS_IP — an empty or wrong value here points the new instance's hostname at nothing."
 
-if [ "$current" = "$target" ]; then
+# 🚨 The new value is added BEFORE the old one goes. The other way round the name has no address for a few seconds, and a
+# resolver that asks in that window remembers "no address" for the zone's negative-cache time. With both values listed,
+# every answer is one that works: a name is repointed only to an address that already serves it.
+mapfile -t values <<<"$current"
+stale=() present=false
+for value in "${values[@]}"; do
+  [ -n "$value" ] || continue
+  if [ "$value" = "$target" ]; then present=true; else stale+=("$value"); fi
+done
+
+if $present && [ ${#stale[@]} -eq 0 ]; then
   hosting::log "A record ${record}.${zone} already points at ${target}"
   hosting::say dns kept
   exit 0
 fi
 
-if [ -n "$current" ]; then
-  hosting::log "A record ${record}.${zone} points at ${current}; repointing to ${target}"
-  hosting::do az network dns record-set a remove-record -g "$rg" -z "$zone" -n "$record" \
-    --ipv4-address "$current" --keep-empty-record-set --output none \
-    || hosting::die "could not remove the existing A record value"
+if [ ${#stale[@]} -gt 0 ]; then
+  hosting::log "A record ${record}.${zone} points at ${values[*]}; repointing to ${target}"
 else
   hosting::log "create A record ${record}.${zone} → ${target}"
 fi
 
-hosting::do az network dns record-set a add-record -g "$rg" -z "$zone" -n "$record" \
-  --ipv4-address "$target" --output none \
-  || hosting::die "could not add A record ${record} → ${target} in zone ${zone}"
+if ! $present; then
+  hosting::do az network dns record-set a add-record -g "$rg" -z "$zone" -n "$record" \
+    --ipv4-address "$target" --output none \
+    || hosting::die "could not add A record ${record} → ${target} in zone ${zone}"
+fi
+for value in ${stale[@]+"${stale[@]}"}; do
+  hosting::do az network dns record-set a remove-record -g "$rg" -z "$zone" -n "$record" \
+    --ipv4-address "$value" --keep-empty-record-set --output none \
+    || hosting::die "added ${target}, but could not remove the old value ${value} — ${record}.${zone} answers with both; run the same step again"
+done
 
 hosting::say dns upserted
