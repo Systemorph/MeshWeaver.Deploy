@@ -273,6 +273,9 @@ jobs:
           refuse "a key has no user"                    -f ci-values.yaml "${keys[@]}" --set 'preauthKeys.keys[0].user='
           refuse "renewHours is not below validHours"   -f ci-values.yaml "${keys[@]}" --set 'preauthKeys.keys[0].validHours=24' --set 'preauthKeys.keys[0].renewHours=24'
           echo "chart: nothing by default; enabled → $kinds; OIDC secret stays a mounted file; every refusal holds"
+      # preauthKeys.withdrawn: the sidecar may delete exactly the withdrawn Secrets, and nothing renders while it is empty.
+      - name: Chart renders withdrawn pre-auth keys with rights on exactly those Secrets
+        run: bash deploy/headscale/test/withdrawn-chart.sh
 
   # main (push or dispatch): build the same way, push both tags, read them back.
   publish:

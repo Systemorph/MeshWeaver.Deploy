@@ -4,7 +4,8 @@
 Serves http://127.0.0.1:<port>/api/v1/namespaces/<ns>/secrets/<name> from an in-memory store seeded
 with the names given on the command line (as the chart pre-creates them). It refuses a request
 without the bearer token from the token file, answers 404 for any other Secret, and records each
-write to <state dir>/<name>.json so the test can read what the script stored.
+write to <state dir>/<name>.json so the test can read what the script stored. Every DELETE it receives
+is a line in <state dir>/deletes.log, refused ones included.
 Usage: kube-stub.py <port> <token file> <state dir> <secret> [<secret> …]
 """
 import json
@@ -72,16 +73,15 @@ class Handler(BaseHTTPRequestHandler):
         self.answer(200, store[name])
 
     def do_DELETE(self):
+        with (state / "deletes.log").open("a") as log:
+            log.write(self.path + "\n")
         name = self.secret()
         if not name:
             return
         if name.endswith("-nodelete"):  # a Secret the Role cannot delete: the API server refuses the DELETE
             self.answer(403, {"reason": "Forbidden"})
             return
-        if name not in store:  # the API server answers 404 for a Secret that is already gone
-            self.answer(404, {"reason": "NotFound"})
-            return
-        store.pop(name)  # gone: every later GET answers 404
+        store.pop(name)  # secret() has answered 404 for a name that is not there; gone now: every later GET answers 404
         (state / f"{name}.json").unlink(missing_ok=True)
         self.answer(200, {"kind": "Status", "status": "Success"})
 

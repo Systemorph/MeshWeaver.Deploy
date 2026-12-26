@@ -14,7 +14,7 @@ sed -e 's#/tmp/hs/#/tmp/hk/#g' "$cfg" > "$root/config.yaml"
 headscale serve -c "$root/config.yaml" > "$root/serve.log" 2>&1 &
 hs_pid=$!
 echo stub-token > "$root/sa/token"; echo control > "$root/sa/namespace"
-python3 /test/kube-stub.py 18080 "$root/sa/token" "$root/state" hs-preauth-bridge hs-preauth-mac hs-preauth-readonly hs-preauth-nodelete > "$root/stub.log" 2>&1 &
+python3 /test/kube-stub.py 18080 "$root/sa/token" "$root/state" hs-preauth-bridge hs-preauth-mac hs-preauth-readonly hs-preauth-nodelete hs-preauth-w > "$root/stub.log" 2>&1 &
 stub_pid=$!
 trap 'kill "$hs_pid" "$stub_pid" 2>/dev/null || true' EXIT
 for _ in $(seq 1 60); do headscale -c "$root/config.yaml" health >/dev/null 2>&1 && break; sleep 0.5; done
@@ -168,6 +168,83 @@ echo '[{"name": "bridge", "secret": "hs-preauth-bridge"}]' > "$root/withdrawn.js
 run || { cat "$root/run.log"; bad "a pass withdrawing the last declared key exited non-zero"; }
 [ "$(valid_in_hs "$bridge_id")" = false ] && [ "$(secret_code hs-preauth-bridge)" = 404 ] \
   && pass "withdrawing the last declared key expires it and deletes its Secret" || bad "the bridge key ($bridge_id) survived its withdrawal"
+
+# 11. What a withdrawal must never do. `w` is minted afresh for each case; `other` stays declared throughout and may never
+# be touched. The headscale on PATH is a wrapper that can refuse one subcommand, so a refused expiry is a real failure.
+real_hs=$(command -v headscale); mkdir -p "$root/bin"
+cat > "$root/bin/headscale" <<EOF
+#!/usr/bin/env bash
+[ -n "\${REFUSE:-}" ] && case " \$* " in *" preauthkeys \$REFUSE "*) echo "refused by the test" >&2; exit 1 ;; esac
+exec "$real_hs" "\$@"
+EOF
+chmod 0755 "$root/bin/headscale"
+wrun() { # wrun <keys json> <withdrawn json, or - for no file> [VAR=value ...]
+  printf '%s' "$1" > "$root/kw.json"
+  if [ "$2" = - ]; then rm -f "$root/ww.json"; else printf '%s' "$2" > "$root/ww.json"; fi
+  shift 2
+  env PATH="$root/bin:$PATH" WITHDRAWN_CONFIG="$root/ww.json" KEYS_CONFIG="$root/kw.json" HEADSCALE_CONFIG="$root/config.yaml" \
+    KUBE_API=http://127.0.0.1:18080 KUBE_SA_DIR="$root/sa" "$@" headscale-keys --once > "$root/run.log" 2>&1
+}
+annotate() { # annotate <secret> <merge patch>
+  curl -s -o /dev/null -X PATCH -H 'Authorization: Bearer stub-token' -H 'Content-Type: application/merge-patch+json' \
+    --data "$2" "http://127.0.0.1:18080/api/v1/namespaces/control/secrets/$1"
+}
+deletes() { wc -l < "$root/state/deletes.log" | tr -d ' '; }
+valid_ids() { h preauthkeys list -o json | jq -c --argjson now "$(date +%s)" '[.[] | select((.expiration.seconds // 0) > $now) | .id] | sort'; }
+other='{"name": "nd", "user": "nd-user", "secret": "hs-preauth-nodelete"}'
+w='{"name": "w", "user": "w-user", "secret": "hs-preauth-w"}'
+gone_w='[{"name": "w", "secret": "hs-preauth-w"}]'
+kept() { # kept <what> <why in the log> <key id>: the pass failed, said why, deleted nothing and expired nothing
+  if grep -q "$2" "$root/run.log" && [ "$(secret_code hs-preauth-w)" = 200 ] && [ "$(deletes)" = "$del" ] && [ "$(valid_ids)" = "$ids" ]; then
+    pass "$1: the pass fails, the Secret is kept, no key is expired"
+  else cat "$root/run.log"; bad "$1: expected '$2', no delete ($del -> $(deletes)) and unchanged valid keys ($ids -> $(valid_ids))"; fi
+}
+wrun "[$other, $w]" - || { cat "$root/run.log"; bad "setup: minting other and w exited non-zero"; }
+w_id=$(id_of hs-preauth-w); other_id=$(id_of hs-preauth-nodelete); del=$(deletes); ids=$(valid_ids)
+[ "$(valid_in_hs "$w_id")" = true ] && [ "$(valid_in_hs "$other_id")" = true ] || bad "setup: w ($w_id) and other ($other_id) are not both valid"
+
+# 11a. An empty list, and no list at all, act on nothing - also when the key is no longer declared.
+for list in '[]' -; do
+  wrun "[$other]" "$list" || { cat "$root/run.log"; bad "a pass with withdrawn list '$list' exited non-zero"; }
+  [ "$(deletes)" = "$del" ] && [ "$(valid_ids)" = "$ids" ] && [ "$(secret_code hs-preauth-w)" = 200 ] \
+    && pass "withdrawn list '$list': nothing expired, nothing deleted" || bad "withdrawn list '$list' acted ($ids -> $(valid_ids))"
+done
+
+# 11b. headscale refuses the expiry, or cannot list its keys: the Secret is the only record of the key, so it stays.
+wrun "[$other]" "$gone_w" REFUSE=expire && bad "a pass whose expiry was refused exited 0"
+kept "a refused expiry" "1 key(s) are not confirmed expired"
+wrun "[]" "$gone_w" REFUSE=list && bad "a pass that could not list the keys exited 0"
+kept "an unreadable key list" "headscale could not list its keys"
+
+# 11c. A Secret whose record cannot identify the key.
+exp=$(jq -r '.metadata.annotations["headscale.meshweaver.net/expires-at"]' "$root/state/hs-preauth-w.json")
+annotate hs-preauth-w '{"metadata": {"annotations": {"headscale.meshweaver.net/key-id": null}}}'
+wrun "[$other]" "$gone_w" && bad "a pass over a key without an id exited 0"
+kept "a key without a recorded id" "records no key id"
+annotate hs-preauth-w '{"metadata": {"annotations": {"headscale.meshweaver.net/key-id": "x1"}}}'
+wrun "[$other]" "$gone_w" && bad "a pass over a malformed id exited 0"
+kept "a malformed key id" "not a number"
+# The recorded id now belongs to ANOTHER key (a control server started afresh hands ids out again).
+annotate hs-preauth-w "{\"metadata\": {\"annotations\": {\"headscale.meshweaver.net/key-id\": \"$other_id\", \"headscale.meshweaver.net/expires-at\": \"$((exp - 3600))\"}}}"
+wrun "[$other]" "$gone_w" && bad "a pass over a reused id exited 0"
+kept "an id that is another key's" "it is another key"
+
+# 11d. A withdrawn entry that points at a still-declared Secret, or at none.
+annotate hs-preauth-w "{\"metadata\": {\"annotations\": {\"headscale.meshweaver.net/key-id\": \"$w_id\", \"headscale.meshweaver.net/expires-at\": \"$exp\"}}}"
+wrun "[$other, $w]" "$gone_w" && bad "withdrawing a still-declared Secret exited 0"
+kept "a still-declared Secret" "still declared"
+wrun "[$other]" '[{"name": "w"}]' && bad "a withdrawn entry without a Secret exited 0"
+kept "an entry without a Secret" "names no valid Secret"
+
+# 11e. A key that is ALREADY expired, with a pending id headscale never knew: both count as done, the Secret goes.
+h preauthkeys expire -i "$w_id" >/dev/null
+annotate hs-preauth-w '{"metadata": {"annotations": {"headscale.meshweaver.net/pending-expire": "999999"}}}'
+wrun "[$other]" "$gone_w" || { cat "$root/run.log"; bad "withdrawing an already expired key exited non-zero"; }
+[ "$(secret_code hs-preauth-w)" = 404 ] && [ "$(deletes)" = $((del + 1)) ] && pass "an already expired key and an unknown id are done: the Secret is deleted" \
+  || bad "the Secret of an already expired key was not deleted exactly once"
+[ "$(valid_in_hs "$other_id")" = true ] && [ "$(id_of hs-preauth-nodelete)" = "$other_id" ] \
+  && pass "the declared key was never touched" || bad "the declared key ($other_id) was expired or replaced"
+grep -q 'hskey-auth-' "$root/run.log" && bad "a withdrawal's log carries a key" || pass "no key in a withdrawal's log"
 
 echo "$fail failure(s)"
 exit "$fail"

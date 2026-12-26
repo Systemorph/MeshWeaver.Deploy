@@ -3,8 +3,8 @@
 #
 # Runs as a sidecar in the headscale pod (helm/templates/deployment.yaml, `preauthKeys.enabled`). It
 # reaches headscale over the pod's shared unix socket and the API server with a projected token that
-# only this container mounts, whose Role may get/update/patch exactly the Secrets the chart created
-# (it cannot create, list or read any other Secret).
+# only this container mounts, whose Role may get/update/patch exactly the Secrets the chart created, and
+# get/delete exactly the WITHDRAWN ones (it cannot create, list or read any other Secret).
 #
 # Why a declaration and not a command: a machine that joins the network unattended (the ingress
 # bridge, a build host) needs a pre-auth key, and minting one by hand means `kubectl exec` into the
@@ -197,21 +197,56 @@ retry_orphans() { # → the number of unstored keys that are still valid
   return "$left"
 }
 
+# May this withdrawn Secret's key ids be expired and the Secret deleted? Prints why NOT, or nothing. The Secret is the
+# only record of the key: once it is deleted, a key that was not expired is valid until its own expiry with nothing
+# left that names it. So whatever cannot be read, or does not name exactly the key this sidecar minted, is refused.
+withdraw_refusal() { # withdraw_refusal <secret json> <key id> <pending ids>
+  local secret_json="$1" key_id="$2" pending="$3" recorded live
+  if [ -z "$key_id" ]; then
+    [ "$(jq -r '(.data.authkey // "") == ""' <<<"$secret_json")" = true ] || echo "it holds a key but records no key id, so the key cannot be expired"
+    return
+  fi
+  case "$key_id$pending" in *[!0-9\ ]*) echo "it records a key id that is not a number"; return ;; esac
+  # An id alone does not identify a key: a control server whose database was started afresh hands the same ids out
+  # again, to other keys. A key that is still valid must carry the expiry this Secret recorded when it was minted.
+  recorded=$(jq -r --arg a "$ANN/expires-at" '.metadata.annotations[$a] // ""' <<<"$secret_json")
+  live=$(hs preauthkeys list -o json 2>/dev/null | jq -r --argjson id "$key_id" --argjson now "$(date +%s)" '[.[]? | select(.id == $id)][0]
+      | if . == null then "gone" elif .expiration.seconds == null then "none" elif .expiration.seconds <= $now then "expired"
+        else (.expiration.seconds | tostring) end')
+  case "$live" in
+    '') echo "headscale could not list its keys" ;;
+    gone|expired|"$recorded") ;;
+    *)  echo "key $key_id in headscale expires at $live, not at the recorded ${recorded:-(nothing)}: it is another key" ;;
+  esac
+}
+
 # A WITHDRAWN key (named in WITHDRAWN_CONFIG, moved there in the same overlay change that removed it from the
 # declaration): expire its key id and every pending id, confirmed against headscale; only then delete its Secret.
 withdraw() { # withdraw <{name, secret}> -> 0 when the key is expired and the Secret gone
-  local entry="$1" name secret ns sj ids id left=0
-  name=$(jq -r .name <<<"$entry"); secret=$(jq -r .secret <<<"$entry")
+  local entry="$1" name secret ns sj key_id pending why id left=0
+  name=$(jq -r '.name // ""' <<<"$entry"); secret=$(jq -r '.secret // ""' <<<"$entry")
+  # An empty name would address the whole Secret collection.
+  [[ "$secret" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]] || { log "key $name: withdrawn entry names no valid Secret; nothing done"; return 1; }
+  if jq -e --arg s "$secret" 'any(.[]; .secret == $s)' "$KEYS_CONFIG" >/dev/null; then
+    log "key $name: Secret $secret belongs to a key that is still declared; nothing done"; return 1
+  fi
   ns=$(cat "$KUBE_NAMESPACE_FILE")
   sj=$(kube GET "/api/v1/namespaces/$ns/secrets/$secret")
   case "$(cat "$work/code")" in
     200) ;;
-    404) log "key $name: withdrawn, Secret $secret is already gone"; return 0 ;;
+    404) log "key $name: withdrawn, there is no Secret $secret (already deleted, or never declared under this name)"; return 0 ;;
     *)   log "key $name: reading Secret $secret answered HTTP $(cat "$work/code") $(head -c 200 "$work/curl.err")"; return 1 ;;
   esac
-  ids=$(jq -r --arg a "$ANN/key-id" --arg p "$ANN/pending-expire" '[.metadata.annotations[$a] // "", .metadata.annotations[$p] // ""] | join(" ")' <<<"$sj")
-  for id in $ids; do revoke "$id" && log "key $name: withdrawn, expired key $id" || left=$((left + 1)); done
-  [ "$left" = 0 ] || { log "key $name: withdrawn but $left key(s) are STILL VALID — headscale refused to expire them; the Secret is kept"; return 1; }
+  jq -e --arg s "$secret" '.metadata.name == $s' <<<"$sj" >/dev/null 2>&1 \
+    || { log "key $name: the answer for Secret $secret is not that Secret; nothing done"; return 1; }
+  key_id=$(jq -r --arg a "$ANN/key-id" '.metadata.annotations[$a] // ""' <<<"$sj")
+  pending=$(jq -r --arg a "$ANN/pending-expire" '.metadata.annotations[$a] // ""' <<<"$sj")
+  why=$(withdraw_refusal "$sj" "$key_id" "$pending")
+  [ -z "$why" ] || { log "key $name: withdrawn, but Secret $secret is kept and nothing expired: $why"; return 1; }
+  for id in $key_id $pending; do
+    if revoke "$id"; then log "key $name: withdrawn, expired key $id"; else left=$((left + 1)); fi
+  done
+  [ "$left" = 0 ] || { log "key $name: withdrawn but $left key(s) are not confirmed expired in headscale; Secret $secret is kept"; return 1; }
   kube DELETE "/api/v1/namespaces/$ns/secrets/$secret" >/dev/null
   case "$(cat "$work/code")" in
     200|202|404) log "key $name: withdrawn, Secret $secret deleted"; return 0 ;;
@@ -232,10 +267,10 @@ pass() {
   done
   if [ -f "$WITHDRAWN_CONFIG" ]; then
     if jq -e 'type == "array"' "$WITHDRAWN_CONFIG" >/dev/null 2>&1; then
-      n=$(jq length "$WITHDRAWN_CONFIG")
-      for i in $(seq 0 $((n - 1))); do
-        withdraw "$(jq -c ".[$i]" "$WITHDRAWN_CONFIG")" || failed=$((failed + 1))
-      done
+      # One line per entry, so an empty list runs nothing. The list is read on fd 3: withdraw's commands keep stdin.
+      while IFS= read -r entry <&3; do
+        withdraw "$entry" || failed=$((failed + 1))
+      done 3< <(jq -c '.[]' "$WITHDRAWN_CONFIG")
     else
       log "$WITHDRAWN_CONFIG is not a JSON array"; failed=$((failed + 1))
     fi
