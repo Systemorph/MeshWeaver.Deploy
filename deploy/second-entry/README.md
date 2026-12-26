@@ -9,6 +9,13 @@ this release.
 
 ## Moving a host
 
+**Before step 3, read cert-manager's version: step 4 needs v1.20.0 or later** (the controller's image tag:
+`kubectl -n cert-manager get deploy cert-manager -o jsonpath='{.spec.template.spec.containers[0].image}'`). It relies on
+the annotation `acme.cert-manager.io/http01-override-ingress-ingressclassname`. An older cert-manager ignores it without
+an error, asks the first controller, and the renewal fails once DNS has moved. `deploy/aks/scripts/tls.sh` pins no
+version, so a cluster has whatever was newest when it last ran. Read in cert-manager's source (absent in v1.19.5,
+honoured in v1.20.0 and v1.22.0); no renewal has been observed yet.
+
 1. Apply with the portal's current `tlsSecret` and no `clusterIssuer`. Nothing asks for a certificate.
 2. Test against the new address without touching DNS: `curl --resolve <host>:443:<new address> https://<host>/`.
    Check sign-in, an open page, an upload, MCP and a gRPC participant.

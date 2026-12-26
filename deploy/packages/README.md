@@ -161,8 +161,9 @@ on a second class beside the first. Add that controller's namespace to `networkP
 **Then move the renewal, before the certificate's next one.** An HTTP-01 challenge is asked wherever DNS points, but the
 solver runs on the class the ClusterIssuer names. The annotation
 `acme.cert-manager.io/http01-ingress-ingressclassname: <second class>` in `ingress.annotations` changes that, and only for
-a certificate created with it: cert-manager (read in v1.20.2) never adds it to an existing Certificate. So have a new one
-issued beside the one in use:
+a certificate created with it: cert-manager (read in v1.20.2) never adds it to an existing Certificate. **It needs
+cert-manager v1.20.0 or later; an older one ignores it without an error**, so read the version before DNS changes
+([how](../second-entry/README.md#moving-a-host)). Then have a new certificate issued beside the one in use:
 
 1. Wait until DNS has named only the new controller for longer than the record's TTL: from this step until the new
    certificate is Ready, the FIRST controller has none for this host. Check that cert-manager runs without
