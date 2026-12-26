@@ -200,4 +200,19 @@ sealed is expired in Headscale before the step fails. The two sibling verbs of a
   `brew install tailscale` (the open-source daemon, `sudo brew services start tailscale`), then
   `sudo tailscale up --login-server https://<host>`.
 - **Linux:** the distribution's `tailscale` package, then the same `tailscale up`.
-- Minimum client for Headscale 0.29.7: **v1.80.0**; upstream recommends **v1.104.4 or newer**.
+- Minimum client for Headscale 0.29.9: **v1.80.0**; **v1.106.4 or newer** for the post-quantum handshake below.
+
+## Post-quantum handshakes
+
+Two clients that both run Tailscale v1.106 or newer use a hybrid WireGuard handshake (X25519 + ML-KEM-768) with no
+configuration. With an older client on either side the pair falls back, silently, to the classical handshake.
+
+- **Server first.** Before Headscale 0.29.8 a v1.106 client and an older one could not connect at all (measured on
+  0.29.7: no answer in either direction). Upgrade the server, then the clients, in any order.
+- **Check a pair** (client v1.106.4 or newer): `tailscale status --verbose` marks it `hybrid-pq`; in
+  `tailscale status --json` the peer's `Protocol` / `LastProtocol` is `wg-v1-ts-pqh-v1` (classical: `wg-v1`).
+- **It cannot be required.** Tailscale documents no setting that refuses the classical fallback, so a fleet that wants
+  it everywhere upgrades every client and watches that field.
+- **Not covered yet:** the client's connection to Headscale itself (Noise, X25519).
+
+`test/mixed-clients.sh` proves all of this in CI, and must fail against 0.29.7.

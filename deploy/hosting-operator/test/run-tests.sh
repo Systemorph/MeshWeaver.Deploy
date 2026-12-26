@@ -190,6 +190,52 @@ refuses "dns refuses a host outside its zone" "is not inside zone" \
   env AZ_DNS_RESOURCE_GROUP=rg hosting-dns upsert --zone example.com --host evil.other.com --target 1.2.3.4
 refuses "dns refuses a non-IPv4 target"    "is not an IPv4 address" \
   env AZ_DNS_RESOURCE_GROUP=rg hosting-dns upsert --zone example.com --host a.example.com --target not-an-ip
+# A repoint adds the new address BEFORE it removes the old one, so the name never has none; a re-run finishes a half-done one.
+_dns=$(mktemp -d); cat > "$_dns/az" <<'AZ'
+#!/usr/bin/env bash
+case "$*" in
+  *"${FAKE_FAILS:-never}"*) exit 1 ;;
+  *" delete "*) echo delete >> "$FAKE_LOG.ops" ;;
+  *" list "*)  # as az prints it: every record set of the zone, the field spelled as the CLI's version does
+    jq -n --arg key "${FAKE_KEY:-ARecords}" --arg a "$FAKE_A" '
+      def set($n; $v): {name: $n, ($key): [$v[] | {ipv4Address: .}]};
+      [set("other"; ["198.51.100.9"])] + (if $a == "" then [] elif $a == "empty" then [set("a"; [])] else [set("a"; $a / " ")] end)' ;;
+  *) printf '%s ' "$@" | grep -oE '(add|remove)-record|--ipv4-address [0-9.]+' | paste -sd' ' - >> "$FAKE_LOG.ops" ;;
+esac
+AZ
+chmod +x "$_dns/az"
+DNS_UPSERT="upsert --target 203.0.113.2"
+dns_ops() { : > "$_dns/log.ops"; FAKE_A="$1" FAKE_LOG="$_dns/log" PATH="$_dns:$PATH" AZ_DNS_RESOURCE_GROUP=rg \
+  hosting-dns ${DNS_MODE:-$DNS_UPSERT} --zone example.com --host a.example.com >/dev/null 2>&1; local rc=$?
+  { sed 's/--ipv4-address //g' "$_dns/log.ops"; echo "exit $rc"; } | paste -sd'|' -; }
+dns_case() { local got; got=$(dns_ops "$2"); if [ "$got" = "$3" ]; then ok "$1"; else bad "$1" "got '$got', expected '$3'"; fi; }
+dns_case "dns creates a missing record"            ""                        "add-record 203.0.113.2|exit 0"
+dns_case "dns adds the new address first"          "203.0.113.1"             "add-record 203.0.113.2|remove-record 203.0.113.1|exit 0"
+dns_case "dns finishes a half-done repoint"        "203.0.113.1 203.0.113.2" "remove-record 203.0.113.1|exit 0"
+dns_case "dns keeps a record that is right"        "203.0.113.2"             "exit 0"
+FAKE_KEY=aRecords dns_case "dns reads the older CLI's spelling too" "203.0.113.1" "add-record 203.0.113.2|remove-record 203.0.113.1|exit 0"
+FAKE_KEY=renamed dns_case "dns changes nothing when it cannot find the addresses" "203.0.113.1" "exit 1"
+FAKE_FAILS=" list " dns_case "dns changes nothing when the zone cannot be read" "203.0.113.1" "exit 1"
+DNS_MODE=delete dns_case "dns deletes an existing record"           "203.0.113.1" "delete|exit 0"
+DNS_MODE=delete dns_case "dns deletes a record without an address"  "empty"       "delete|exit 0"
+DNS_MODE=delete dns_case "dns has nothing to delete"                ""            "exit 0"
+dns_case "dns fills a record without an address"   "empty"                   "add-record 203.0.113.2|exit 0"
+FAKE_FAILS=remove-record dns_case "dns fails when the old address stays" "203.0.113.1" "add-record 203.0.113.2|exit 1"
+FAKE_FAILS=add-record dns_case "dns removes nothing when the new one is refused" "203.0.113.1" "exit 1"
+# A rehearsal changes nothing, and where it could not read the zone it says what its plan therefore leaves out.
+dns_dry() { # dns_dry <what> <current> <phrase the output must carry> [phrase it must not carry]
+  local out ops; : > "$_dns/log.ops"
+  out=$(HOSTING_DRY_RUN=true FAKE_A="$2" FAKE_LOG="$_dns/log" PATH="$_dns:$PATH" AZ_DNS_RESOURCE_GROUP=rg \
+    hosting-dns ${DNS_MODE:-$DNS_UPSERT} --zone example.com --host a.example.com 2>&1) || out="exit $? $out"
+  ops=$(cat "$_dns/log.ops")
+  if [ -n "$ops" ] || [[ "$out" == "exit "* ]] || ! grep_in "$out" -qF -- "$3" || { [ -n "${4:-}" ] && grep_in "$out" -qF -- "$4"; }; then
+    bad "$1" "ran '$ops', printed: $out"; else ok "$1"; fi; }
+_unread="a real run removes every other address the name has"
+FAKE_FAILS=" list " dns_dry "dns dry run says an unread zone may mean a removal" "203.0.113.1" "$_unread" "create A record"
+FAKE_FAILS=" list " dns_dry "dns dry run still shows the add when the zone is unread" "203.0.113.1" "DRY-RUN would run: az network dns record-set a add-record"
+dns_dry "dns dry run shows the removal when the zone is read" "203.0.113.1" "remove-record -g rg -z example.com -n a --ipv4-address 203.0.113.1" "$_unread"
+dns_dry "dns dry run plans a create for a missing record" "" "create A record a.example.com" "$_unread"
+FAKE_FAILS=" list " DNS_MODE=delete dns_dry "dns dry run of a delete says the address is unknown" "203.0.113.1" "(currently unknown)" "$_unread"
 refuses "redirect refuses a relative target" "is not an absolute URL" \
   env HOSTING_DRY_RUN=true hosting-redirect suspend --namespace n --host h.example.com --target /paywall
 refuses "deploy refuses a missing values file" "does not exist" \

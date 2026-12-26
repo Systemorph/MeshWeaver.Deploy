@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.parse
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -456,12 +457,6 @@ class Durability(Fixture):
         self.queue.counts = scan
         gate.check_alerts(self.cfg, self.queue, gate.Hold(self.cfg, self.queue))
 
-    def test_the_alert_reads_use_an_index(self):
-        sql = ("SELECT target, event, delivery_id, attempts, last_error FROM deliveries WHERE state=? AND received_at<=?"
-               " ORDER BY received_at LIMIT ?")
-        plan = " ".join(r[-1] for r in self.queue._x("EXPLAIN QUERY PLAN " + sql, ("queued", 0, 20)).fetchall())
-        self.assertIn("USING INDEX deliveries_due", plan)
-
     def test_wal_and_full_sync(self):
         self.assertEqual(self.queue._x("PRAGMA journal_mode").fetchone()[0], "wal")
         self.assertEqual(self.queue._x("PRAGMA synchronous").fetchone()[0], 2)   # FULL
@@ -520,23 +515,57 @@ class Lost(Fixture):
         self.assertIsNone(self.queue._x("SELECT body FROM deliveries WHERE id=?", (rid,)).fetchone()[0])
 
 
-    def test_the_minute_pass_reads_only_rows_that_still_hold_a_body(self):
-        # MeshWeaver#9376: the pass dropped expired bodies with a WHERE every older record matched by age, so it
-        # walked all of them each minute. On the live queue that was ~20 s under the queue lock in every 80, and
-        # each GitHub delivery arriving meanwhile was answered after GitHub's 10 s. The pass's cost must follow
-        # the rows that still hold a body, not the records kept for the record window.
+    def fill(self, n: int, age_days: float, body) -> None:
+        self.queue._db.execute("BEGIN")
+        for i in range(n):
+            self.queue._db.execute(
+                "INSERT INTO deliveries(source,target,event,delivery_id,received_at,verdict,state,body)"
+                " VALUES('github','builds','push','r',?,'accepted','delivered',?)",
+                (self.clock.t - age_days * 86400 + i // 3, body))   # // 3: several rows share a received_at
+        self.queue._db.execute("COMMIT")
+
+    def bodies(self) -> int:
+        return self.queue._x("SELECT COUNT(*) FROM deliveries WHERE body IS NOT NULL").fetchone()[0]
+
+    def expire(self) -> None:
+        self.queue.expire(self.cfg.retention_seconds, self.cfg.record_retention_seconds)
+
+    def test_the_minute_pass_reads_only_rows_that_crossed_the_line(self):
+        # MeshWeaver#9376: the pass must cost what crossed the window since the last one, not the records kept.
         def work_of_one_pass(old_records: int) -> int:
             self.queue._x("DELETE FROM deliveries")
-            now = self.clock.t
+            self.queue.set_meta(gate.BODIES_DROPPED_TO, None)
+            self.fill(old_records, 20, None)
+            self.expire()                        # the catch-up: visits the old records once
+            self.fill(5, 7.001, b"x")
+            steps = [0]
+
+            def tick():
+                steps[0] += 1
+                return 0
+
+            self.queue._db.set_progress_handler(tick, 10)
+            try:
+                self.expire()
+            finally:
+                self.queue._db.set_progress_handler(None, 0)
+            self.assertEqual(self.bodies(), 0, "the bodies past the window are dropped")
+            return steps[0]
+
+        few, many = work_of_one_pass(100), work_of_one_pass(20000)
+        self.assertLess(many, few * 3 + 10, f"the pass's work grew with the older records: {few} → {many} steps")
+
+    def test_the_minute_pass_does_not_grow_with_the_backlog(self):
+        # 2026-12-24: the lost check and the alert read (and sorted) every waiting delivery each minute, under the
+        # queue lock, so a backlog blocked the intake, the proxy and the workers that had to drain it.
+        def work_of_one_pass(waiting: int) -> int:
+            self.queue._x("DELETE FROM deliveries")
             self.queue._db.execute("BEGIN")
-            for i in range(old_records):         # past the body window, body already dropped: a record only
+            for i in range(waiting):
+                at = self.clock.t - 86400 + i
                 self.queue._db.execute(
-                    "INSERT INTO deliveries(source,target,event,delivery_id,received_at,verdict,state)"
-                    " VALUES('github','builds','push','r',?,'accepted','delivered')", (now - 20 * 86400 + i,))
-            for i in range(5):                   # crossing the window now: these bodies are due to go
-                self.queue._db.execute(
-                    "INSERT INTO deliveries(source,target,event,delivery_id,received_at,verdict,state,body)"
-                    " VALUES('github','builds','push','b',?,'accepted','delivered',x'00')", (now - 7 * 86400 - 1,))
+                    "INSERT INTO deliveries(source,target,event,delivery_id,received_at,verdict,state,next_attempt_at,body)"
+                    " VALUES('github','builds','push',?,?,'accepted','queued',?,x'00')", (f"d{i}", at, at))
             self.queue._db.execute("COMMIT")
             steps = [0]
 
@@ -546,15 +575,59 @@ class Lost(Fixture):
 
             self.queue._db.set_progress_handler(tick, 10)
             try:
-                self.queue.expire(self.cfg.retention_seconds, self.cfg.record_retention_seconds)
+                with self.assertLogs("incoming-gate", "WARNING") as logs:
+                    gate.check_alerts(self.cfg, self.queue, gate.Hold(self.cfg, self.queue))
             finally:
                 self.queue._db.set_progress_handler(None, 0)
-            left = self.queue._x("SELECT COUNT(*) FROM deliveries WHERE body IS NOT NULL").fetchone()[0]
-            self.assertEqual(left, 0, "the bodies past the window are dropped")
+            self.assertTrue(any("undelivered" in line and "d0,d1," in line for line in logs.output), logs.output)
             return steps[0]
 
-        few, many = work_of_one_pass(100), work_of_one_pass(20000)
-        self.assertLess(many, few * 3, f"the pass's work grew with the body-less records: {few} → {many} steps")
+        few, many = work_of_one_pass(500), work_of_one_pass(20000)
+        self.assertLess(many, few * 2, f"the pass's work grew with the backlog: {few} → {many} steps")
+
+    def test_the_alert_sees_an_old_delivery_awaiting_its_retry_behind_a_full_front(self):
+        # It is due in the future, so every due delivery sorts before it: more of them than the alert reads hid it.
+        self.queue._db.execute("BEGIN")
+        for i in range(gate.STALE_FRONT + 50):
+            at = self.clock.t - 3600 + i
+            self.queue._db.execute("INSERT INTO deliveries(source,target,event,delivery_id,received_at,verdict,state,next_attempt_at,body)"
+                                   " VALUES('github','builds','push',?,?,'accepted','queued',?,x'00')", (f"d{i}", at, at))
+        self.queue._db.execute("INSERT INTO deliveries(source,target,event,delivery_id,received_at,verdict,state,attempts,next_attempt_at,body)"
+                               " VALUES('github','builds','push','stuck',?,'accepted','queued',9,?,x'00')",
+                               (self.clock.t - 86400, self.clock.t + 600))
+        self.queue._db.execute("COMMIT")
+        found = self.queue.stale_undelivered(900, ["builds"])
+        self.assertEqual((found[0][2], found[1][2], len(found)), ("stuck", "d0", 20))
+
+    def test_the_batches_drop_every_expired_body_and_no_other(self):
+        self.fill(2 * gate.DROP_BATCH + 7, 8, b"x")   # ends inside a batch and inside a group of equal times
+        self.fill(4, 1, b"x")
+        self.expire()
+        self.assertEqual(self.bodies(), 4)
+
+    def test_a_pass_stops_at_its_time_and_the_next_one_goes_on(self):
+        self.fill(3 * gate.DROP_BATCH, 8, b"x")
+        with unittest.mock.patch.object(gate, "DROP_SECONDS", 0.0):
+            self.expire()
+            self.assertEqual(self.bodies(), 2 * gate.DROP_BATCH, "one batch per pass when there is no time left")
+            self.queue.close()                    # the mark survives a restart
+            self.queue = gate.Queue(self.db, clock=self.clock)
+            self.expire()
+            self.expire()
+        self.assertEqual(self.bodies(), 0)
+
+    def test_finding_a_batch_reads_no_row(self):
+        plan = " ".join(r[-1] for r in self.queue._x(
+            "EXPLAIN QUERY PLAN SELECT received_at, id FROM deliveries WHERE (received_at, id) > (?, ?) AND received_at<=?"
+            " ORDER BY received_at, id LIMIT ?", (0, 0, 1, 1)).fetchall())
+        self.assertIn("COVERING INDEX deliveries_received", plan)
+        self.assertNotIn("TEMP B-TREE", plan)
+
+    def test_the_schema_adds_no_index(self):
+        # SCHEMA runs before the servers listen, and a new index is built there by reading every row of an existing
+        # queue. On 2026-12-24 one outlasted the start-up probe and the gate did not listen for ten minutes.
+        found = {r[0] for r in self.queue._x("SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL").fetchall()}
+        self.assertEqual(found, {"deliveries_due", "deliveries_received"})
 
 
 # ── Forwarding, byte for byte, through a CONNECT proxy ────────────────────────────────────────────────────
@@ -867,6 +940,9 @@ class ProxyConfig(Fixture):
         self.assertEqual(self.load(targets=[proxy_target()], publicHost="hooks.example.com").targets["control"].connect_via, "")
 
 
+INBOX_ANSWER = b'{"status":"accepted","signature":"verified","sender":null}'
+
+
 class Upstream(BaseHTTPRequestHandler):
     """The receiver behind a proxy target (plain HTTP in the unit tests; the e2e test proves TLS)."""
     server_version = "upstream-banner/1.0"
@@ -874,6 +950,7 @@ class Upstream(BaseHTTPRequestHandler):
     seen: list = []
     release = threading.Event()
     big = 1024
+    on_request = None   # runs after the request was read, before it is answered
 
     def log_message(self, *a):
         pass
@@ -915,6 +992,16 @@ class Upstream(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         body = self._record()
+        if Upstream.on_request:
+            Upstream.on_request()
+        if self.path == "/api/hooks/chunked":   # as the portal's inbox answers: chunked, no Content-Length
+            self.protocol_version = "HTTP/1.1"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(INBOX_ANSWER), INBOX_ANSWER))
+            return
         out = hashlib.sha256(body).hexdigest().encode()
         self.send_response(201)
         self.send_header("Content-Length", str(len(out)))
@@ -931,6 +1018,7 @@ class ProxyFixture(Fixture):
         super().setUp()
         Upstream.seen, ConnectProxy.tunnels = [], []
         Upstream.release = threading.Event()
+        Upstream.on_request = None
         self.up = _serve(Upstream)
         self.tunnel = _serve(ConnectProxy)
         self.servers = [self.up, self.tunnel]
@@ -1241,6 +1329,35 @@ class Proxying(ProxyFixture):
         self.assertTrue(any("record not written" in m and "disk is full" in m for m in logs.output), logs.output)
         # and a refusal (answered by the gate itself) is not turned into a 500 either
         self.assertEqual(self.call("GET", "/control/admin")[0], 404)
+
+    def test_an_answer_without_a_length_ends_although_the_record_store_does_not_answer(self):
+        # MeshWeaver#10054: the receiver stored the delivery and answered; the gate's own queue is busy (its one lock
+        # is held from the moment the receiver has the request). The caller must see the END of the answer, not only
+        # its bytes; the record is written once the queue answers again.
+        self.start(routes=PROXY_ROUTES + [{"method": "POST", "path": "/api/hooks/chunked"}])
+        lock = self.queue._lock
+        Upstream.on_request = lock.acquire
+        s = socket.create_connection(("127.0.0.1", self.front.server_port), timeout=5)
+        try:
+            s.sendall(b"POST /control/api/hooks/chunked HTTP/1.1\r\nHost: hooks.example.com\r\nContent-Length: 2\r\n\r\n{}")
+            data, ended = b"", False
+            try:
+                while not ended:
+                    chunk = s.recv(65536)
+                    data += chunk
+                    ended = not chunk
+            except TimeoutError:
+                pass
+            self.assertTrue(lock.locked(), "the queue answered meanwhile: this proves nothing")
+        finally:
+            s.close()
+            if lock.locked():
+                lock.release()
+        self.assertEqual(data.split(b"\r\n\r\n", 1)[1], INBOX_ANSWER)
+        self.assertNotIn(b"content-length", data.lower())
+        self.assertTrue(ended, "the whole answer arrived, but the connection stayed open behind the record")
+        self.assertEqual([(r["state"], r["lastStatus"]) for r in self.proxy_rows(1)], [("proxied", 200)])
+        self.assertEqual(len(Upstream.seen), 1)
 
     def test_an_error_after_the_answer_started_writes_no_second_response(self):
         def boom(*a, **k):

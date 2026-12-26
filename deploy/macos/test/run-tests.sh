@@ -537,6 +537,21 @@ rm -f "$BG/home/.memex-local/launchd-bg/com.evil.plist"
 grep -q 'step_background_agents "$user"' "$FB" && awk '/^main\(\) \{/{on=1} on' "$FB" | grep -q 'step_background_agents' \
   && ok "main runs the Background-agent step every run" || bad "main wires step_background_agents" "missing"
 
+echo "── NoLocalStackOn: a Mac without a local instance keeps its tools and the back-lease agent (1.18.0) ──"
+cp "$BG/home/.memex-local/launchd-bg/com.memex.local.plist" "$BG/home/.memex-local/launchd-bg/com.memex.local.backlease.plist"
+bgrun FLEET_MACHINE_ID=studio-2 FLEET_NO_LOCAL_STACK_ON=studio-1,studio-2
+grep -q "^launchctl bootstrap user/$MYUID .*/com.memex.local.backlease.plist" "$BG/calls" && ! grep -q '^launchctl bootstrap .*/com.memex.local.plist' "$BG/calls" \
+  && ok "listed: the back-lease agent is loaded, the local instance's agent is not" || bad "bare agents" "$OUT $(cat "$BG/calls")"
+bgrun FLEET_MACHINE_ID=studio-22 FLEET_NO_LOCAL_STACK_ON=studio-1,studio-2
+grep -q '^launchctl bootstrap .*/com.memex.local.plist' "$BG/calls" && ok "a Mac whose name only starts like a listed one loads every agent" || bad "bare prefix match" "$OUT"
+rm -f "$BG/home/.memex-local/launchd-bg/com.memex.local.backlease.plist"
+NLS() { FB_EVAL='as_user() { echo "RAN $*"; }; probe_as_user() { echo "PROBED $*"; return 1; }; step_memex '"$ME"' studio-2; echo RC=$?' \
+  fb FLEET_USER_HOME="$BG/home" FLEET_STATE_DIR="$BG/state" FLEET_LOG_DIR="$BG/logs" FLEET_CONTROL_URL=https://control.example.test "$@" 2>&1; }
+OUT="$(NLS FLEET_NO_LOCAL_STACK_ON=Studio-2)"
+case "$OUT" in *RAN*|*PROBED*) bad "listed: nothing of memex-local runs" "$OUT" ;; *"is in NoLocalStackOn"*"RC=0"*) grep -q '^off ' "$BG/state/local-stack" && ok "listed: step_memex runs nothing (no up, no join), succeeds, and the reading says off" || bad "local-stack reading" "$(cat "$BG/state/local-stack" 2>&1)" ;; *) bad "listed step_memex" "$OUT" ;; esac
+OUT="$(NLS)"
+case "$OUT" in *" up"*) grep -q '^on ' "$BG/state/local-stack" && ok "not configured: the local stack is provisioned as before" || bad "local-stack on" "$(cat "$BG/state/local-stack" 2>&1)" ;; *) bad "unlisted step_memex" "$OUT" ;; esac
+
 echo "── at boot + the auto-update daemon: a restarted headless Mac needs no login and no sudo (1.17.0) ──"
 AB="$T/ab"; mkdir -p "$AB/bin" "$AB/ld" "$AB/fbin" "$AB/state" "$AB/logs" "$AB/home/.memex-local" "$AB/home/Library/LaunchAgents" "$AB/brew/bin"
 printf '#!/bin/bash\nexit 0\n' > "$AB/brew/bin/memex-local"; chmod +x "$AB/brew/bin/memex-local"

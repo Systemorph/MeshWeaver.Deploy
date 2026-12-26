@@ -147,6 +147,7 @@ deploy/aks/scripts/check-values-are-read.sh      # every key a values file sets 
 /bin/bash deploy/macos/test/run-tests.sh         # the macOS installer (.pkg): payload, plists, probe-first postinstall, signing branches (macOS only)
 deploy/macos/build-pkg.sh --version 0.3.1 --arch arm64 --out dist --vendor none --sign never   # an unsigned installer from this tree
 dotnet test test/MeshWeaver.Deploy.ChartGuards -p:MeshWeaverRoot=../MeshWeaver
+python3 .github/scripts/check-shell-scripts-parse.py             # every tracked shell script parses
 python3 .github/scripts/build-run.py --self-test                 # the build host's runner
 python3 .github/scripts/platform-set-dispatch.py --self-test     # the platform's hand-over contract
 python3 .github/scripts/deploy-test-switch-trigger.py --self-test # when deploy → test → switch starts, for which set
