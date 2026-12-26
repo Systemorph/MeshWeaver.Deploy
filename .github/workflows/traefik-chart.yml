@@ -7,11 +7,13 @@ on:
   pull_request:
     paths:
       - deploy/traefik/**
+      - deploy/second-entry/**
       - .github/workflows/traefik-chart.yml
   push:
     branches: [main]
     paths:
       - deploy/traefik/**
+      - deploy/second-entry/**
       - .github/workflows/traefik-chart.yml
   workflow_dispatch:
 
@@ -41,9 +43,17 @@ jobs:
           for bad in ingressClass=nginx ingressClass=webapprouting.kubernetes.azure.com ingressClass= namespaces=null image.digest=v3; do
             ! helm template edge deploy/traefik/helm "${good[@]}" --set "$bad" >/dev/null 2>&1 || { echo "::error::rendered with $bad"; exit 1; }
           done
+          chart=deploy/second-entry/helm
+          [ -z "$(helm template s $chart | grep '^kind:' || true)" ] || { echo "::error::second-entry rendered objects with enabled: false"; exit 1; }
+          good=(--set enabled=true --set className=traefik --set 'hosts[0].host=portal.example.com,hosts[0].tlsSecret=t,hosts[0].cookieName=C')
+          [ "$(helm template s $chart "${good[@]}" | grep -c '^kind: Ingress')" = 3 ] || { echo "::error::expected three Ingresses"; exit 1; }
+          ! helm template s $chart "${good[@]}" | grep -q cert-manager || { echo "::error::asks for a certificate nobody configured"; exit 1; }
+          for bad in className= hosts=null 'hosts[0].tlsSecret=' 'hosts[0].certificate.secretName=x' 'hosts[0].host=Portal'; do
+            ! helm template s $chart "${good[@]}" --set "$bad" >/dev/null 2>&1 || { echo "::error::second-entry rendered with $bad"; exit 1; }
+          done
       - name: A throwaway cluster
         uses: helm/kind-action@v1.15.2
       - name: The chart on a real cluster
         run: |
-          python3 -m pip install --quiet websocket-client
+          python3 -m pip install --quiet websocket-client grpcio grpcio-health-checking
           deploy/traefik/test/run.sh

@@ -13,11 +13,16 @@ spec:
           image: traefik/whoami@sha256:200689790a0a0ea48ca45992e0450bc26ccab5307375b41c84dfc4f2475937ab   # v1.11.0
           args: [--port, "8080"]
           readinessProbe: { httpGet: { path: /health, port: 8080 }, periodSeconds: 1 }
+        # The second port of the same pod: native gRPC (h2c), for deploy/second-entry.
+        - name: grpc
+          image: registry.k8s.io/e2e-test-images/agnhost@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85   # 2.53
+          args: [grpc-health-checking, --port, "8081", --http-port, "8082"]
+          readinessProbe: { tcpSocket: { port: 8081 }, periodSeconds: 1 }
 ---
 apiVersion: v1
 kind: Service
 metadata: { name: who, namespace: app }
-spec: { selector: { app: who }, ports: [{ port: 8080 }] }
+spec: { selector: { app: who }, ports: [{ name: http, port: 8080 }, { name: grpc, port: 8081 }] }
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress

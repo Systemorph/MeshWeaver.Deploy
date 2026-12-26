@@ -1,0 +1,8 @@
+apiVersion: v2
+name: second-entry
+description: >-
+  The portal's three Ingresses (web, MCP, gRPC) once more, for a second ingress controller, so a host can be tested
+  there and moved by DNS alone. The portal's own release is not touched. Renders NOTHING unless `enabled: true`.
+  See deploy/second-entry/README.md.
+type: application
+version: 0.1.0

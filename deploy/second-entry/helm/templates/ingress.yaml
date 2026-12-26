@@ -1,0 +1,84 @@
+{{- if .Values.enabled }}
+{{- $v := .Values }}
+{{- if not $v.className }}{{ fail "className is required: the second controller's class" }}{{ end }}
+{{- if not $v.hosts }}{{ fail "hosts is required" }}{{ end }}
+{{- range $h := $v.hosts }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+$" (toString $h.host)) }}{{ fail (printf "host %q is not a lower-case DNS name" (toString $h.host)) }}{{ end }}
+{{- range $k := list "tlsSecret" "cookieName" }}{{ if not (index $h $k) }}{{ fail (printf "hosts[%s].%s is required" $h.host $k) }}{{ end }}{{ end }}
+{{- $name := printf "%s-%s" $.Release.Name (replace "." "-" $h.host) | trunc 55 | trimSuffix "-" }}
+{{- $t := toString $v.timeoutSeconds }}
+{{- $long := dict "nginx.ingress.kubernetes.io/proxy-read-timeout" $t "nginx.ingress.kubernetes.io/proxy-send-timeout" $t }}
+{{- $web := merge (dict
+      "nginx.ingress.kubernetes.io/affinity" "cookie"
+      "nginx.ingress.kubernetes.io/affinity-mode" "persistent"
+      "nginx.ingress.kubernetes.io/session-cookie-name" $h.cookieName
+      "nginx.ingress.kubernetes.io/session-cookie-max-age" "172800"
+      "nginx.ingress.kubernetes.io/session-cookie-samesite" "Lax"
+      "nginx.ingress.kubernetes.io/session-cookie-change-on-failure" "true"
+      "nginx.ingress.kubernetes.io/proxy-body-size" $v.maxBodySize
+      "nginx.ingress.kubernetes.io/proxy-buffering" "off"
+      "nginx.ingress.kubernetes.io/proxy-next-upstream" "error timeout http_502"
+      "nginx.ingress.kubernetes.io/proxy-next-upstream-tries" "3") $long }}
+{{- with $h.certificate }}
+{{- if not (and .secretName .clusterIssuer) }}{{ fail (printf "hosts[%s].certificate needs secretName and clusterIssuer" $h.host) }}{{ end }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ .secretName | quote }}
+  labels:
+    app.kubernetes.io/name: second-entry
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+  annotations:
+    # The issuer's own solver names the first controller's class; this one is asked where DNS points.
+    acme.cert-manager.io/http01-override-ingress-ingressclassname: {{ $v.className | quote }}
+spec:
+  secretName: {{ .secretName | quote }}
+  dnsNames: [{{ $h.host | quote }}]
+  issuerRef: { name: {{ .clusterIssuer | quote }}, kind: ClusterIssuer, group: cert-manager.io }
+{{- end }}
+{{- $main := list }}
+{{- range $p := $v.extraPaths }}{{ $main = append $main (dict "path" $p.path "type" "Prefix" "port" (dict "name" (required "extraPaths[].portName is required" $p.portName))) }}{{ end }}
+{{- $main = append $main (dict "path" "/" "type" "Prefix" "port" (dict "number" (int $v.service.port))) }}
+{{- $mcp := list }}
+{{- range $p := $v.mcpPaths }}{{ $mcp = append $mcp (dict "path" $p "type" "Prefix" "port" (dict "number" (int $v.service.port))) }}{{ end }}
+{{- /* Three Ingresses for one host: the backend protocol and the hashing are per Ingress. */}}
+{{- $sets := list
+      (dict "suffix" "" "ann" $web "paths" $main)
+      (dict "suffix" "-mcp" "ann" (merge (dict "nginx.ingress.kubernetes.io/upstream-hash-by" "$host" "nginx.ingress.kubernetes.io/proxy-body-size" $v.maxBodySize) $long) "paths" $mcp) }}
+{{- if $v.service.grpcPort }}
+{{- $sets = append $sets (dict "suffix" "-grpc" "ann" (merge (dict "nginx.ingress.kubernetes.io/backend-protocol" "GRPC") $long)
+      "paths" (list (dict "path" $v.grpcPath "type" "Exact" "port" (dict "number" (int $v.service.grpcPort))))) }}
+{{- end }}
+{{- range $s := $sets }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $name }}{{ $s.suffix }}
+  labels:
+    app.kubernetes.io/name: second-entry
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+  annotations: {{- toYaml $s.ann | nindent 4 }}
+spec:
+  ingressClassName: {{ $v.className | quote }}
+  tls:
+    - hosts: [{{ $h.host | quote }}]
+      secretName: {{ $h.tlsSecret | quote }}
+  rules:
+    - host: {{ $h.host | quote }}
+      http:
+        paths:
+          {{- range $p := $s.paths }}
+          - path: {{ $p.path | quote }}
+            pathType: {{ $p.type }}
+            backend:
+              service:
+                name: {{ $v.service.name | quote }}
+                port: {{ toJson $p.port }}
+          {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
