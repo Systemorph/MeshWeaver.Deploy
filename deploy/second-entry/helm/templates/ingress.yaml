@@ -15,7 +15,6 @@
       "nginx.ingress.kubernetes.io/session-cookie-max-age" "172800"
       "nginx.ingress.kubernetes.io/session-cookie-samesite" "Lax"
       "nginx.ingress.kubernetes.io/session-cookie-change-on-failure" "true"
-      "nginx.ingress.kubernetes.io/proxy-body-size" $v.maxBodySize
       "nginx.ingress.kubernetes.io/proxy-buffering" "off"
       "nginx.ingress.kubernetes.io/proxy-next-upstream" "error timeout http_502"
       "nginx.ingress.kubernetes.io/proxy-next-upstream-tries" "3") $long }}
@@ -46,7 +45,7 @@ spec:
 {{- /* Three Ingresses for one host: the backend protocol and the hashing are per Ingress. */}}
 {{- $sets := list
       (dict "suffix" "" "ann" $web "paths" $main)
-      (dict "suffix" "-mcp" "ann" (merge (dict "nginx.ingress.kubernetes.io/upstream-hash-by" "$host" "nginx.ingress.kubernetes.io/proxy-body-size" $v.maxBodySize) $long) "paths" $mcp) }}
+      (dict "suffix" "-mcp" "ann" (merge (dict "nginx.ingress.kubernetes.io/upstream-hash-by" "$host" "nginx.ingress.kubernetes.io/proxy-buffering" "off") $long) "paths" $mcp) }}
 {{- if $v.service.grpcPort }}
 {{- $sets = append $sets (dict "suffix" "-grpc" "ann" (merge (dict "nginx.ingress.kubernetes.io/backend-protocol" "GRPC") $long)
       "paths" (list (dict "path" $v.grpcPath "type" "Exact" "port" (dict "number" (int $v.service.grpcPort))))) }}

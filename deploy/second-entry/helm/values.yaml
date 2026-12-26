@@ -25,5 +25,4 @@ mcpPaths: [/mcp, /register, /authorize, /token]
 # The one method that is native gRPC; gRPC-web stays on the web Ingress.
 grpcPath: /meshweaver.v1.Mesh/Open
 
-maxBodySize: 100m
 timeoutSeconds: 3600

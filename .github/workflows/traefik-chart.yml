@@ -55,5 +55,5 @@ jobs:
         uses: helm/kind-action@v1.15.2
       - name: The chart on a real cluster
         run: |
-          python3 -m pip install --quiet websocket-client grpcio grpcio-health-checking
+          python3 -m pip install --quiet websocket-client grpcio
           deploy/traefik/test/run.sh

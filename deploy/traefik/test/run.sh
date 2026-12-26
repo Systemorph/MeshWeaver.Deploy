@@ -48,7 +48,7 @@ r=routes.example.com
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$tmp/rk" -out "$tmp/rc" -subj "/CN=$r" -addext "subjectAltName=DNS:$r" 2>/dev/null
 kubectl -n app create secret tls routes --cert="$tmp/rc" --key="$tmp/rk"
 helm upgrade --install second "$here/../../second-entry/helm" -n app --set enabled=true --set className=traefik --set service.name=who \
-  --set "hosts[0].host=$r,hosts[0].tlsSecret=routes,hosts[0].cookieName=PORTAL_AFFINITY" --set grpcPath=/grpc.health.v1.Health/Watch >/dev/null
+  --set "hosts[0].host=$r,hosts[0].tlsSecret=routes,hosts[0].cookieName=PORTAL_AFFINITY" --set grpcPath=/grpcbin.GRPCBin/DummyBidirectionalStreamStream >/dev/null
 rq() { curl -sk --max-time 60 --resolve "$r:18443:127.0.0.1" "$@"; }
 name() { sed -n 's/^Hostname: //p'; }
 for _ in $(seq 1 30); do [ -n "$(rq "https://$r:18443/mcp" | name)" ] && break; sleep 1; done
@@ -57,23 +57,21 @@ got=$(for _ in $(seq 1 10); do for p in /mcp /mcp/x /register /authorize /token;
 [ "$got" = 50 ] && ok "MCP and its sign-in stay on one pod, with no cookie" || bad "MCP requests spread over pods: $got"
 rq -H 'X-Forwarded-For: 203.0.113.9' -H 'X-Forwarded-Proto: http' -H 'X-Forwarded-Host: evil.example.com' "https://$r:18443/" >"$tmp/fw"
 grep -qi '^X-Forwarded-Proto: https' "$tmp/fw" && ! grep -qE '203\.0\.113\.9|evil\.example\.com' "$tmp/fw" && ok "a client cannot forge the forwarded headers" || { bad "forged forwarded headers reached the app"; grep -i forwarded "$tmp/fw"; }
-head -c 99000000 /dev/zero >"$tmp/under"; head -c 106000000 /dev/zero >"$tmp/over"
+head -c 99000000 /dev/zero >"$tmp/under"
 up() { rq -o /dev/null -w '%{http_code}' --data-binary "@$1" "https://$r:18443$2"; }
-for p in / /mcp; do a=$(up "$tmp/under" $p); b=$(up "$tmp/over" $p); [ "$a/$b" = 200/413 ] && ok "$p takes 99 MB and refuses 106 MB" || bad "$p answered $a to 99 MB and $b to 106 MB, expected 200 and 413"; done
+for p in / /mcp; do a=$(up "$tmp/under" $p); [ "$a" = 200 ] && ok "$p takes a 99 MB upload" || bad "$p answered $a to 99 MB"; done
 for i in 1 2 3 4 5 6; do up "$tmp/under" / >"$tmp/up$i" & ups[i]=$!; done; for i in 1 2 3 4 5 6; do wait "${ups[i]}" || true; done
 got=$(for i in 1 2 3 4 5 6; do cat "$tmp/up$i"; echo; done | sort -u | xargs); restarts=$(kubectl -n edge get pods -l app.kubernetes.io/name=traefik -o jsonpath='{.items[*].status.containerStatuses[*].restartCount}')
 [ "$got" = 200 ] && [ "$(tr -d ' 0' <<<"$restarts")" = "" ] && ok "six 99 MB uploads at once, no controller restart" || bad "parallel uploads: answers $got, controller restarts $restarts"
 
-# Native gRPC on the same host: a stream answers at once and is still open after 75 s of silence.
+# Native gRPC on the same host: a two-way stream still answers after 75 s of silence.
 python3 - "$r" "$tmp/rc" <<'PY' >"$tmp/grpc" 2>&1 & grpc=$!
-import sys, time, grpc
-from grpc_health.v1 import health_pb2 as pb, health_pb2_grpc as svc
+import queue, sys, time, grpc
 opts = [("grpc.ssl_target_name_override", sys.argv[1]), ("grpc.default_authority", sys.argv[1])]
+raw, q = (lambda b: b), queue.Queue()
 with grpc.secure_channel("127.0.0.1:18443", grpc.ssl_channel_credentials(open(sys.argv[2], "rb").read()), opts) as ch:
-    call = svc.HealthStub(ch).Watch(pb.HealthCheckRequest(service=""), timeout=120)
-    first = next(call); time.sleep(75)
-    assert not call.done(), call.code()
-    print("open", first.status); call.cancel()
+    call = ch.stream_stream("/grpcbin.GRPCBin/DummyBidirectionalStreamStream", raw, raw)(iter(q.get, None), timeout=120)
+    q.put(b""); next(call); time.sleep(75); q.put(b""); next(call); q.put(None)
 PY
 
 # A socket stays open through 75 s of silence (Traefik's default would be 60 s) and still echoes.

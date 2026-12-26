@@ -20,6 +20,9 @@ this release.
 
 Open sessions are re-assigned once when the host moves: the affinity cookie is the new controller's own.
 
+Upload size is limited by the portal alone here: Traefik does not apply nginx's `proxy-body-size`
+([why](../traefik/README.md#differences-from-nginx)).
+
 ## Values
 
 See `helm/values.yaml`. The defaults for annotations, paths and ports are those of the portal chart
