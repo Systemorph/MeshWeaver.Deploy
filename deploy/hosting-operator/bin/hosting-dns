@@ -49,25 +49,43 @@ else
   hosting::die "host '${host}' is not inside zone '${zone}' — refusing to create a record in a zone that does not own the name"
 fi
 
-current="$(az network dns record-set a show -g "$rg" -z "$zone" -n "$record" \
-  --query "aRecords[].ipv4Address" -o tsv 2>/dev/null || true)"
+if [ "$mode" = "upsert" ]; then
+  hosting::need_flag target "$target"
+  [[ "$target" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
+    || hosting::die "target '${target}' is not an IPv4 address. It comes from \$INGRESS_IP — an empty or wrong value here points the new instance's hostname at nothing."
+fi
+
+# 🚨 What the name points at now. Two things this read must not do, because both read as "no record yet": hide a failure
+# (LIST answers an absent name with an empty list, so every error is an error), and depend on how one Azure CLI spells the
+# field (`aRecords` became `ARecords`: on 2026-12-26 a repoint found nothing, and left the name answering with both).
+current="" known=true exists=false
+if sets="$(az network dns record-set a list -g "$rg" -z "$zone" -o json)"; then
+  current="$(jq -r --arg name "$record" '
+    .[] | select((.name | ascii_downcase) == ($name | ascii_downcase))
+    | [to_entries[] | select((.key | ascii_downcase) == "arecords") | .value]
+    | if length == 0 or .[0] == null then error("no A values in it") else .[0][].ipv4Address end' <<<"$sets")" \
+    || hosting::die "could not read the addresses of ${record}.${zone} from Azure's answer — nothing was changed"
+  # a set can exist without an address; a delete still has something to delete
+  exists="$(jq -r --arg name "$record" 'any(.[]; (.name | ascii_downcase) == ($name | ascii_downcase))' <<<"$sets")"
+elif hosting::dry; then
+  known=false
+  hosting::log "dry run: the zone could not be read, so the current address is unknown"
+else
+  hosting::die "could not read the A records of zone ${zone} — nothing was changed"
+fi
 
 if [ "$mode" = "delete" ]; then
-  if [ -z "$current" ]; then
+  if $known && ! $exists; then
     hosting::log "A record ${record}.${zone} is already absent"
     hosting::say dns absent
     exit 0
   fi
-  hosting::log "delete A record ${record}.${zone} (currently ${current})"
+  hosting::log "delete A record ${record}.${zone} (currently ${current:-$($known && echo "without an address" || echo unknown)})"
   hosting::do az network dns record-set a delete -g "$rg" -z "$zone" -n "$record" --yes --output none \
     || hosting::die "could not delete A record ${record} in zone ${zone}"
   hosting::say dns deleted
   exit 0
 fi
-
-hosting::need_flag target "$target"
-[[ "$target" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
-  || hosting::die "target '${target}' is not an IPv4 address. It comes from \$INGRESS_IP — an empty or wrong value here points the new instance's hostname at nothing."
 
 # 🚨 The new value is added BEFORE the old one goes. The other way round the name has no address for a few seconds, and a
 # resolver that asks in that window remembers "no address" for the zone's negative-cache time. With both values listed,
