@@ -53,6 +53,8 @@ rq() { curl -sk --max-time 60 --resolve "$r:18443:127.0.0.1" "$@"; }
 name() { sed -n 's/^Hostname: //p'; }
 for _ in $(seq 1 30); do [ -n "$(rq "https://$r:18443/mcp" | name)" ] && break; sleep 1; done
 [ "$(for _ in $(seq 1 20); do rq "https://$r:18443/" | name; done | sort -u | wc -l | tr -d ' ')" -gt 1 ] && ok "second entry: the web route spreads without a cookie" || bad "second entry: the web route did not spread"
+rq -D - -o /dev/null "https://$r:18443/" | grep -i '^set-cookie: PORTAL_AFFINITY=' >"$tmp/ck" || true
+grep -qi '; *Secure' "$tmp/ck" && grep -qi '; *HttpOnly' "$tmp/ck" && ok "its session cookie is Secure and HttpOnly" || bad "session cookie: $(sed 's/=[^;]*;/=*;/' "$tmp/ck")"
 got=$(for _ in $(seq 1 10); do for p in /mcp /mcp/x /register /authorize /token; do rq "https://$r:18443$p" | name; done; done | sort | uniq -c | awk '{print $1}' | xargs)
 [ "$got" = 50 ] && ok "MCP and its sign-in stay on one pod, with no cookie" || bad "MCP requests spread over pods: $got"
 rq -H 'X-Forwarded-For: 203.0.113.9' -H 'X-Forwarded-Proto: http' -H 'X-Forwarded-Host: evil.example.com' "https://$r:18443/" >"$tmp/fw"

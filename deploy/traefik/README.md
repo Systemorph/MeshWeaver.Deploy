@@ -32,6 +32,8 @@ offers no such value.
 - `proxy-body-size` is applied only together with `proxy-request-buffering: "on"`, which spools every upload to the
   controller first. Without it nothing here limits an upload (measured on 3.8.3): the application must, as the portal
   does (Kestrel's 30 MB, and its own limit on each upload route).
+- nginx marks the session cookie `Secure` on an HTTPS request by itself; Traefik only with
+  `session-cookie-secure: "true"`, so an Ingress that moves needs that annotation.
 - The session cookie is Traefik's own, so a host's open sessions are re-assigned once when it moves.
 
 ## Moving a host
