@@ -54,3 +54,32 @@ spec:
   rules:
     - host: other.example.com
       http: { paths: [{ path: /, pathType: Prefix, backend: { service: { name: who, port: { number: 8080 } } } }] }
+---
+# What cert-manager creates for an HTTP-01 challenge while a host is live: its own Ingress for the SAME host with one
+# exact path and no TLS, to a pod that holds the answer.
+apiVersion: v1
+kind: Pod
+metadata: { name: acme-solver, namespace: app, labels: { app: acme-solver } }
+spec:
+  containers:
+    - name: solver
+      image: traefik/whoami@sha256:200689790a0a0ea48ca45992e0450bc26ccab5307375b41c84dfc4f2475937ab   # v1.11.0
+      args: [--port, "8089"]
+      readinessProbe: { httpGet: { path: /health, port: 8089 }, periodSeconds: 1 }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: acme-solver, namespace: app }
+spec: { type: NodePort, selector: { app: acme-solver }, ports: [{ port: 8089, targetPort: 8089 }] }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: acme-solver
+  namespace: app
+  annotations: { nginx.ingress.kubernetes.io/whitelist-source-range: "0.0.0.0/0,::/0" }
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: portal.example.com
+      http: { paths: [{ path: /.well-known/acme-challenge/token, pathType: ImplementationSpecific, backend: { service: { name: acme-solver, port: { number: 8089 } } } }] }

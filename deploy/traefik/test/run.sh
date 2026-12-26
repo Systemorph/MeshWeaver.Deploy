@@ -29,6 +29,13 @@ code=$(curl -s -o /dev/null -w '%{http_code}' --resolve "$host:18080:127.0.0.1" 
 req -D "$tmp/h" -o /dev/null "https://$host:18443/"; grep -qix $'strict-transport-security: max-age=31536000; includesubdomains\r*' "$tmp/h" && ok "https carries HSTS" || { bad "no HSTS on https"; cat "$tmp/h"; }
 [ "$(grep -ci '^strict-transport-security:' "$tmp/h")" = 1 ] && ! grep -qi '^server:' "$tmp/h" && ok "one HSTS header, no Server header" || { bad "duplicate HSTS or a Server header"; cat "$tmp/h"; }
 
+# A certificate's HTTP-01 challenge for a host that is live here. It is asked over plain http, and a redirect is followed
+# to https without checking the certificate, which is what Let's Encrypt does.
+kubectl -n app wait --for=condition=Ready pod/acme-solver --timeout=60s >/dev/null
+acme() { curl -skL --max-time 10 --connect-to "$host:80:127.0.0.1:18080" --connect-to "$host:443:127.0.0.1:18443" "http://$host/.well-known/acme-challenge/$1" | sed -n 's/^Hostname: //p'; }
+got=$(acme token); [ "$got" = acme-solver ] && ok "an ACME challenge reaches the solver" || bad "the ACME challenge was answered by '$got'"
+got=$(acme other); [ -n "$got" ] && [ "$got" != acme-solver ] && ok "another path still reaches the app" || bad "another path was answered by '$got'"
+
 # Without a cookie both pods answer: the control that makes the stickiness below mean something.
 [ "$(for _ in $(seq 1 20); do who; done | sort -u | wc -l | tr -d ' ')" = 2 ] && ok "no cookie: both pods answer" || bad "no cookie: not both pods answer"
 jar=$tmp/jar; first=$(who -c "$jar"); grep -q MEMEX_AFFINITY "$jar" && ok "the affinity cookie is set" || bad "no MEMEX_AFFINITY cookie"
