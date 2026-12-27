@@ -74,8 +74,8 @@ does not mean the host is broken: readiness is the runner's HTTP `GET /ready`, a
 
 Diagnose without an exec:
 
-- `kubectl --context colima-build -n build-mac logs <pod> -c build` for what the runner did, and `describe pod <pod>`
-  for its state and events;
+- `kubectl --context colima-build -n build-mac logs <pod> -c build` for what the runner did;
+- `kubectl --context colima-build -n build-mac describe pod <pod>` for its state and events;
 - for a probe inside the VM, run a separate container:
   `colima ssh -p build -- sudo nerdctl -n k8s.io run …`.
 
