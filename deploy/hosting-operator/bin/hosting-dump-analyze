@@ -233,6 +233,8 @@ read_job_state() {
     if (.status.succeeded // 0) >= 1 then "succeeded"
     elif ((.status.conditions // []) | any(.type == "Failed" and .status == "True")) then "failed"
     else "active" end')"
+  # Only a failed Job states one; an unanswered read leaves no JSON to parse.
+  [ "$job_state" = "failed" ] || return 0
   job_reason="$(printf '%s' "$HOSTING_PROBE_OUT" | jq -r '
     (.status.conditions // []) | map(select(.type == "Failed" and .status == "True")) | first
     | if . == null then "" else [.reason, .message] | map(select(. != null and . != "")) | join(": ") end')"
@@ -279,6 +281,10 @@ note_progress() {
   sections_seen="$marks" log_tail_seen="$tail_lines"
 }
 
+progress_text() {
+  printf 'Its pod, as last seen: %s. Analysis: %s.' "${pod_seen:-never seen}" "${sections_seen:-not started}"
+}
+
 limit=$(( JOB_DEADLINE + grace )) waited=0 polls=0
 while :; do
   read_job_state
@@ -289,7 +295,7 @@ while :; do
   # Every sixth poll (a minute at the default interval): the log can be megabytes.
   [ $(( polls % 6 )) -ne 0 ] || note_progress "$waited"
   polls=$(( polls + 1 ))
-  [ "$waited" -ge "$limit" ] && hosting::die "the analysis Job ${job} has not finished after ${waited}s (deadline ${JOB_DEADLINE}s) — refusing to report a partial analysis"
+  [ "$waited" -ge "$limit" ] && hosting::die "the analysis Job ${job} has not finished after ${waited}s (deadline ${JOB_DEADLINE}s) — refusing to report a partial analysis. $(progress_text)"
   sleep "$interval"
   waited=$(( waited + interval ))
   [ "$interval" -gt 0 ] || waited=$(( waited + 1 ))
@@ -301,9 +307,10 @@ read_log
 refused="$(printf '%s\n' "$pod_log" | sed -n 's/^@@MW-DUMP refused	//p' | head -1)"
 [ -z "$refused" ] || hosting::die "the dump volume of ${namespace} answered: ${refused}"
 if [ "$job_state" != "succeeded" ]; then
+  # A log that can still be read is quoted as it is, debugger text included; only the progress kept above is limited to markers.
   last_lines="$(printf '%s\n' "$pod_log" | tail -5 | tr '\n' ' ')"
   [ -n "$pod_log" ] || last_lines="${log_tail_seen:-none, its log was never read}"
-  hosting::die "the analysis Job ${job} FAILED (${job_reason:-no reason stated by the Job}; deadline ${JOB_DEADLINE}s). Its pod, as last seen: ${pod_seen:-never seen}. Analysis: ${sections_seen:-not started}. Last lines: ${last_lines}"
+  hosting::die "the analysis Job ${job} FAILED (${job_reason:-no reason stated by the Job}; deadline ${JOB_DEADLINE}s). $(progress_text) Last lines: ${last_lines}"
 fi
 case "$pod_log" in
   *"@@MW-DUMP done"*) ;;
