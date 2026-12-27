@@ -45,7 +45,7 @@ a hand-over) goes through the same reader with the same rules.
     platform-set-dispatch.py read --event "$GITHUB_EVENT_PATH" --event-name "$GITHUB_EVENT_NAME"
         → GITHUB_OUTPUT lines: run_url, run_core_sha, set_version, set_core_sha, armed,
           armed_version, armed_core_sha, armed_plugins_sha, shas (space-separated, de-duplicated)
-    platform-set-dispatch.py discover --tester t.json --portal p.json --runner r.json
+    platform-set-dispatch.py discover --tester t.json --portal p.json --runner r.json --majors 3 4
         (each `acr-data-plane.py manifests` JSON — the rows `az acr manifest list-metadata -o json` prints — of mw-plugin-test / memex-portal-ai /
         mw-build-host) → lines: promoted_version, promoted_core7, promoted_run_id, need_version,
         need_core7, need_run_id, backlog (retained sets in the window still lacking a runner), why
@@ -98,7 +98,10 @@ for the lanes that hand over a version's ONE runner (build-host-stable.yml, the 
 deploy-test-switch). A set that has keyed runners but NO plain tag (its retag failed after the keyed
 push) still LACKS its runner for discovery, which names it again with its first runner
 (`need_first_runner`), so the plain tag is repaired from the set's first runner (Deploy#62). `discover` adds a third reason to build, between the first two: the newest armed
-set HAS a runner but none at Deploy main's current `rev` — a REFRESH. The hand-over then sends the
+set HAS a runner but none at Deploy main's current `rev` — a REFRESH. The hand-over sends one set per
+platform major, so with `--majors` (the majors `.github/build-hosts.json` declares) the first reason and
+the refresh hold for EACH major's newest armed set, the newest overall first: read for the newest alone,
+a runner change reached the other line only when that line next armed a set (Deploy#671). The hand-over then sends the
 set's highest-`rev` runner and names its older ones as superseded (`runner-choice`; the newest
 MAX_SUPERSEDED of them, the receiver's bound — Deploy#60), read from the set's COMPLETE tag listing
 (`acr-data-plane.py set-runners`), and the
@@ -392,11 +395,18 @@ def runner_key(repo: Path) -> dict:
     return {"inputs_commit": commit, "runner_rev": str(int(_git(repo, "rev-list", "--count", commit)))}
 
 
-def discover(tester: object, portal: object, runner: object, runner_rev: int | None = None) -> dict:
+def set_major(version: str) -> int:
+    """The platform major a set name carries (`3.1.13192` → 3). Pure."""
+    return int(version.split(".", 1)[0])
+
+
+def discover(tester: object, portal: object, runner: object, runner_rev: int | None = None,
+             majors: list[int] | None = None) -> dict:
     """The newest PROMOTED set (mw-plugin-test's newest version tag) and the ONE set this tick builds a
-    runner for: the newest ARMED set (memex-portal-ai's) when it lacks any runner, else — given Deploy
-    main's `runner_rev` — the newest ARMED set again when all its runners predate that revision (a
-    REFRESH: THE RUNNER FOLLOWS DEPLOY'S MAIN), else the OLDEST retained set in the backfill window
+    runner for: a LINE HEAD (the newest ARMED set, memex-portal-ai's, overall and of each platform major
+    in `majors`) that lacks any runner, else — given Deploy main's `runner_rev` — a line head whose
+    runners all predate that revision (a REFRESH: THE RUNNER FOLLOWS DEPLOY'S MAIN), the newest head
+    first in both, else the OLDEST retained set in the backfill window
     that lacks one (module docstring, DISCOVERY and THE BOUNDS). A tester repository with no version tag at all is a Refusal: a registry that
     never promoted anything is not 'nothing to do', it is a reading that went wrong."""
     promoted = newest_set(tester, "mw-plugin-test")
@@ -454,14 +464,41 @@ def discover(tester: object, portal: object, runner: object, runner_rev: int | N
     # Without this the keyed runner made the set look complete and no tick ever retried the retag.
     missing = [c for c in window if c["version"] not in runners or 0 not in revisions[c["version"]]]
 
+    # THE LINE HEADS: the newest armed set overall, then each declared major's own newest armed set — the
+    # hand-over sends one set per major, so each of those runners must follow Deploy's main, not only the
+    # newest line's (Deploy#671). The newest overall comes first, then by age: one runner per tick, so a
+    # change reaches the lines on consecutive ticks. A head that is not buildable (no longer in
+    # mw-plugin-test, or unplaceable) is NAMED and passed over: a quiet line must not stop the others, and
+    # an older set of that line is not what the hand-over sends.
+    heads = [armed] if armed is not None else []
+    headless: list[str] = []
+    armed_names = sorted({*portal_sets, *portal_unplaced}, key=lambda v: run_number_of(v) or 0, reverse=True)
+    for version in armed_names:
+        major = set_major(version)
+        if major not in (majors or []) or any(set_major(v) == major for v in [h["version"] for h in heads] + headless):
+            continue
+        if version in sets:
+            heads.append(sets[version])
+        else:
+            headless.append(version)
+
+    def head(c: dict) -> str:
+        return "the newest armed set" if c is armed else f"line {set_major(c['version'])}'s newest armed set"
+
     need, why, refresh = None, "", False
-    if armed is not None and armed["version"] not in runners:
-        need, why = armed, f"the newest armed set {armed['version']} has no mw-build-host image yet"
-    elif armed is not None and runner_rev is not None and max(revisions[armed["version"]]) < runner_rev:
-        need, refresh = armed, True
-        why = (f"runner refresh: the newest armed set {armed['version']} has runners up to revision "
-               f"{max(revisions[armed['version']])}, Deploy main's runner inputs are revision {runner_rev} — "
-               f"build mw-build-host:{runner_tag(armed['version'], runner_rev)}")
+    unbuilt = [c for c in heads if c["version"] not in runners]
+    stale = [c for c in heads if c["version"] in runners and runner_rev is not None
+             and max(revisions[c["version"]]) < runner_rev]
+    if unbuilt:
+        need = unbuilt[0]
+        why = f"{head(need)} {need['version']} has no mw-build-host image yet"
+    elif stale:
+        need, refresh = stale[0], True
+        why = (f"runner refresh: {head(need)} {need['version']} has runners up to revision "
+               f"{max(revisions[need['version']])}, Deploy main's runner inputs are revision {runner_rev} — "
+               f"build mw-build-host:{runner_tag(need['version'], runner_rev)}")
+        if len(stale) > 1:
+            why += f" ({', '.join(c['version'] for c in stale[1:])} on the next tick(s))"
     elif missing:
         need = missing[0]
         label = "newest promoted" if need is promoted else "retained"
@@ -479,6 +516,9 @@ def discover(tester: object, portal: object, runner: object, runner_rev: int | N
     skipped = sorted(v for v in unplaced if floor is None or (run_number_of(v) or 0) >= floor)
     if skipped:
         why += f" (not backfilled, unplaceable: {', '.join(skipped)})"
+    if headless:
+        why += (f" (runner not refreshed for {', '.join(headless)}: the newest armed set of its line, but "
+                "not buildable — its mw-plugin-test tag is gone or cannot be placed)")
     out = {f"promoted_{k}": v for k, v in promoted.items()}
     out.update({f"need_{k}": (need or {}).get(k, "") for k in ("version", "core7", "run_id")})
     out["backlog"] = str(len(missing))
@@ -800,6 +840,51 @@ def _self_test() -> int:
     check("a keyed runner with its plain first-runner tag counts as the set HAVING a runner for the backfill",
           lambda: discover(two_tester, two_portal, [{"tags": [z, f"{z}-r3"]}, {"tags": [b_, f"{b_}-r57"]}, {"tags": [a_, f"{a_}-r9"]}], runner_rev=57),
           lambda o: o["need_version"] == "" and o["backlog"] == "0")
+    # ── every declared line's runner follows Deploy's main, not only the newest line's (Deploy#671) ──
+    # THE DEFECT: with line 4 the newest, a runner change refreshed 4.x and the 3.x channels kept the runner
+    # built before it until a new 3.x set was armed. v3_ is OLDER than v4_ and armed; v3_old is armed too.
+    v3_old, v3_, v4_ = "3.1.10390", "3.1.10400", "4.0.10412"
+    l_tester = [{"tags": ["staging-bbbbbbb-902", v4_]}, {"tags": ["staging-aaaaaaa-901", v3_]},
+                {"tags": ["staging-ccccccc-900", v3_old]}]
+    l_portal = json.loads(json.dumps(l_tester))
+
+    def runners_at(**revs: int) -> list[dict]:
+        sets_ = {"v4": v4_, "v3": v3_, "old": v3_old}
+        return [{"tags": [sets_[k], f"{sets_[k]}-r{r}"], "digest": da} for k, r in revs.items()]
+
+    def lines(runner: object, majors: list[int] | None, portal: object = l_portal, tester: object = l_tester) -> dict:
+        return discover(tester, portal, runner, runner_rev=57, majors=majors)
+
+    check("lines: both lines stale → the newest set first, the other line named for the next tick",
+          lambda: lines(runners_at(v4=40, v3=40, old=40), [3, 4]),
+          lambda o: o["need_version"] == v4_ and o["refresh"] == "true" and v3_ in o["why"])
+    check("lines: the newest line is current, line 3 is stale → line 3's newest armed set is refreshed",
+          lambda: lines(runners_at(v4=57, v3=40, old=40), [3, 4]),
+          lambda o: o["need_version"] == v3_ and o["need_core7"] == "aaaaaaa" and o["need_run_id"] == "901"
+          and o["refresh"] == "true" and "line 3" in o["why"] and f"{v3_}-r57" in o["why"])
+    check("lines: NEGATIVE CONTROL: without the declared majors the same registry has nothing to build (the defect)",
+          lambda: lines(runners_at(v4=57, v3=40, old=40), None), lambda o: o["need_version"] == "")
+    check("lines: a line no channel follows is never refreshed",
+          lambda: lines(runners_at(v4=57, v3=40, old=40), [4]), lambda o: o["need_version"] == "")
+    check("lines: both current → nothing to build; the line's OLDER armed set is not refreshed",
+          lambda: lines(runners_at(v4=57, v3=57, old=40), [3, 4]),
+          lambda o: o["need_version"] == "" and o["refresh"] == "false")
+    check("lines: a line head with no runner comes before any refresh",
+          lambda: lines(runners_at(v4=40, old=40), [3, 4]),
+          lambda o: o["need_version"] == v3_ and o["refresh"] == "false")
+    check("lines: a refresh of the other line comes before a backfill",
+          lambda: discover([{"tags": ["staging-ddddddd-903", "4.0.10420"]}] + l_tester, l_portal,
+                           runners_at(v4=57, v3=40, old=40), runner_rev=57, majors=[3, 4]),
+          lambda o: o["need_version"] == v3_ and o["backlog"] == "1")
+    check("lines: a head whose tester tag aged out is named and passed over — never an unbuildable pick, never its older set",
+          lambda: lines(runners_at(v4=57, v3=40, old=40), [3, 4], tester=[l_tester[0], l_tester[2]]),
+          lambda o: o["need_version"] == "" and v3_ in o["why"] and "not buildable" in o["why"])
+    check("lines: a head the two repositories place on different commits is named and passed over",
+          lambda: lines(runners_at(v4=57, v3=40, old=40), [3, 4],
+                        portal=[l_portal[0], {"tags": ["staging-fffffff-901", v3_]}, l_portal[2]]),
+          lambda o: o["need_version"] == "" and v3_ in o["why"] and "not buildable" in o["why"])
+    check("lines: a declared line that armed nothing yet changes nothing",
+          lambda: lines(runners_at(v4=57, v3=57, old=57), [3, 4, 5]), lambda o: o["need_version"] == "")
     rows = [{"tags": [b_, f"{b_}-r40"], "digest": da}, {"tags": [f"{b_}-r57"], "digest": db}, {"tags": [f"{a_}-r70"], "digest": dc}]
     check("choice: the highest revision, every older one named as superseded",
           lambda: runner_choice(rows, b_),
@@ -1007,6 +1092,8 @@ def main(argv: list[str]) -> int:
     d.add_argument("--runner", type=Path, required=True)
     d.add_argument("--runner-rev", type=int, default=None,
                    help="Deploy main's runner revision (runner-key) — a newest armed set whose runners all predate it is REFRESHED")
+    d.add_argument("--majors", type=int, nargs="*", required=True,
+                   help="the platform majors the hand-over follows (build-host-announcement.py majors) — each one's newest armed set is kept refreshed")
     k = sub.add_parser("runner-key")
     k.add_argument("--repo", type=Path, required=True)
     rc = sub.add_parser("runner-choice")
@@ -1033,7 +1120,8 @@ def main(argv: list[str]) -> int:
         if a.cmd == "read":
             out = read_event(json.loads(a.event.read_text()), a.event_name)
         elif a.cmd == "discover":
-            out = discover(*(json.loads(p.read_text()) for p in (a.tester, a.portal, a.runner)), runner_rev=a.runner_rev)
+            out = discover(*(json.loads(p.read_text()) for p in (a.tester, a.portal, a.runner)), runner_rev=a.runner_rev,
+                           majors=a.majors)
         elif a.cmd == "runner-key":
             out = runner_key(a.repo)
         elif a.cmd == "runner-choice":

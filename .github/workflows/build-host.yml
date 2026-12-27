@@ -48,7 +48,8 @@ name: Build host — runner image and the build-latest hand-over
 # 🔁 THE RUNNER FOLLOWS DEPLOY'S MAIN (owner: "always latest everything is installed"). A runner is
 # keyed by (set, runner revision) — `rev` is the ancestor count of the newest first-parent commit touching the
 # runner inputs (`platform-set-dispatch.py runner-key`). A Deploy change to the runner therefore
-# makes the newest armed set's runner STALE, the next tick REFRESHES it (`discover`), and the
+# makes the runner of EVERY declared line's newest armed set STALE, the next ticks REFRESH them, one
+# per tick and the newest set first (`discover --majors`), and the
 # hand-over sends the set's highest-revision runner naming every older one as superseded — the
 # receiver takes a newer runner for the SAME set, which rolls the host without draining it (the
 # claim barrier is the platform version, and that did not move). Before this, a set's runner was
@@ -238,7 +239,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            .github/build-hosts.json
           sparse-checkout-cone-mode: false
       - name: Every credential the publishing lane uses, or a red run naming what to provision
         env:
@@ -299,9 +302,14 @@ jobs:
           # published since (Deploy#62 — a window that lost the first runner queued a "repair" every tick).
           python3 .github/scripts/acr-data-plane.py tag-rows --registry "$ACR" --tenant "$AZURE_TENANT_ID" \
             --repository mw-build-host > "$RUNNER_TEMP/mw-build-host.json"
+          # The majors the hand-over below sends a set for, from the same declaration: each one's newest
+          # armed set is kept on Deploy main's runner, not only the newest line's.
+          majors=$(python3 .github/scripts/build-host-announcement.py majors --declaration .github/build-hosts.json | sed -n 's/^majors=//p')
+          [ -n "$majors" ] || { echo "::error::.github/build-hosts.json declares no channel that follows a platform major"; exit 1; }
+          # shellcheck disable=SC2086  # a space-separated list of numbers, one argument each
           python3 .github/scripts/platform-set-dispatch.py discover --tester "$RUNNER_TEMP/mw-plugin-test.json" \
             --portal "$RUNNER_TEMP/memex-portal-ai.json" --runner "$RUNNER_TEMP/mw-build-host.json" \
-            --runner-rev "$RUNNER_REV" > "$RUNNER_TEMP/found"
+            --runner-rev "$RUNNER_REV" --majors $majors > "$RUNNER_TEMP/found"
           cat "$RUNNER_TEMP/found"
           get() { sed -n "s/^$1=//p" "$RUNNER_TEMP/found"; }
           # The registry names a commit by its seven characters, and seven characters are not a name:
