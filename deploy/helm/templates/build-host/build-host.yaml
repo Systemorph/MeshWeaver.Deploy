@@ -262,6 +262,9 @@ spec:
             # The node's disk: claim only when one run's footprint leaves the eviction headroom free (measured at claim time).
             - { name: MW_BUILD_RUN_DISK_GIB, value: {{ $b.runDiskGi | quote }} }
             - { name: MW_BUILD_DISK_HEADROOM_PERCENT, value: {{ $b.diskHeadroomPercent | quote }} }
+            # The work volume's own limit (the emptyDir below): the runner stops a stage at 95 % of it and names the volume,
+            # because the kubelet's eviction ends the pod without a verdict (MeshWeaver.Deploy#671).
+            - { name: MW_BUILD_WORK_LIMIT, value: {{ $b.workSizeLimit | quote }} }
             # The shared tree (MeshWeaver.Plugins Hosting/BuildQueue.md §7.3): the warm main tree once per repository on the
             # shared cache volume, not once per replica.
             - { name: MW_BUILD_SHARED_TREE, value: {{ ternary "true" "false" $b.sharedTree | quote }} }
