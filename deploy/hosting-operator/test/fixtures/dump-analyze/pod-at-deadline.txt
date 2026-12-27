@@ -1,0 +1,10 @@
+@@MW-DUMP listing
+17179869184	1791621003	portal-a/coredump.1.1791621003
+@@MW-DUMP selected	portal-a/coredump.1.1791621003	17179869184	1791621003
+@@MW-DUMP section	eeversion	eeversion
+11.0.0
+@@MW-DUMP end	eeversion	0	7
+@@MW-DUMP section	threadpool	threadpool
+CPU utilization: 12%
+@@MW-DUMP end	threadpool	0	21
+@@MW-DUMP section	dumpheap	dumpheap -stat

@@ -6081,6 +6081,20 @@ case "$_da_calls" in *"delete job"*) ok "…and the Job is still deleted" ;; *) 
 da HOSTING_DA_JOB=failed -- --namespace memex-cloud
 [ "$_da_rc" -ne 0 ] && case "$_da_out" in *"FAILED"*) true ;; *) false ;; esac && case "$_da_out" in *"dump_analysis="*) false ;; *) true ;; esac \
   && ok "a failed Job reports no analysis" || bad "failed job" "rc ${_da_rc}; out: ${_da_out}"
+# A Job past its deadline has its pod DELETED, and the log with it: what the pod was doing is kept while it
+# runs, and the failure names it (MeshWeaver.Plugins#6908 — 'Last lines:' followed by nothing).
+da HOSTING_DA_JOB=deadline HOSTING_DA_PODS="$DA_FIX/pods-running.json" HOSTING_DA_LOG="$DA_FIX/pod-at-deadline.txt" -- --namespace memex-cloud
+[ "$_da_rc" -ne 0 ] && case "$_da_out" in *"DeadlineExceeded: Job was active longer than specified deadline"*"Running, read after"*"finished: eeversion, threadpool; still running: dumpheap -stat"*"Last lines: "*"@@MW-DUMP section"*) true ;; *) false ;; esac \
+  && ok "a Job that ran past its deadline names the reason, the finished commands and the one still running" || bad "deadline named" "rc ${_da_rc}; out: ${_da_out}"
+case "$_da_out" in *"CPU utilization"*) bad "deadline prints markers only" "out: ${_da_out}" ;; *) ok "…and prints no unredacted debugger text" ;; esac
+case "$_da_out" in *"dump_analysis="*) bad "deadline reports no analysis" "out: ${_da_out}" ;; *) ok "…and still reports no analysis" ;; esac
+da HOSTING_DA_JOB=deadline HOSTING_DA_PODS="$DA_FIX/pods-unschedulable.json" -- --namespace memex-cloud
+[ "$_da_rc" -ne 0 ] && case "$_da_out" in *"Pending (Unschedulable: 0/3 nodes are available"*"Analysis: not started"*"never read"*) true ;; *) false ;; esac \
+  && ok "a pod that never started is named with the scheduler's reason, not as an analysis that failed" || bad "unschedulable named" "rc ${_da_rc}; out: ${_da_out}"
+# The script's own wait can end before the Job does: that failure names the same progress.
+da HOSTING_DA_JOB=active HOSTING_DUMP_DEADLINE=1 HOSTING_DUMP_GRACE=0 HOSTING_DA_PODS="$DA_FIX/pods-running.json" HOSTING_DA_LOG="$DA_FIX/pod-at-deadline.txt" -- --namespace memex-cloud
+[ "$_da_rc" -ne 0 ] && case "$_da_out" in *"has not finished after"*"Running, read after"*"still running: dumpheap -stat"*) true ;; *) false ;; esac \
+  && ok "a Job still active past the wait names what it was doing" || bad "wait ended named" "rc ${_da_rc}; out: ${_da_out}"
 da HOSTING_DA_LOG="$DA_FIX/pod-partial.txt" -- --namespace memex-cloud
 [ "$_da_rc" -ne 0 ] && case "$_da_out" in *"never reached the end"*) true ;; *) false ;; esac && case "$_da_out" in *"dump_analysis="*) false ;; *) true ;; esac \
   && ok "a log that never reached the end reports no partial analysis" || bad "partial log" "rc ${_da_rc}; out: ${_da_out}"

@@ -7,7 +7,10 @@
 #   HOSTING_DA_STATE         directory: kubectl.log (one argv per call), manifest.json (what `create -f -` got)
 #   HOSTING_DA_DEPLOYMENTS   the file `get deployments -o json` answers with
 #   HOSTING_DA_LOG           the file `logs job/<name>` answers with (the pod's output)
-#   HOSTING_DA_JOB           succeeded (default) | failed — the Job's verdict
+#   HOSTING_DA_JOB           succeeded (default) | failed — the Job's verdict | deadline — active for
+#                            two reads, then failed with its pod and log GONE, as Kubernetes does it
+#                            | active — never finishes
+#   HOSTING_DA_PODS          the file `get pods -l job-name=<job> -o json` answers with while the pod lives
 #   HOSTING_DA_FORBID=1      `get deployments` answers Forbidden (REFUSED is not ABSENT, #4722)
 set -uo pipefail
 state="${HOSTING_DA_STATE:?the kubectl stub needs HOSTING_DA_STATE}"
@@ -23,11 +26,22 @@ case "$*" in
     cat > "$state/manifest.json"
     echo "job.batch/stub created" ;;
   *" get job "*)
+    reads=$(( $(cat "$state/job-reads" 2>/dev/null || echo 0) + 1 )); echo "$reads" > "$state/job-reads"
     case "${HOSTING_DA_JOB:-succeeded}" in
+      deadline)
+        if [ "$reads" -le 2 ]; then echo '{"status":{"active":1}}'
+        else
+          : > "$state/pod-gone"
+          echo '{"status":{"failed":1,"conditions":[{"type":"Failed","status":"True","reason":"DeadlineExceeded","message":"Job was active longer than specified deadline"}]}}'
+        fi ;;
+      active) echo '{"status":{"active":1}}' ;;
       failed) echo '{"status":{"failed":1,"conditions":[{"type":"Failed","status":"True","reason":"DeadlineExceeded"}]}}' ;;
       *) echo '{"status":{"succeeded":1,"conditions":[{"type":"Complete","status":"True"}]}}' ;;
     esac ;;
+  *" get pods "*)
+    if [ -e "$state/pod-gone" ] || [ -z "${HOSTING_DA_PODS:-}" ]; then echo '{"items":[]}'; else cat "$HOSTING_DA_PODS"; fi ;;
   *" logs job/"*)
+    if [ -e "$state/pod-gone" ]; then echo 'error: timed out waiting for the condition' >&2; exit 1; fi
     cat "${HOSTING_DA_LOG:?}" ;;
   *" delete job "*)
     echo "job.batch deleted" ;;

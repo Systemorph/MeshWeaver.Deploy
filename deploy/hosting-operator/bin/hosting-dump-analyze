@@ -222,7 +222,7 @@ hosting::do kubectl -n "$namespace" create -f - <<< "$manifest" >&2 \
 created=1
 hosting::log "job       ${job} (deadline ${JOB_DEADLINE}s)"
 
-job_state=""
+job_state="" job_reason=""
 read_job_state() {
   hosting::probe any kubectl -n "$namespace" get job "$job" -o json
   case $? in
@@ -233,6 +233,11 @@ read_job_state() {
     if (.status.succeeded // 0) >= 1 then "succeeded"
     elif ((.status.conditions // []) | any(.type == "Failed" and .status == "True")) then "failed"
     else "active" end')"
+  # Only a failed Job states one; an unanswered read leaves no JSON to parse.
+  [ "$job_state" = "failed" ] || return 0
+  job_reason="$(printf '%s' "$HOSTING_PROBE_OUT" | jq -r '
+    (.status.conditions // []) | map(select(.type == "Failed" and .status == "True")) | first
+    | if . == null then "" else [.reason, .message] | map(select(. != null and . != "")) | join(": ") end')"
 }
 
 pod_log=""
@@ -245,14 +250,52 @@ read_log() {
   esac
 }
 
-limit=$(( JOB_DEADLINE + grace )) waited=0
+# What the pod was doing, kept WHILE it runs. A Job that passes its deadline has its pod DELETED by
+# Kubernetes, and the log goes with it: read only afterwards, a run that ended there reported 'Last
+# lines:' and nothing (MeshWeaver.Plugins#6908). Best effort: a read that fails keeps the last answer,
+# and none of this decides the verdict.
+pod_seen="" sections_seen="" log_tail_seen=""
+note_progress() {
+  local at="$1" seen marks tail_lines
+  hosting::probe output kubectl -n "$namespace" get pods -l "job-name=${job}" -o json || return 0
+  seen="$(printf '%s' "$HOSTING_PROBE_OUT" | jq -r '
+    (.items // []) | first // empty
+    | (.status.phase // "Unknown") as $phase
+    | ([ (.status.containerStatuses // [])[] | .state.waiting // empty ]
+       + [ (.status.conditions // [])[] | select(.type == "PodScheduled" and .status == "False") ]
+       | map([.reason, .message] | map(select(. != null and . != "")) | join(": ")) | map(select(. != "")) | join("; ")) as $why
+    | $phase + (if $why == "" then "" else " (" + $why + ")" end)' 2>/dev/null)" || return 0
+  [ -n "$seen" ] || return 0
+  pod_seen="${seen}, read after ${at}s"
+  case "$seen" in Pending*) return 0 ;; esac
+  hosting::probe output kubectl -n "$namespace" logs "job/${job}" || return 0
+  # The script's own marker lines only: debugger text is not redacted before the condenser has run.
+  # jq, not awk: the operator image carries no awk.
+  marks="$(printf '%s\n' "$HOSTING_PROBE_OUT" | jq -Rrs '
+    [split("\n")[] | select(startswith("@@MW-DUMP ")) | ltrimstr("@@MW-DUMP ") | split("\t")]
+    | ([.[] | select(.[0] == "end") | .[1]]) as $done
+    | (last // []) as $now
+    | (if ($done | length) == 0 then "no command had finished" else "finished: " + ($done | join(", ")) end)
+      + (if $now[0] == "section" then "; still running: " + $now[2] else "" end)')" || return 0
+  tail_lines="$(printf '%s\n' "$HOSTING_PROBE_OUT" | sed -n '/^@@MW-DUMP /p' | tail -5 | tr '\n' ' ')"
+  sections_seen="$marks" log_tail_seen="$tail_lines"
+}
+
+progress_text() {
+  printf 'Its pod, as last seen: %s. Analysis: %s.' "${pod_seen:-never seen}" "${sections_seen:-not started}"
+}
+
+limit=$(( JOB_DEADLINE + grace )) waited=0 polls=0
 while :; do
   read_job_state
   case "$job_state" in
     succeeded|failed) break ;;
     absent) hosting::die "the analysis Job ${job} disappeared while it was being waited on — nothing was read" ;;
   esac
-  [ "$waited" -ge "$limit" ] && hosting::die "the analysis Job ${job} has not finished after ${waited}s (deadline ${JOB_DEADLINE}s) — refusing to report a partial analysis"
+  # Every sixth poll (a minute at the default interval): the log can be megabytes.
+  [ $(( polls % 6 )) -ne 0 ] || note_progress "$waited"
+  polls=$(( polls + 1 ))
+  [ "$waited" -ge "$limit" ] && hosting::die "the analysis Job ${job} has not finished after ${waited}s (deadline ${JOB_DEADLINE}s) — refusing to report a partial analysis. $(progress_text)"
   sleep "$interval"
   waited=$(( waited + interval ))
   [ "$interval" -gt 0 ] || waited=$(( waited + 1 ))
@@ -263,8 +306,12 @@ read_log
 # is the verdict, whatever the Job's own state.
 refused="$(printf '%s\n' "$pod_log" | sed -n 's/^@@MW-DUMP refused	//p' | head -1)"
 [ -z "$refused" ] || hosting::die "the dump volume of ${namespace} answered: ${refused}"
-[ "$job_state" = "succeeded" ] \
-  || hosting::die "the analysis Job ${job} FAILED (deadline ${JOB_DEADLINE}s, or the pod could not start — a dump claim that cannot attach on another node, or no egress to nuget.org). Last lines: $(printf '%s\n' "$pod_log" | tail -5 | tr '\n' ' ')"
+if [ "$job_state" != "succeeded" ]; then
+  # A log that can still be read is quoted as it is, debugger text included; only the progress kept above is limited to markers.
+  last_lines="$(printf '%s\n' "$pod_log" | tail -5 | tr '\n' ' ')"
+  [ -n "$pod_log" ] || last_lines="${log_tail_seen:-none, its log was never read}"
+  hosting::die "the analysis Job ${job} FAILED (${job_reason:-no reason stated by the Job}; deadline ${JOB_DEADLINE}s). $(progress_text) Last lines: ${last_lines}"
+fi
 case "$pod_log" in
   *"@@MW-DUMP done"*) ;;
   *) hosting::die "the analysis Job ${job} succeeded but its log never reached the end of the analysis — refusing to report a partial one. Last lines: $(printf '%s\n' "$pod_log" | tail -5 | tr '\n' ' ')" ;;
