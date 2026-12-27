@@ -267,12 +267,15 @@ note_progress() {
   pod_seen="${seen}, read after ${at}s"
   case "$seen" in Pending*) return 0 ;; esac
   hosting::probe output kubectl -n "$namespace" logs "job/${job}" || return 0
-  marks="$(printf '%s\n' "$HOSTING_PROBE_OUT" | awk -F'\t' '
-    /^@@MW-DUMP section\t/ { running = $3 }
-    /^@@MW-DUMP end\t/     { finished = finished (finished == "" ? "" : ", ") $2; running = "" }
-    END { printf "%s%s", (finished == "" ? "no command had finished" : "finished: " finished), (running == "" ? "" : "; still running: " running) }')"
   # The script's own marker lines only: debugger text is not redacted before the condenser has run.
-  tail_lines="$(printf '%s\n' "$HOSTING_PROBE_OUT" | awk '/^@@MW-DUMP /' | tail -5 | tr '\n' ' ')"
+  # jq, not awk: the operator image carries no awk.
+  marks="$(printf '%s\n' "$HOSTING_PROBE_OUT" | jq -Rrs '
+    [split("\n")[] | select(startswith("@@MW-DUMP ")) | ltrimstr("@@MW-DUMP ") | split("\t")]
+    | ([.[] | select(.[0] == "end") | .[1]]) as $done
+    | (last // []) as $now
+    | (if ($done | length) == 0 then "no command had finished" else "finished: " + ($done | join(", ")) end)
+      + (if $now[0] == "section" then "; still running: " + $now[2] else "" end)')" || return 0
+  tail_lines="$(printf '%s\n' "$HOSTING_PROBE_OUT" | sed -n '/^@@MW-DUMP /p' | tail -5 | tr '\n' ' ')"
   sections_seen="$marks" log_tail_seen="$tail_lines"
 }
 
