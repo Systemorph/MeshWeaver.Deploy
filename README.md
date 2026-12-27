@@ -61,14 +61,16 @@ A runner is built from the set's platform commit AND this repository's runner in
 (`.github/scripts/build-run.py`, `deploy/build-host/`, `deploy/helm/`), so it is keyed by both:
 `mw-build-host:<version>-r<rev>`, where `rev` is the ancestor count of the newest FIRST-PARENT commit
 touching those inputs (`platform-set-dispatch.py runner-key`; first parent so a merge adopting a feature
-branch's inputs gets a new, higher revision; a shallow checkout is refused). When the newest
-armed set's runners all predate main's `rev`, the tick REFRESHES it (after a set with no runner at
-all, before the backfill), and the hand-over sends the set's highest-revision runner naming every
-older one in `supersedesRunnerDigests` (`runner-choice`). The receiver (MeshWeaver.Plugins
+branch's inputs gets a new, higher revision; a shallow checkout is refused). The hand-over sends one
+set per platform major that `.github/build-hosts.json` declares a channel for, so each of those majors'
+newest armed set is kept on main's `rev`: when its runners all predate it, a tick REFRESHES it (after a
+set with no runner at all, before the backfill; the newest set first, one per tick). The hand-over
+sends the set's highest-revision runner naming every older one in `supersedesRunnerDigests` (`runner-choice`). The receiver (MeshWeaver.Plugins
 `BuildHostUpdates`, `Hosting/StandingBuildHosts` → *How the runner follows Deploy's main*) takes a
 runner for the SAME set only when it supersedes the runner held, so nothing moves it backwards, and
 the roll does not drain the host (the claim barrier is the platform version). A Deploy merge that
-touches the runner therefore reaches `build-latest` within one tick, with no platform build. The
+touches the runner therefore reaches every line's channels within as many ticks as there are lines,
+with no platform build and without waiting for a line to arm its next set. The
 plain `mw-build-host:<version>` is still written once — the set's first runner — for the lanes that
 hand over a version's one runner (`build-host-stable.yml`, the deploy-test-switch). Only `main`
 publishes: a dispatch from another branch is red in `preflight`, since its revision is not main's.
