@@ -58,10 +58,28 @@ exactly the four set values (`--reuse-values`, the profile's own kube context).
   under its owner's jobs opt-in and ceilings (MeshWeaver.Plugins `Hosting/BackLease.md` §13.2); that chart reaches a Mac
   with its next re-attach.
 - **Pin a host** by attaching with `--follow off`.
-- **A chart change** still needs a re-attach, which re-copies the chart.
+- **A chart change needs no re-attach either.** Each pass also reads this repository's `main`. When `deploy/helm` or
+  `deploy/backlease` changed and the chart gate's required checks are green, it stages that commit's chart, values and
+  follower script, and applies them in one full `helm upgrade`.
 
 Measured motivation, why the host pulls rather than control pushing, and how to operate it: MeshWeaver.Plugins
 `Hosting/MacStudioAttachRunbook.md` §8.
+
+## `kubectl exec` does not work on a Mac's build pods
+
+Every `kubectl exec` into the `build` container of a Mac build host fails with `unable to setup user: chown /dev/stdout:
+invalid argument` (or `/dev/stdin` with `-i`). The pods run in their own user namespace (`hostUsers: false`), and the
+container runtime in the Colima VM cannot set up an exec there. This is a known, accepted limitation (Deploy#674). It
+does not mean the host is broken: readiness is the runner's HTTP `GET /ready`, and nothing in the chart uses an exec.
+
+Diagnose without an exec:
+
+- `kubectl --context colima-build -n build-mac logs <pod> -c build` for what the runner did;
+- `kubectl --context colima-build -n build-mac describe pod <pod>` for its state and events;
+- for a probe inside the VM, run a separate container:
+  `colima ssh -p build -- sudo nerdctl -n k8s.io run …`.
+
+Do not switch the pods to `hostUsers: true` to get exec back. That gives up the isolation of the builds.
 
 ## Fleet jobs run at the lowest priority on a leased Mac
 

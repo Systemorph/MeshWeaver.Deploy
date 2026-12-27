@@ -640,6 +640,9 @@ else:
     if dep["spec"]["strategy"] != {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}: problems.append(f"strategy: {dep['spec']['strategy']}")
     if env.get("MW_BUILD_STAGE_NETWORK") != "open" or env.get("MW_BUILD_RUN_DISK_GIB") != "20" or env.get("MW_BUILD_DISK_HEADROOM_PERCENT") != "15":
         problems.append(f"the stage network / disk guard defaults: {env.get('MW_BUILD_STAGE_NETWORK')!r} {env.get('MW_BUILD_RUN_DISK_GIB')!r} {env.get('MW_BUILD_DISK_HEADROOM_PERCENT')!r}")
+    # the runner stops a stage before the kubelet evicts the pod only while it knows the limit the kubelet holds (Deploy#671)
+    limit = vols.get("work", {}).get("emptyDir", {}).get("sizeLimit")
+    if not limit or env.get("MW_BUILD_WORK_LIMIT") != limit: problems.append(f"the work limit: the volume has {limit!r}, the runner is told {env.get('MW_BUILD_WORK_LIMIT')!r}")
 so = [d for d in docs if d["kind"] == "ScaledObject"]
 if len(so) != 1 or "channel=mac" not in str(so[0]): problems.append("the ScaledObject does not scale on channel=mac")
 pvc = by.get(("PersistentVolumeClaim", "build-cache-mac"))

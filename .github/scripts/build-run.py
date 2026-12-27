@@ -176,6 +176,8 @@ Environment (rendered by the chart from `buildHosts.*`):
                                EXIT trap (the diagnostics hand-back) before its tree is killed             default 60
   MW_BUILD_CACHE               the shared cache volume                    default /cache
   MW_BUILD_WORK                the per-run work root                       default /work
+  MW_BUILD_WORK_LIMIT          the work volume's size limit (a Kubernetes size, `52Gi`): a stage running when the volume
+                               passes 95 % of it is stopped and ends red, naming the volume     default none (not measured)
   MW_BUILD_READY_FILE          written once the host is staged (readiness) default /tmp/build-host-ready
   MW_BUILD_READY_PORT          `--host` serves GET /ready on this port: 200 once staged (the marker's moment), else 503;
                                any other path 404. Unset = no endpoint (the marker file alone); outside [1024, 65535] = refused
@@ -994,6 +996,71 @@ def disk_percent(text: Optional[str], default: float) -> float:
 def _disk_free(path: str) -> "tuple[int, int]":
     st = os.statvfs(path)
     return st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
+
+
+# THE WORK VOLUME'S OWN LIMIT (MeshWeaver.Deploy#671). The kubelet evicts a pod whose emptyDir passes its sizeLimit without a
+# signal the runner could turn into a verdict, so the run lapsed silently and was handed out again to meet the same limit.
+# The chart therefore names the limit to the runner too (buildHosts.workSizeLimit, the one value behind both), and a stage
+# running when the volume passes WORK_FULL_PERCENT of it is stopped and ends red, naming the volume.
+WORK_LIMIT_ENV = "MW_BUILD_WORK_LIMIT"
+WORK_FULL_PERCENT = 95.0
+WORK_CHECK_SECONDS = 60.0            # one walk of the volume a minute, shared by the stages side by side
+_QUANTITY = re.compile(r"(\d+(?:\.\d+)?)([KMGT]i?|k)?")
+_QUANTITY_UNIT = {"": 1, "k": 10 ** 3, "K": 10 ** 3, "M": 10 ** 6, "G": 10 ** 9, "T": 10 ** 12,
+                  "Ki": 1 << 10, "Mi": 1 << 20, "Gi": 1 << 30, "Ti": 1 << 40}
+
+
+def quantity_bytes(text: Optional[str]) -> int:
+    """A Kubernetes size (`52Gi`, `60G`, `1024`) as bytes; anything else 0 — no limit. Pure."""
+    m = _QUANTITY.fullmatch((text or "").strip())
+    return int(float(m.group(1)) * _QUANTITY_UNIT[m.group(2) or ""]) if m else 0
+
+
+def _volume_bytes(path: str) -> Optional[int]:
+    """What a volume holds on disk, as the kubelet counts it (allocated blocks, other mounts left out). A file that went
+    away during the walk is no error; None when nothing could be read — never 0."""
+    try:
+        p = subprocess.run(["du", "-skx", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=600)
+        kib = int(p.stdout.split()[0])
+        return kib << 10 if kib or p.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
+class WorkVolume:
+    """The work volume against its declared limit. Stages side by side share one walk; a stage never takes a reading that
+    began before it did, so what an earlier run left and this run's preparation removed is not held against it."""
+
+    def __init__(self, path: str, limit: int, measure: Callable[[str], Optional[int]] = _volume_bytes,
+                 interval: float = WORK_CHECK_SECONDS, clock: Callable[[], float] = time.monotonic):
+        self.path, self.limit, self.measure, self.interval, self.clock = path, limit, measure, interval, clock
+        self.lock = threading.Lock()
+        self.read_at = float("-inf")
+        self.used: Optional[int] = None
+
+    def full(self, since: float) -> Optional[str]:
+        """Why a stage started at `since` (this object's clock) must stop now, or None."""
+        if self.limit <= 0:
+            return None
+        with self.lock:
+            now = self.clock()
+            if self.read_at < since or now - self.read_at >= self.interval:
+                self.read_at, self.used = now, self.measure(self.path)
+            used = self.used
+        if used is None or used < self.limit * WORK_FULL_PERCENT / 100.0:
+            return None
+        gib = 1 << 30
+        return (f"the work volume ({self.path}) holds {used / gib:.1f} GiB of its limit of {self.limit / gib:g} GiB — stopped at "
+                f"{WORK_FULL_PERCENT:g} %, before the kubelet evicts the pod (the chart's buildHosts.workSizeLimit)")
+
+    def watch(self, since: float, stop: threading.Event, found: "list[str]") -> None:
+        """Reads until `stop` or until the volume is full; the reason goes into `found`."""
+        while not stop.is_set():
+            why = self.full(since)
+            if why:
+                found.append(why)
+                return
+            stop.wait(self.interval)
 
 
 SLICE_CACHE_MAX_ENV = "MW_BUILD_SLICE_CACHE_MAX_GIB"
@@ -5857,6 +5924,7 @@ class Host:
         self.disk_headroom = disk_percent(env.get(DISK_HEADROOM_ENV), DISK_HEADROOM_DEFAULT_PERCENT)
         self.disk_stat: Callable[[str], "tuple[int, int]"] = _disk_free
         self.disk_said: Optional[str] = None
+        self.work_volume = WorkVolume(self.work, quantity_bytes(env.get(WORK_LIMIT_ENV)))
         # THE CACHE BUDGET (MW_BUILD_CACHE_MAX_GIB and the per-area shares): the last measurement, when it was taken, and
         # what no share covers (walked at most every CACHE_OTHER_INTERVAL)
         self.cache_budget = cache_budget(env)
@@ -7840,6 +7908,23 @@ class Host:
         deadline = started + st["timeoutMinutes"] * 60
         timed_out = False
         asked = 0                                   # processes inside the sandbox a timeout asked to stop (_kill)
+        work_full = ""                              # why the work volume stopped this stage
+        found: list[str] = []
+        ended = threading.Event()
+        if self.work_volume.limit > 0:
+            # a thread of its own: a walk of the volume takes seconds, and the stage's events must keep flowing
+            threading.Thread(target=self.work_volume.watch, args=(self.work_volume.clock(), ended, found), daemon=True).start()
+
+        def stop_when_due() -> None:
+            nonlocal timed_out, asked, work_full
+            if timed_out or work_full:
+                return
+            if found and proc.poll() is None:
+                work_full = found[0]
+                _kill(proc)                         # no grace: what the stage writes on its way out fills the volume further
+            elif self.clock() > deadline:
+                timed_out = True
+                asked = _kill(proc, self.stop_grace)
 
         try:
             while True:
@@ -7847,17 +7932,13 @@ class Host:
                 try:
                     ln = lines.get(timeout=1.0)
                 except queue.Empty:
-                    if self.clock() > deadline and not timed_out:
-                        timed_out = True
-                        asked = _kill(proc, self.stop_grace)
+                    stop_when_due()
                     sink.add([])
                     continue
                 if ln is None:
                     break
                 sink.add(parser.feed(ln))
-                if self.clock() > deadline and not timed_out:
-                    timed_out = True
-                    asked = _kill(proc, self.stop_grace)
+                stop_when_due()
             # EOF is NOT exit: a stage can close its stdout and keep running. The deadline holds
             # until the process tree is gone, and the events keep flowing meanwhile.
             while True:
@@ -7867,9 +7948,7 @@ class Host:
                 except subprocess.TimeoutExpired:
                     abandoned()
                     sink.add([])
-                    if self.clock() > deadline and not timed_out:
-                        timed_out = True
-                        asked = _kill(proc, self.stop_grace)
+                    stop_when_due()
         except Lost:
             _kill(proc)
             raise
@@ -7880,20 +7959,22 @@ class Host:
                        "summary": f"the host failed while running the stage ({type(e).__name__}: {str(e)[:200]})"}])
             self.deliver(sink)
             return False
+        finally:
+            ended.set()
         events = parser.finish()
         # 🚨 A COUNTED failed test reds the stage whatever the exit code (MeshWeaver.Deploy#658; "timeouts ARE test
         # failures"): a runner that swallows a failure, or a script that ends `|| true`, must never turn it green.
         failed_tests = parser.tests["failed"]
-        ok = rc == 0 and not timed_out and failed_tests == 0
+        ok = rc == 0 and not timed_out and not work_full and failed_tests == 0
         if not ok and parser.errors == 0 and parser.tests["failed"] == 0:
             # nothing structured explains the failure — the tail is the evidence
             events += [{"kind": "line", "text": "│ " + t} for t in parser.tail if t.strip()]
-        note = ""
+        note = work_full
         if timed_out:
             note = (f"timed out after {st['timeoutMinutes']:g} min — {asked} process(es) inside the sandbox asked to stop "
                     f"(SIGTERM) and given up to {self.stop_grace:g} s to hand back diagnostics" if asked
                     else f"timed out after {st['timeoutMinutes']:g} min — killed (nothing inside the sandbox was asked to stop first)")
-        if rc == 0 and not timed_out and failed_tests:
+        if rc == 0 and not timed_out and not work_full and failed_tests:
             note = f"{failed_tests} test(s) failed although the stage exited 0 — a counted failure is red"
         # An abandoned run hands nothing over and posts no verdict: the hand-over itself stops at its next step too.
         abandoned()
@@ -8847,6 +8928,22 @@ def self_test() -> int:
     hu_.disk_stat = lambda p_: (100 * G_, 30 * G_)
     check("disk/unset: the chart's defaults hold (20 GiB, 15 %) — a host on an older chart copy is guarded too",
           hu_.disk_refusal() is not None and hu_.run_disk == 20 * G_ and hu_.disk_headroom == 15.0)
+    check("work-limit/a Kubernetes quantity is read as bytes; anything else is no limit",
+          quantity_bytes("52Gi") == 52 * G_ and quantity_bytes("60G") == 60 * 10 ** 9 and quantity_bytes("1.5Ti") == 1536 * G_
+          and quantity_bytes("1024") == 1024 and all(quantity_bytes(t) == 0 for t in (None, "", "x", "-1Gi", "Gi", "nan", "5 GiB")))
+    walks = []
+    wv_ = WorkVolume("/w", 100, lambda p: walks.append(p) or 96, 60.0, clock=lambda: now_[0])
+    now_ = [100.0]
+    first, second = wv_.full(90.0), wv_.full(95.0)
+    check("work-limit/stages side by side share one walk", first and first == second and len(walks) == 1, (first, second, walks))
+    now_[0] = 101.0
+    check("work-limit/a stage never takes a reading older than itself", wv_.full(100.5) and len(walks) == 2, walks)
+    with tempfile.TemporaryDirectory() as wd_:
+        with open(os.path.join(wd_, "f"), "wb") as fh:
+            fh.write(b"x" * (2 << 20))
+        got_ = _volume_bytes(wd_)
+        check("work-limit/the real walk counts what is on disk", got_ is not None and got_ >= 2 << 20, got_)
+    check("work-limit/the real walk of a missing path is unknown, not zero", _volume_bytes("/nonexistent-671") is None)
     check("disk/values: whole and fractional GiB, 0 allowed, junk and out-of-range → the default",
           disk_gib("2.5", 0) == int(2.5 * G_) and disk_gib("0", 7) == 0 and disk_gib("x", 7) == 7 * G_ and disk_gib("-1", 7) == 7 * G_
           and disk_gib("nan", 7) == 7 * G_ and disk_percent("95", 15) == 15 and disk_percent("10", 15) == 10)
@@ -12218,6 +12315,29 @@ def self_test() -> int:
         check("run/EOF is not exit: a silent stage past its timeout is killed and red",
               fin and fin[0]["state"] == "failed" and "timed out" in fin[0]["summary"] and time.monotonic() - t0 < 20,
               (fin, time.monotonic() - t0))
+
+        # ── a stage that fills the work volume ends red and NAMED, before the kubelet evicts the pod (MeshWeaver.Deploy#671)
+        def work_run(command: str, used: Callable[[str], Optional[int]], **over) -> "tuple[list, float]":
+            posted.clear()
+            h_ = host(api_ev(), env=dict(env_s, **{WORK_LIMIT_ENV: "10Gi", **over}), checkout=checkout_with({"stages": [
+                {"name": "fills", "kind": "test", "command": command, "timeoutMinutes": 1}]}))
+            h_.work_volume.measure, h_.work_volume.interval = used, 0.1
+            t_ = time.monotonic()
+            h_.run(claim)
+            return [e for _, evs in posted for e in evs if e["kind"] == "stage-finished"], time.monotonic() - t_
+        fin, took = work_run("sleep 30", lambda p: int(9.6 * (1 << 30)))
+        check("work-limit/a stage past 95 % of the work volume's limit is stopped, red, naming the volume and the limit",
+              fin and fin[0]["state"] == "failed" and "work volume" in fin[0]["summary"] and "10 GiB" in fin[0]["summary"]
+              and "9.6 GiB" in fin[0]["summary"] and "timed out" not in fin[0]["summary"] and took < 20, (fin, took))
+        fin, took = work_run("exec >/dev/null 2>&1; sleep 30", lambda p: 10 << 30)
+        check("work-limit/a stage that closed its output is stopped too",
+              fin and fin[0]["state"] == "failed" and "work volume" in fin[0]["summary"] and took < 20, (fin, took))
+        fin, _ = work_run("sleep 1", lambda p: 9 << 30)
+        check("work-limit/below 95 % the stage is left alone", fin and fin[0]["state"] == "succeeded", fin)
+        fin, _ = work_run("sleep 1", lambda p: None)
+        check("work-limit/an unreadable volume is never read as full", fin and fin[0]["state"] == "succeeded", fin)
+        fin, _ = work_run("sleep 1", lambda p: 99 << 30, **{WORK_LIMIT_ENV: ""})
+        check("work-limit/without a declared limit nothing is measured", fin and fin[0]["state"] == "succeeded", fin)
 
         # ── a TIMED-OUT stage still hands back its diagnostics (MeshWeaver.Deploy#648). The stand-in is shaped like bwrap:
         #    the stage runs in a session of its OWN (--new-session), and the leader dying takes everything inside down with
