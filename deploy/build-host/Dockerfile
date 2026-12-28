@@ -146,7 +146,11 @@ RUN bash /opt/build-host/apt-mirrors.sh --self-test \
 # runner, which ships it. Without it a host's shard 7 was RED on 11 tests (`step.sh: jq: command not
 # found`) that pass on Actions — on every run, serial or fanned out. The version print below makes an
 # image without it fail its BUILD rather than a test.
-RUN apt-get update \
+# `rank` before each `apt-get update`: a first mirror that answers at a trickle is never left by apt
+# (MeshWeaver.Deploy#805: three builds cut off at the 30-minute cap), so it is measured from the
+# machine that builds and gives way to the fastest one. In the SAME RUN, so no layer reuses a reading.
+RUN bash /opt/build-host/apt-mirrors.sh rank \
+ && apt-get update \
  && apt-get install -y --no-install-recommends bash python3 git jq bubblewrap ca-certificates postgresql-common \
  && /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y \
  && apt-get install -y --no-install-recommends "postgresql-${PG_MAJOR}" "postgresql-${PG_MAJOR}-pgvector" \
@@ -167,6 +171,7 @@ RUN apt-get update \
 COPY --from=sources /out/browser/ /opt/build-host/browser/
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN set -eu; \
+    bash /opt/build-host/apt-mirrors.sh rank; \
     apt-get update; \
     apt-get install -y --no-install-recommends curl ca-certificates gnupg; \
     curl -fsSL https://deb.nodesource.com/setup_20.x | bash -; \
