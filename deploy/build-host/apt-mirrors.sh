@@ -24,8 +24,19 @@
 # mirror REFUSING, `apt-get update` is served by the next in ~10-20 s; with it BLACKHOLED (connects
 # never answer) in ~50 s. Both only with the retry-delay drop-in below — without it apt 2.8 hangs.
 #
+# SLOW IS NOT DOWN (MeshWeaver.Deploy#805). apt leaves a mirror only when it FAILS; one that keeps
+# answering at a trickle is never left, and apt has no low-speed limit to say otherwise. Three builds in
+# two days ran into the 30-minute cap that way: the first mirror served ONE machine at 0.1-0.3 MB/s
+# (~260 MB to fetch) while the other architecture's machine got 10-50 MB/s from the same host name in the
+# same minutes, and the slow machine itself fetched from other hosts at ~50 MB/s. So `rank`, run right
+# before each `apt-get update`, MEASURES the first mirror from the machine that builds: at or above the
+# floor nothing changes; below it every mirror is measured and the lists are re-ordered fastest first.
+# It only orders mirrors `mirror_list` already names and never fails a build — when nothing can be
+# measured the order stays and apt gives the verdict. It cannot see a mirror that slows down later.
+#
 # Usage:  apt-mirrors.sh apply [ROOT]    rewrite ROOT/etc/apt (default /), then `check`
 #         apt-mirrors.sh check [ROOT]    exit 1 naming every Ubuntu source that has one host
+#         apt-mirrors.sh rank [ROOT]     (network) a first mirror below the floor gives way to the fastest
 #         apt-mirrors.sh prove-fallback  (root, network) the first mirror refused, apt still updates
 #         apt-mirrors.sh --self-test
 set -euo pipefail
@@ -150,6 +161,50 @@ check() {
   echo "apt-mirrors: every Ubuntu source in $n source file(s) is a mirror list of at least two mirrors"
 }
 
+# At the floor the image's ~260 MB of packages take about four minutes.
+RANK_FLOOR=1000000   # bytes per second
+RANK_SECONDS=8       # the most one mirror's measurement may take
+RANK_BYTES=4194303   # the last byte asked for (4 MiB: enough to tell a trickle from a mirror)
+
+# Bytes per second from one URL; 0 when it does not answer. curl's 28 is the time limit: the rate of
+# what did arrive is exactly the reading wanted from a slow mirror.
+probe_speed() {
+  local out rc=0
+  out="$(curl -fsS -r "0-$RANK_BYTES" --max-time "$RANK_SECONDS" -o /dev/null -w '%{speed_download}' "$1" 2>/dev/null)" || rc=$?
+  out="${out%%.*}"
+  if { [ "$rc" -eq 0 ] || [ "$rc" -eq 28 ]; } && [[ "$out" =~ ^[0-9]+$ ]]; then echo "$out"; else echo 0; fi
+}
+
+rank() {
+  local root="${1:-}" list url speed path first n=0 measured
+  local -A seen=()
+  # A real package index of this image's release and architecture, large enough to measure.
+  path="dists/$(. "$root/etc/os-release" && echo "$VERSION_CODENAME")/universe/binary-$(dpkg --print-architecture)/Packages.gz"
+  for list in "$root"/etc/apt/mirrors/*.list; do
+    [ -f "$list" ] || continue
+    n=$((n + 1))
+    measured=""
+    first=1
+    while IFS= read -r url; do
+      if [ -z "${seen[$url]+x}" ]; then
+        seen[$url]="$(probe_speed "$url$path")"
+        echo "apt-mirrors: $url answers at $((${seen[$url]} / 1000)) kB/s"
+      fi
+      speed="${seen[$url]}"
+      if [ "$first" -eq 1 ] && [ "$speed" -ge "$RANK_FLOOR" ]; then measured=""; break; fi
+      first=0
+      measured+="$speed"$'\t'"$url"$'\n'
+    done < <({ grep -Ev '^[[:space:]]*(#|$)' "$list" || true; } | sort -t $'\t' -k 2.10n | cut -f1)
+    if [ -z "$measured" ]; then echo "apt-mirrors: $(basename "$list") keeps its order"; continue; fi
+    # Fastest first; equal readings (all 0 = nothing answered) keep the order they had.
+    printf '%s' "$measured" | sort -s -t $'\t' -k 1,1nr | awk -F '\t' '{ printf "%s\tpriority:%d\n", $2, NR }' > "$list.new"
+    cat "$list.new" > "$list"
+    rm -f "$list.new"
+    echo "apt-mirrors: $(basename "$list"): the first mirror is below $((RANK_FLOOR / 1000)) kB/s (MeshWeaver.Deploy#805) — now asked first: $(head -n 1 "$list" | cut -f1)"
+  done
+  [ "$n" -gt 0 ] || { echo "apt-mirrors: no mirror list under ${root:-}/etc/apt/mirrors — run apply first" >&2; return 1; }
+}
+
 # The fallback, against the REAL mirrors, on the image being built (root, network): a copy of this
 # image's Ubuntu sources whose FIRST mirror refuses every connection must still update, served by the
 # next one, within a deadline. Without the drop-in above this hangs (the deadline turns it red).
@@ -266,6 +321,39 @@ self_test() {
   fixture "$t/other" amd64; apply "$t/other" > /dev/null
   printf 'deb [signed-by=/x.gpg] https://apt.postgresql.org/pub/repos/apt noble-pgdg main\n' > "$t/other/etc/apt/sources.list.d/pgdg.list"
   expect 0 "a non-Ubuntu source does not fail check" check "$t/other"
+  # `rank`: the readings are canned, the lists are real. A first mirror that answers at a trickle is what
+  # #805 sat out the job's cap on; a healthy one, and mirrors nobody could measure, must change nothing.
+  dpkg() { echo amd64; }
+  probe_speed() { case "$1" in http://azure.*) echo "$SPEED_AZURE" ;; http://mirrors.edge.*) echo "$SPEED_EDGE" ;; *) echo "$SPEED_CANONICAL" ;; esac; }
+  local SPEED_AZURE SPEED_CANONICAL SPEED_EDGE
+  ranked() { cut -f1 "$t/$1/etc/apt/mirrors/ubuntu-$2.list" | sed 's#^http://\([^.]*\)\..*#\1#' | tr '\n' ' '; }
+  rank_case() { # rank_case <dir> <azure> <canonical> <edge>
+    fixture "$t/$1" amd64; printf 'VERSION_CODENAME=resolute\n' > "$t/$1/etc/os-release"; apply "$t/$1" > /dev/null
+    SPEED_AZURE="$2"; SPEED_CANONICAL="$3"; SPEED_EDGE="$4"
+  }
+  rank_case slow 102000 5000000 9000000
+  expect 0 "rank: a first mirror at a trickle is measured and re-ordered" rank "$t/slow"
+  expect 0 "  ... fastest first, the slow one last (archive)" test "$(ranked slow archive)" = "mirrors archive azure "
+  expect 0 "  ... fastest first, the slow one last (security)" test "$(ranked slow security)" = "mirrors security azure "
+  expect 0 "  ... priorities follow the new order" test "$(cut -f2 "$t/slow/etc/apt/mirrors/ubuntu-archive.list" | tr '\n' ' ')" = "priority:1 priority:2 priority:3 "
+  expect 0 "  ... and check still passes" check "$t/slow"
+  rank_case healthy 1000000 5000000 9000000
+  expect 0 "rank: a first mirror at the floor passes" rank "$t/healthy"
+  expect 0 "  ... and keeps its place although another is faster" test "$(ranked healthy archive)" = "azure archive mirrors "
+  rank_case all-slow 300000 200000 100000
+  expect 0 "rank: every mirror slow is no failure" rank "$t/all-slow"
+  expect 0 "  ... the least slow stays first" test "$(ranked all-slow archive)" = "azure archive mirrors "
+  rank_case dead 0 0 0
+  expect 0 "rank: nothing measurable is no failure" rank "$t/dead"
+  expect 0 "  ... and changes no order" test "$(ranked dead archive)" = "azure archive mirrors "
+  # The list's order is its priorities, not its lines; a URL with a port is read like any other.
+  rank_case order 5000000 102000 102000
+  printf 'http://archive.ubuntu.com:80/ubuntu/\tpriority:2\nhttp://azure.archive.ubuntu.com/ubuntu/\tpriority:1\n' > "$t/order/etc/apt/mirrors/ubuntu-archive.list"
+  cp "$t/order/etc/apt/mirrors/ubuntu-archive.list" "$t/before"
+  expect 0 "rank: the priority-1 mirror is the one measured first, wherever its line is" rank "$t/order"
+  expect 0 "  ... so a healthy one leaves the list as it is" cmp "$t/before" "$t/order/etc/apt/mirrors/ubuntu-archive.list"
+  expect 1 "rank: a tree without mirror lists is refused" rank "$t/amd64-raw"
+  unset -f dpkg
   # Nothing to read is not a pass.
   mkdir -p "$t/empty/etc/apt"
   expect 1 "a tree with no apt source file is refused (nothing was checked)" check "$t/empty"
@@ -276,7 +364,8 @@ self_test() {
 case "${1:-}" in
   apply) apply "${2:-}" ;;
   check) check "${2:-}" ;;
+  rank) rank "${2:-}" ;;
   prove-fallback) prove_fallback ;;
   --self-test) self_test ;;
-  *) echo "usage: $0 apply [ROOT] | check [ROOT] | prove-fallback | --self-test" >&2; exit 2 ;;
+  *) echo "usage: $0 apply [ROOT] | check [ROOT] | rank [ROOT] | prove-fallback | --self-test" >&2; exit 2 ;;
 esac
