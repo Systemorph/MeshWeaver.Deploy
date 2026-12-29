@@ -1,0 +1,18 @@
+enabled: false
+
+# The second controller's class, e.g. traefik (deploy/traefik).
+className: ""                # required
+host: ""                     # required, e.g. registry.example.com
+# The Secret the host is served with. The one the first controller serves is fine while testing.
+tlsSecret: ""                # required
+# Only once DNS names the second controller ALONE: a new certificate, its challenge answered by className, issued into a
+# NEW Secret while tlsSecret keeps serving. When it is Ready, set tlsSecret to that name and keep this.
+certificate: {}              # e.g. { secretName: registry-second-tls, clusterIssuer: letsencrypt-prod }
+
+# As the first controller's Ingress has them. Services in this release's namespace; the longest path wins.
+routes: []                   # required
+#  - { path: /auth, service: registry-auth, port: 5001 }
+#  - { path: /, service: registry, port: 5000 }
+
+# How long the BACKEND may be silent. How long a client may take to send is the controller's own setting (README).
+timeoutSeconds: 3600

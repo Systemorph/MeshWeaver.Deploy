@@ -1,0 +1,8 @@
+apiVersion: v2
+name: second-route
+description: >-
+  One host's plain routes (path to Service) for a second ingress controller, so the host can be tested there and moved by
+  DNS alone. The release that owns the host is not touched. Renders NOTHING unless `enabled: true`.
+  See deploy/second-route/README.md.
+type: application
+version: 0.1.0

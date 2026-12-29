@@ -51,7 +51,8 @@ helm upgrade --install second "$here/../../second-entry/helm" -n app --set enabl
   --set "hosts[0].host=$r,hosts[0].tlsSecret=routes,hosts[0].cookieName=PORTAL_AFFINITY" --set grpcPath=/grpcbin.GRPCBin/DummyBidirectionalStreamStream >/dev/null
 rq() { curl -sk --max-time 60 --resolve "$r:18443:127.0.0.1" "$@"; }
 name() { sed -n 's/^Hostname: //p'; }
-for _ in $(seq 1 30); do [ -n "$(rq "https://$r:18443/mcp" | name)" ] && break; sleep 1; done
+# Three Ingresses: Traefik may load one before another, so wait for the web route as well as MCP's.
+for _ in $(seq 1 30); do [ -n "$(rq "https://$r:18443/mcp" | name)" ] && [ -n "$(rq "https://$r:18443/" | name)" ] && break; sleep 1; done
 [ "$(for _ in $(seq 1 20); do rq "https://$r:18443/" | name; done | sort -u | wc -l | tr -d ' ')" -gt 1 ] && ok "second entry: the web route spreads without a cookie" || bad "second entry: the web route did not spread"
 rq -D - -o /dev/null "https://$r:18443/" | grep -i '^set-cookie: PORTAL_AFFINITY=' >"$tmp/ck" || true
 grep -qi '; *Secure' "$tmp/ck" && grep -qi '; *HttpOnly' "$tmp/ck" && ok "its session cookie is Secure and HttpOnly" || bad "session cookie: $(sed 's/=[^;]*;/=*;/' "$tmp/ck")"
@@ -65,6 +66,19 @@ for p in / /mcp; do a=$(up "$tmp/under" $p); [ "$a" = 200 ] && ok "$p takes a 99
 for i in 1 2 3 4 5 6; do up "$tmp/under" / >"$tmp/up$i" & ups[i]=$!; done; for i in 1 2 3 4 5 6; do wait "${ups[i]}" || true; done
 got=$(for i in 1 2 3 4 5 6; do cat "$tmp/up$i"; echo; done | sort -u | xargs); restarts=$(kubectl -n edge get pods -l app.kubernetes.io/name=traefik -o jsonpath='{.items[*].status.containerStatuses[*].restartCount}')
 [ "$got" = 200 ] && [ "$(tr -d ' 0' <<<"$restarts")" = "" ] && ok "six 99 MB uploads at once, no controller restart" || bad "parallel uploads: answers $got, controller restarts $restarts"
+
+# --- deploy/second-route: one host, two Services by path, bodies of any size.
+g=registry.example.com
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$tmp/gk" -out "$tmp/gc" -subj "/CN=$g" -addext "subjectAltName=DNS:$g" 2>/dev/null
+kubectl -n app create secret tls registry --cert="$tmp/gc" --key="$tmp/gk"
+helm upgrade --install plain "$here/../../second-route/helm" -n app --set enabled=true --set className=traefik --set host=$g --set tlsSecret=registry \
+  --set 'routes[0].path=/auth,routes[0].service=acme-solver,routes[0].port=8089,routes[1].path=/,routes[1].service=who,routes[1].port=8080' >/dev/null
+gq() { curl -sk --max-time 60 --resolve "$g:18443:127.0.0.1" "$@"; }
+for _ in $(seq 1 30); do [ -n "$(gq "https://$g:18443/v2/" | name)" ] && break; sleep 1; done
+got=$(gq "https://$g:18443/auth?service=x" | name); [ "$got" = acme-solver ] && ok "second route: /auth reaches its own Service" || bad "second route: /auth was answered by '$got'"
+got=$(gq "https://$g:18443/v2/" | name); [ -n "$got" ] && [ "$got" != acme-solver ] && ok "second route: / reaches the other Service" || bad "second route: /v2/ was answered by '$got'"
+# Sent in chunks with no length, as an image client sends a layer.
+got=$(head -c 300000000 /dev/zero | gq -T - -o /dev/null -w '%{http_code}' "https://$g:18443/v2/"); [ "$got" = 200 ] && ok "second route: a 300 MB chunked upload" || bad "second route: 300 MB answered $got"
 
 # Native gRPC on the same host: a two-way stream still answers after 75 s of silence.
 python3 - "$r" "$tmp/rc" <<'PY' >"$tmp/grpc" 2>&1 & grpc=$!
