@@ -265,6 +265,7 @@ existing_all() {
   rm -rf "$EX"; mkdir -p "$EX"
   stub "$EX" colima "colima version 0.10.3"; stub "$EX" limactl "limactl version 2.2.0"; stub "$EX" kubectl "Client Version: v1.37.0"
   stub "$EX" helm "v4.2.4+g"; stub "$EX" mkcert "v1.4.4"; stub "$EX" ollama "ollama version is 0.33.2"; stub "$EX" socket_vmnet ""
+  stub "$EX" openssl@3 "OpenSSL 3.6.4 1 Dec 2026"
 }
 POST="$MACOS/scripts/postinstall"
 runpost() { OUT="$(env MEMEX_PKG_PREFIX="$P" MEMEX_PKG_PROBE_PATH="$EX:$TSYS" PATH="/usr/bin:/bin" "$POST" 2>&1)"; RC=$?; }

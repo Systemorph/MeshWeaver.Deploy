@@ -3,7 +3,7 @@
 #                         --tier <plan> --description <text> --mint-secret <vault object>
 #                         [--expires-days <n>] [--max-usages <n>]
 # hosting-registry-coupon --registry-url <https://registry> --vault <vault> --tier <plan> --description <text>
-#                         --mint-secret <vault object> --seal-to <base64 SPKI of an RSA-3072+ key> --item <x>
+#                         --mint-secret <vault object> --seal-to <RSA-3072+ SPKI>.<ML-KEM-768 SPKI> --item <x>
 #                         [--expires-days <n>] [--max-usages <n>]
 #
 # SEAL MODE (--seal-to/--item, no --object; Hosting/MacStudioFleet §2b, enrolment v2): the coupon is

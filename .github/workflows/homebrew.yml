@@ -86,6 +86,14 @@ jobs:
       # This runner is bash 5 and has no colima/kubectl/helm, so what it CAN prove is asserted by
       # running the CLI against stub tools and by static assertions for the two traps a Linux runner
       # can never reach by execution — the heredoc backtick and macOS bash 3.2's empty-array abort.
+      # The runner's own OpenSSL (3.0) has no ML-KEM, which `fleet join` seals with; the suite fails without one.
+      - name: An OpenSSL with ML-KEM (the formula's openssl@3)
+        run: |
+          set -euo pipefail
+          prefix=/home/linuxbrew/.linuxbrew
+          HOMEBREW_NO_AUTO_UPDATE=1 "$prefix/bin/brew" install --quiet openssl@3
+          "$prefix/opt/openssl@3/bin/openssl" genpkey -algorithm ML-KEM-768 -out /dev/null
+          echo "HOMEBREW_PREFIX=$prefix" >> "$GITHUB_ENV"
       - name: Behaviour tests (memex-local)
         run: deploy/homebrew/test/run-tests.sh
       # The in-VM network shaper (share/vm-netshape.sh) runs as root inside a Colima VM, which no runner has — but

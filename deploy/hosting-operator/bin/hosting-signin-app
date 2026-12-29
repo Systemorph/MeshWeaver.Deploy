@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # hosting-signin-app --name <id> --host <host> --vault <vault> --object <prefix>Authentication-Microsoft-ClientSecret
 #                    [--client-id <Entra app id>] [--years 1]
-# hosting-signin-app --per-machine <id> --domain <domain> --seal-to <base64 SPKI> --item <x> [--years 1]
+# hosting-signin-app --per-machine <id> --domain <domain> --seal-to <RSA SPKI>.<ML-KEM-768 SPKI> --item <x> [--years 1]
 #
 # The SIGN-IN (Entra) app's client secret, in the vault, for the app the record names
 # (MeshWeaver.Plugins#1719). Runbook step 1 registered the multi-tenant app, minted a secret and

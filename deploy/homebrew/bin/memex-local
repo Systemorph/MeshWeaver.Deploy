@@ -2047,10 +2047,10 @@ YAML
 # ---------------------------------------------------------------------------
 # §19 — FLEET JOIN: one command, the control instance does the rest (MeshWeaver.Plugins Hosting/MacStudioFleet §2b)
 # ---------------------------------------------------------------------------
-# `fleet join --control <url> --id <id>`: preflight; a throw-away RSA-3072 key; the link to the control
+# `fleet join --control <url> --id <id>`: preflight; two throw-away keys (RSA-3072 and ML-KEM-768); the link to the control
 # instance's approval page (Hosting/Heartbeats/Enrol/<request>) with the key's fingerprint to compare;
-# the enrolment code a global admin's Approve shows, opened with the key (RSA-OAEP-SHA256 — macOS's own
-# LibreSSL does it); the fleet layer with the two keys; back-lease, Ollama, and `update`. No secret value
+# the enrolment code a global admin's Approve shows, opened with both keys (fleet_unseal; needs an OpenSSL
+# with ML-KEM, which macOS's own LibreSSL is not); the fleet layer with the two keys; back-lease, Ollama, and `update`. No secret value
 # is ever printed: the CLI prints FINGERPRINTS (sha256:<12 hex>, the control instance's own format).
 # No fleet.yaml (not joined) is an EMPTY value, never awk's exit 2 — which under set -e ended `fleet doctor` on a Mac
 # that had not joined before it printed a word (found 2026-11-12 with the bootstrap 1.7.0 readings).
@@ -2067,9 +2067,49 @@ fleet_machine_id() {
   fleet_fact "${id:-unknown}"
 }
 
-# The key fingerprint as the control instance shows it: first 32 hex digits of SHA-256 over the DER key, in fours.
+# An OpenSSL with ML-KEM-768 (3.5 or later), into FLEET_OPENSSL: the one on the PATH, else Homebrew's. macOS's own
+# LibreSSL has none. Dies naming the fix — a join is never sealed to an RSA key alone.
+FLEET_OPENSSL=""
+fleet_pq_openssl() {
+  [ -z "$FLEET_OPENSSL" ] || return 0
+  local o prefix="${HOMEBREW_PREFIX:-/opt/homebrew}"
+  for o in "$(command -v openssl 2>/dev/null)" "$prefix/bin/openssl" "$prefix"/opt/openssl@*/bin/openssl /usr/local/opt/openssl@*/bin/openssl; do
+    [ -x "$o" ] || continue
+    if "$o" genpkey -algorithm ML-KEM-768 -out /dev/null >/dev/null 2>&1; then FLEET_OPENSSL="$o"; return 0; fi
+  done
+  die "fleet join needs an OpenSSL with post-quantum keys (ML-KEM-768, OpenSSL 3.5 or later) — brew install openssl@3, then run the join again. Nothing was sent."
+}
+
+# The join's two public keys as the one text control and the operator read: <RSA>.<ML-KEM-768>, base64 DER each.
+fleet_public_keys() {
+  local rsa kem
+  rsa="$(openssl pkey -in "$1" -pubout -outform DER 2>/dev/null | base64 | tr -d '\n')"
+  kem="$("$FLEET_OPENSSL" pkey -in "$2" -pubout -outform DER 2>/dev/null | base64 | tr -d '\n')"
+  [ -n "$rsa" ] && [ -n "$kem" ] || return 1
+  printf '%s.%s' "$rsa" "$kem"
+}
+
+# Opens ONE sealed block ($1) with the join's RSA ($2) and ML-KEM ($3) keys into $4 (0600): the 1088-byte ML-KEM
+# ciphertext, then `openssl enc` output around the RSA-OAEP-SHA256 block, its passphrase the ML-KEM secret in hex
+# (MeshWeaver.Plugins Hosting/MachineEnrolment EnrolmentSeal). Every step reads and writes files in a private directory.
+fleet_unseal() {
+  local d rc=0
+  fleet_pq_openssl
+  d="$(mktemp -d "$FLEET_DIR/unseal.XXXXXX")" || return 1
+  ( umask 077
+    head -c 1088 "$1" > "$d/ct" && tail -c +1089 "$1" > "$d/outer" && [ -s "$d/outer" ] \
+      && "$FLEET_OPENSSL" pkeyutl -decap -inkey "$3" -in "$d/ct" -secret "$d/secret" \
+      && od -An -v -tx1 "$d/secret" | tr -d ' \n' > "$d/pass" && [ -s "$d/pass" ] \
+      && "$FLEET_OPENSSL" enc -d -aes-256-cbc -pbkdf2 -iter 10000 -md sha256 -pass "file:$d/pass" -in "$d/outer" -out "$d/inner" \
+      && "$FLEET_OPENSSL" pkeyutl -decrypt -inkey "$2" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 \
+           -pkeyopt rsa_mgf1_md:sha256 -in "$d/inner" -out "$4" ) >/dev/null 2>&1 || rc=1
+  rm -rf "$d"
+  return "$rc"
+}
+
+# The keys' fingerprint as the control instance shows it: first 32 hex digits of SHA-256 over both DER keys, in fours.
 fleet_key_fingerprint() {
-  openssl pkey -in "$1" -pubout -outform DER 2>/dev/null | shasum -a 256 | cut -c1-32 | sed -e 's/..../& /g' -e 's/ $//'
+  { openssl pkey -in "$1" -pubout -outform DER; "$FLEET_OPENSSL" pkey -in "$2" -pubout -outform DER; } 2>/dev/null | shasum -a 256 | cut -c1-32 | sed -e 's/..../& /g' -e 's/ $//'
 }
 
 # A value's fingerprint in the control instance's format (SecretFingerprint.Of): sha256:<first 12 hex>.
@@ -2085,16 +2125,14 @@ fleet_request() {
     "$id" "$host" "$user" "$machine" "$spki" | fleet_b64url
 }
 
-# Opens an enrolment code with the throw-away key into a 0600 JSON file. Fails closed, naming why.
+# Opens an enrolment code with the throw-away keys into a 0600 JSON file. Fails closed, naming why.
 fleet_open_code() {
-  local code="$1" key="$2" out="$3" ct
+  local code="$1" key="$2" kem="$3" out="$4" ct
   case "$code" in "$FLEET_CODE_PREFIX"*) ;; *) die "that is not an enrolment code (it starts with '$FLEET_CODE_PREFIX') — copy it from the control instance's page" ;; esac
   ct="$(mktemp "$FLEET_DIR/code.XXXXXX")"
   printf '%s' "${code#"$FLEET_CODE_PREFIX"}" | base64 -d > "$ct" 2>/dev/null || { rm -f "$ct"; die "the enrolment code is not base64 — copy all of it"; }
-  ( umask 077
-    openssl pkeyutl -decrypt -inkey "$key" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 \
-      -pkeyopt rsa_mgf1_md:sha256 -in "$ct" -out "$out" 2>/dev/null ) \
-    || { rm -f "$ct" "$out"; die "the enrolment code does not open with this Mac's key — it was issued for another join; approve THIS link again"; }
+  fleet_unseal "$ct" "$key" "$kem" "$out" \
+    || { rm -f "$ct" "$out"; die "the enrolment code does not open with this Mac's keys — it was issued for another join; approve THIS link again"; }
   rm -f "$ct"
 }
 
@@ -2132,7 +2170,7 @@ YAML
 
 # ── ENROLMENT v2 (MeshWeaver.Plugins Hosting/MachineEnrolment, the shared onboarding contract) ──────────────────────
 # The request names the OWNER and both participation answers; control's ONE Approve issues every item, each sealed to
-# this join's throw-away key; this Mac POLLS for the code (signed with that key) and continues by itself. The paste and
+# this join's two throw-away keys; this Mac POLLS for the code (signed with that key) and continues by itself. The paste and
 # --code-file stay as the fallback. Every item is opened into a 0600 file and handed to its target on stdin or by file
 # reference — a value is never an argument, never printed (fingerprints only), and the files are removed at the end.
 readonly FLEET_CODE2_PREFIX="mwenrol2."
@@ -2293,7 +2331,7 @@ fleet_request_v2() {
     "$ACC_TOK_ENABLED" "$(fleet_json_list "$ACC_TOK_FROM")" "$(fleet_json_list "$ACC_TOK_MODELS")" "$ACC_TOK_RES" "$(fleet_hw_json)" | fleet_b64url
 }
 
-# The poll's key name: the full lower-hex SHA-256 of the public key's DER.
+# The poll's key name: the full lower-hex SHA-256 of the RSA public key's DER (the key the poll is signed with).
 fleet_key_sha256() { openssl pkey -in "$1" -pubout -outform DER 2>/dev/null | shasum -a 256 | cut -c1-64; }
 
 # One signed poll (contract §3). Prints "<http status> <body>" on one line; never fails.
@@ -2343,9 +2381,9 @@ fleet_poll() {
   done
 }
 
-# Opens a v2 code into $3/<item> files (0600) and $3/facts.json. Fails closed naming why; prints fingerprints only.
+# Opens a v2 code into $4/<item> files (0600). Fails closed naming why; prints fingerprints only.
 fleet_open_code2() {
-  local code="$1" key="$2" dir="$3" json item ct
+  local code="$1" key="$2" kem="$3" dir="$4" json item ct
   mkdir -p "$dir"; chmod 700 "$dir"
   json="$dir/code.json"
   printf '%s' "${code#"$FLEET_CODE2_PREFIX"}" | tr -- '-_' '+/' | awk '{ n = length($0) % 4; if (n == 2) $0 = $0 "=="; else if (n == 3) $0 = $0 "="; print }' \
@@ -2355,10 +2393,8 @@ fleet_open_code2() {
     case "$item" in [a-z]) ;; *) continue ;; esac
     ct="$(mktemp "$dir/ct.XXXXXX")"
     fleet_json "$json" "s.$item" | base64 -d > "$ct" 2>/dev/null || { rm -f "$ct"; die "item '$item' of the code is not base64"; }
-    ( umask 077
-      openssl pkeyutl -decrypt -inkey "$key" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 \
-        -pkeyopt rsa_mgf1_md:sha256 -in "$ct" -out "$dir/$item" 2>/dev/null ) \
-      || { rm -f "$ct" "$dir/$item"; die "item '$item' does not open with this Mac's key — the code was issued for another join; approve THIS link again"; }
+    fleet_unseal "$ct" "$key" "$kem" "$dir/$item" \
+      || { rm -f "$ct" "$dir/$item"; die "item '$item' does not open with this Mac's keys — the code was issued for another join; approve THIS link again"; }
     rm -f "$ct"
     info "item $item opened ($(fleet_value_fingerprint "$(cat "$dir/$item")"))"
   done
@@ -3510,7 +3546,7 @@ cmd_fleet() {
       case "$control" in https://*) ;; *) die "fleet join: --control must be the control instance's https URL (got '${control:-<none>}')" ;; esac
       printf '%s' "$id" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$' \
         || die "fleet join: --id must be lower-case letters, digits and dashes (at most 63), starting and ending with a letter or digit — it becomes Deployments/<id> on control"
-      need openssl openssl; need shasum shasum; need curl curl
+      need openssl openssl; need shasum shasum; need curl curl; fleet_pq_openssl
 
       # THE TWO QUESTIONS — build jobs and token generation — up front, before any key or link exists (enrolment v2).
       step "The owner's two answers: build jobs and token generation"
@@ -3527,14 +3563,18 @@ cmd_fleet() {
       [ -z "$missing" ] || warn "missing:$missing — 'brew install$missing' (tailscale joins the private network; the rest run the stack)"
       kubelet_root_check
 
-      step "A throw-away key for this join (step 2)"
+      step "Throw-away keys for this join (step 2)"
       mkdir -p "$FLEET_DIR"; chmod 700 "$FLEET_DIR"
-      local key="$FLEET_DIR/$id.key.pem"
-      [ -f "$key" ] || ( umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$key" 2>/dev/null ) \
-        || die "could not generate the throw-away key"
+      # Both or neither: a pending join from before the ML-KEM key starts over, because control approves a key once.
+      local key="$FLEET_DIR/$id.key.pem" kem="$FLEET_DIR/$id.kem.pem"
+      [ -s "$key" ] && [ -s "$kem" ] \
+        || ( umask 077; rm -f "$key" "$kem"
+             openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$key" \
+               && "$FLEET_OPENSSL" genpkey -algorithm ML-KEM-768 -out "$kem" ) 2>/dev/null \
+        || die "could not generate the throw-away keys"
       local spki fp url
-      spki="$(openssl pkey -in "$key" -pubout -outform DER 2>/dev/null | base64 | tr -d '\n')"
-      fp="$(fleet_key_fingerprint "$key")"
+      spki="$(fleet_public_keys "$key" "$kem")" || die "could not read the throw-away keys"
+      fp="$(fleet_key_fingerprint "$key" "$kem")"
       url="$control/Hosting/Heartbeats/Enrol/$(fleet_request_v2 "$id" "$host" "$(fleet_fact "$user")" "$machine" "$spki" "$owner_id" "$owner_email")"
       ok "key fingerprint: $fp"
       info "Open this link, sign in as a global administrator of the control instance, CHECK that the page"
@@ -3566,13 +3606,13 @@ cmd_fleet() {
       case "$code" in
         "$FLEET_CODE2_PREFIX"*)
           trap 'tools_deactivate; rm -rf "'"$items"'"' EXIT
-          fleet_open_code2 "$code" "$key" "$items"
+          fleet_open_code2 "$code" "$key" "$kem" "$items"
           [ "$(fleet_json "$items/code.json" d)" = "$id" ] || die "the code was issued for '$(fleet_json "$items/code.json" d)', not '$id' — approve the link this run printed"
           [ -s "$items/m" ] && [ -s "$items/c" ] || die "the code opened but carries no heartbeat/announcement key — approve the link again"
           m="$(cat "$items/m")"; c="$(cat "$items/c")" ;;
         *)
           local payload="$FLEET_DIR/$id.payload.json" d
-          fleet_open_code "$code" "$key" "$payload"
+          fleet_open_code "$code" "$key" "$kem" "$payload"
           d="$(fleet_payload d "$payload")"; m="$(fleet_payload m "$payload")"; c="$(fleet_payload c "$payload")"
           rm -f "$payload"
           [ "$d" = "$id" ] || die "the code was issued for '$d', not '$id' — approve the link this run printed"
@@ -3592,7 +3632,7 @@ cmd_fleet() {
         fleet_apply_ca "$items" "$(fleet_fact_of "$items" caCertSha256)"
         fleet_apply_registry_key "$items"
       fi
-      rm -f "$key"
+      rm -f "$key" "$kem"
 
       step "Back-lease, local models and the image (steps 5)"
       if registry_mode; then
