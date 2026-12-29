@@ -1,0 +1,57 @@
+{{- if .Values.enabled }}
+{{- $v := .Values }}
+{{- range $k := list "className" "tlsSecret" "routes" }}{{ if not (index $v $k) }}{{ fail (printf "%s is required" $k) }}{{ end }}{{ end }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+$" (toString $v.host)) }}{{ fail (printf "host %q is not a lower-case DNS name" (toString $v.host)) }}{{ end }}
+{{- range $r := $v.routes }}
+{{- if not (and $r.path $r.service $r.port) }}{{ fail "each of routes needs path, service and port" }}{{ end }}
+{{- end }}
+{{- with $v.certificate }}
+{{- if not (and .secretName .clusterIssuer) }}{{ fail "certificate needs secretName and clusterIssuer" }}{{ end }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ .secretName | quote }}
+  labels:
+    app.kubernetes.io/name: second-route
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+  annotations:
+    # The issuer's own solver names the first controller's class; this one is asked where DNS points.
+    # Honoured from cert-manager v1.20.0; an older one ignores it without an error (deploy/second-entry/README.md).
+    acme.cert-manager.io/http01-override-ingress-ingressclassname: {{ $v.className | quote }}
+spec:
+  secretName: {{ .secretName | quote }}
+  dnsNames: [{{ $v.host | quote }}]
+  issuerRef: { name: {{ .clusterIssuer | quote }}, kind: ClusterIssuer, group: cert-manager.io }
+---
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    app.kubernetes.io/name: second-route
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+  annotations:
+    # Bodies of any size, streamed in both directions, never spooled to the controller.
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: {{ toString $v.timeoutSeconds | quote }}
+    nginx.ingress.kubernetes.io/proxy-send-timeout: {{ toString $v.timeoutSeconds | quote }}
+spec:
+  ingressClassName: {{ $v.className | quote }}
+  tls:
+    - hosts: [{{ $v.host | quote }}]
+      secretName: {{ $v.tlsSecret | quote }}
+  rules:
+    - host: {{ $v.host | quote }}
+      http:
+        paths:
+          {{- range $r := $v.routes }}
+          - path: {{ $r.path | quote }}
+            pathType: Prefix
+            backend: { service: { name: {{ $r.service | quote }}, port: { number: {{ int $r.port }} } } }
+          {{- end }}
+{{- end }}
