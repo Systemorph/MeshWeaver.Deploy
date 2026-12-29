@@ -51,7 +51,8 @@ helm upgrade --install second "$here/../../second-entry/helm" -n app --set enabl
   --set "hosts[0].host=$r,hosts[0].tlsSecret=routes,hosts[0].cookieName=PORTAL_AFFINITY" --set grpcPath=/grpcbin.GRPCBin/DummyBidirectionalStreamStream >/dev/null
 rq() { curl -sk --max-time 60 --resolve "$r:18443:127.0.0.1" "$@"; }
 name() { sed -n 's/^Hostname: //p'; }
-for _ in $(seq 1 30); do [ -n "$(rq "https://$r:18443/mcp" | name)" ] && break; sleep 1; done
+# Three Ingresses: Traefik may load one before another, so wait for the web route as well as MCP's.
+for _ in $(seq 1 30); do [ -n "$(rq "https://$r:18443/mcp" | name)" ] && [ -n "$(rq "https://$r:18443/" | name)" ] && break; sleep 1; done
 [ "$(for _ in $(seq 1 20); do rq "https://$r:18443/" | name; done | sort -u | wc -l | tr -d ' ')" -gt 1 ] && ok "second entry: the web route spreads without a cookie" || bad "second entry: the web route did not spread"
 rq -D - -o /dev/null "https://$r:18443/" | grep -i '^set-cookie: PORTAL_AFFINITY=' >"$tmp/ck" || true
 grep -qi '; *Secure' "$tmp/ck" && grep -qi '; *HttpOnly' "$tmp/ck" && ok "its session cookie is Secure and HttpOnly" || bad "session cookie: $(sed 's/=[^;]*;/=*;/' "$tmp/ck")"

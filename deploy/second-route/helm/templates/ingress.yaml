@@ -2,8 +2,13 @@
 {{- $v := .Values }}
 {{- range $k := list "className" "tlsSecret" "routes" }}{{ if not (index $v $k) }}{{ fail (printf "%s is required" $k) }}{{ end }}{{ end }}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+$" (toString $v.host)) }}{{ fail (printf "host %q is not a lower-case DNS name" (toString $v.host)) }}{{ end }}
+{{- if not (regexMatch "^[1-9][0-9]{0,5}$" (toString $v.timeoutSeconds)) }}{{ fail (printf "timeoutSeconds %v is not a number of seconds" $v.timeoutSeconds) }}{{ end }}
+{{- $seen := list }}
 {{- range $r := $v.routes }}
 {{- if not (and $r.path $r.service $r.port) }}{{ fail "each of routes needs path, service and port" }}{{ end }}
+{{- if not (regexMatch "^/[-A-Za-z0-9._~/]*$" (toString $r.path)) }}{{ fail (printf "route path %q does not start with / or has other characters than a plain path" (toString $r.path)) }}{{ end }}
+{{- if has $r.path $seen }}{{ fail (printf "route path %q is named twice" $r.path) }}{{ end }}{{ $seen = append $seen $r.path }}
+{{- if not (and (regexMatch "^[1-9][0-9]{0,4}$" (toString $r.port)) (le (int $r.port) 65535)) }}{{ fail (printf "route port %v is not a port number" $r.port) }}{{ end }}
 {{- end }}
 {{- with $v.certificate }}
 {{- if not (and .secretName .clusterIssuer) }}{{ fail "certificate needs secretName and clusterIssuer" }}{{ end }}

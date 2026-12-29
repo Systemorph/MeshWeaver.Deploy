@@ -14,5 +14,5 @@ routes: []                   # required
 #  - { path: /auth, service: registry-auth, port: 5001 }
 #  - { path: /, service: registry, port: 5000 }
 
-# How long the backend may be silent, in either direction.
+# How long the BACKEND may be silent. How long a client may take to send is the controller's own setting (README).
 timeoutSeconds: 3600

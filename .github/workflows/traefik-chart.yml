@@ -61,7 +61,8 @@ jobs:
           [ -z "$(helm template s $chart | grep '^kind:' || true)" ] || { echo "::error::second-route rendered objects with enabled: false"; exit 1; }
           good=(--set enabled=true --set className=traefik --set host=registry.example.com --set tlsSecret=t --set 'routes[0].path=/,routes[0].service=s,routes[0].port=5000')
           [ "$(helm template s $chart "${good[@]}" | grep '^kind:')" = 'kind: Ingress' ] || { echo "::error::second-route: expected one Ingress and no certificate"; exit 1; }
-          for bad in className= host= host=Registry tlsSecret= routes=null 'routes[0].service=' certificate.secretName=x; do
+          for bad in className= host= host=Registry tlsSecret= routes=null 'routes[0].service=' 'routes[0].port=abc' 'routes[0].port=70000' 'routes[0].path=auth' \
+                     'routes[1].path=/,routes[1].service=t,routes[1].port=1' timeoutSeconds=abc certificate.secretName=x; do
             ! helm template s $chart "${good[@]}" --set "$bad" >/dev/null 2>&1 || { echo "::error::second-route rendered with $bad"; exit 1; }
           done
           helm template s $chart "${good[@]}" --set certificate.secretName=n,certificate.clusterIssuer=i \
