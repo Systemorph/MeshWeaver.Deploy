@@ -1767,6 +1767,14 @@ fmode="$(ls -l "$F" 2>/dev/null | cut -c1-10)"
 [ ! -e "$KEY" ] && [ ! -e "$(kem_of "$KEY")" ] && ok "both throw-away keys are deleted once the code is opened" || bad "throw-away key removed" "still at $KEY"
 # A code sealed to ANOTHER key is refused by name; one issued for another id is refused by name.
 new_keys "$KEY"; OTHER="$FJ/other.key.pem"; new_keys "$OTHER"
+# The shared vector: an item the operator's script sealed, opened by the same function; MeshWeaver.Plugins opens it too.
+VEC="$HERE/enrolment-seal-vector.json"; vec() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]], end="")' "$VEC" "$1"; }
+vec rsaPkcs8 | base64 -d | openssl pkey -inform DER -out "$FJ/vec.key.pem" 2>/dev/null
+vec kemPkcs8 | base64 -d | "$PQ" pkey -inform DER -out "$FJ/vec.kem.pem" 2>/dev/null
+vec sealed | base64 -d > "$FJ/vec.ct"
+fj_lib "fleet_unseal '$FJ/vec.ct' '$FJ/vec.key.pem' '$FJ/vec.kem.pem' '$FJ/vec.out'" >/dev/null 2>&1
+[ "$(cat "$FJ/vec.out" 2>/dev/null)" = "$(vec plain)" ] && ok "the shared vector (sealed by the operator) opens" || bad "shared seal vector" "got '$(cat "$FJ/vec.out" 2>/dev/null)'"
+[ "$(fj_lib "fleet_pq_openssl; fleet_key_fingerprint '$FJ/vec.key.pem' '$FJ/vec.kem.pem'")" = "$(vec fingerprint)" ] && ok "…and its keys show the vector's fingerprint" || bad "vector fingerprint" ""
 # Each half alone is not enough, and an RSA-only block (the format before ML-KEM) is refused.
 open_as() { fj_lib "fleet_open_code '$1' '$KEY' '$(kem_of "$KEY")' '$FJ/opened'" >/dev/null 2>&1 && [ "$(cat "$FJ/opened")" = "$P2" ]; }
 open_as "mwenrol1.$(seal "$P2" "$KEY")" && ok "a block sealed to both keys opens" || bad "both keys" "did not open"

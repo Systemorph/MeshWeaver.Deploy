@@ -620,7 +620,7 @@ hosting::seal_item() {
               -in "$dir/inner.${item}" -out "$dir/outer.${item}" \
          && cat "$dir/kem.ct" "$dir/outer.${item}" > "$dir/sealed.${item}"; } >/dev/null 2>&1; then
     rm -f "$dir/kem.pass" "$dir/kem.ct" "$dir/inner.${item}" "$dir/outer.${item}" "$dir/sealed.${item}"
-    HOSTING_SEAL_ERR="openssl could not seal item ${item} to the given key"
+    HOSTING_SEAL_ERR="item ${item} could not be sealed to the given keys (openssl, or ML-KEM from the pinned python package)"
     return 1
   fi
   b64="$(base64 < "$dir/sealed.${item}" | tr -d '\n')"

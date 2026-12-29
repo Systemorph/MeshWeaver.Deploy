@@ -2132,7 +2132,7 @@ fleet_open_code() {
   ct="$(mktemp "$FLEET_DIR/code.XXXXXX")"
   printf '%s' "${code#"$FLEET_CODE_PREFIX"}" | base64 -d > "$ct" 2>/dev/null || { rm -f "$ct"; die "the enrolment code is not base64 — copy all of it"; }
   fleet_unseal "$ct" "$key" "$kem" "$out" \
-    || { rm -f "$ct" "$out"; die "the enrolment code does not open with this Mac's keys — it was issued for another join; approve THIS link again"; }
+    || { rm -f "$ct" "$out"; die "the enrolment code does not open with this Mac's keys — part of it is missing, or it was issued for another join: copy all of it, or approve THIS link again"; }
   rm -f "$ct"
 }
 
@@ -2394,7 +2394,7 @@ fleet_open_code2() {
     ct="$(mktemp "$dir/ct.XXXXXX")"
     fleet_json "$json" "s.$item" | base64 -d > "$ct" 2>/dev/null || { rm -f "$ct"; die "item '$item' of the code is not base64"; }
     fleet_unseal "$ct" "$key" "$kem" "$dir/$item" \
-      || { rm -f "$ct" "$dir/$item"; die "item '$item' does not open with this Mac's keys — the code was issued for another join; approve THIS link again"; }
+      || { rm -f "$ct" "$dir/$item"; die "item '$item' does not open with this Mac's keys — part of the code is missing, or it was issued for another join: copy all of it, or approve THIS link again"; }
     rm -f "$ct"
     info "item $item opened ($(fleet_value_fingerprint "$(cat "$dir/$item")"))"
   done
