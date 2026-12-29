@@ -4229,7 +4229,7 @@ cp "$KR/old.yaml" "$KR/colima/default/colima.yaml"
 OUT="$(kr bash -c '. "$0"; kubelet_root_check' "$CLI" 2>&1)"
 case "$OUT" in *"ROOT disk"*"memex-local kubelet-root apply"*) ok "an existing profile without root-dir is warned about, naming 'kubelet-root apply'" ;; *) bad "kubelet root warn" "$OUT" ;; esac
 for f in cmd_doctor cmd_verify; do fn_body "$f" | grep -q kubelet_root_check && ok "$f reports where kubelet's root is" || bad "$f kubelet check" "missing"; done
-sed -n '/^cmd_fleet() {/,/^}/p' "$CLI" | sed -n '/Preflight (MacStudioFleet/,/throw-away key for this join/p' | grep -q kubelet_root_check \
+sed -n '/^cmd_fleet() {/,/^}/p' "$CLI" | sed -n '/Preflight (MacStudioFleet/,/step "Throw-away keys for this join/p' | grep -q kubelet_root_check \
   && ok "fleet join's preflight reports where kubelet's root is" || bad "fleet join preflight kubelet" "missing"
 # the repair refuses unattended without --yes, and changes nothing
 OUT="$(kr bash -c '. "$0"; cmd_kubelet_root apply' "$CLI" </dev/null 2>&1)"; RC=$?
