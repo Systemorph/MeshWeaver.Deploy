@@ -55,6 +55,7 @@ class MemexLocal < Formula
   depends_on :macos            # mkcert system-keychain + launchd are macOS-only
   depends_on "mkcert"          # locally-trusted TLS
   depends_on "ollama"          # host-native local LLM (Metal GPU)
+  depends_on "openssl@3"       # ML-KEM for `fleet join` (macOS's LibreSSL has none)
   depends_on "socket_vmnet"    # Colima vmnet (host-gateway reachability)
 
   def install

@@ -183,7 +183,7 @@ instead of stored: the same verb, with the Mac's throw-away public key in place 
 
 ```
 hosting-tailnet-key --namespace <ns> --release <headscale release> --tags tag:<a>[,…] --expiration <N>m
-                    --seal-to <base64 SubjectPublicKeyInfo of an RSA-3072+ key> --item t
+                    --seal-to <RSA-3072+ key>.<ML-KEM-768 key>  (base64 SubjectPublicKeyInfo each) --item t
 ```
 
 Every rule above holds (declared tags, single use, 10m–24h). The recipient key is checked BEFORE anything is

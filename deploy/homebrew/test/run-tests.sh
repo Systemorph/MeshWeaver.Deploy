@@ -1525,6 +1525,7 @@ texisting_all() {
   rm -rf "$TEX"; mkdir -p "$TEX"
   tstub "$TEX" colima "colima version 0.10.3"; tstub "$TEX" limactl "limactl version 2.2.0"; tstub "$TEX" kubectl "Client Version: v1.37.0"
   tstub "$TEX" helm "v4.2.4+g"; tstub "$TEX" mkcert "v1.4.4"; tstub "$TEX" ollama "ollama version is 0.33.2"; tstub "$TEX" socket_vmnet ""
+  tstub "$TEX" openssl@3 "OpenSSL 3.6.4 1 Dec 2026"
 }
 # resolve <tool> → the resolver's tab-separated line, with the fake PATH and prefix.
 resolve() { OUT="$(env PATH="$TEX:$TSYS" MEMEX_PREFIX="$TPRE" bash -c '. "$1/tools.sh"; tool_resolve "$2"' _ "$HERE/../share" "$1" 2>&1)"; RC=$?; }
@@ -1537,7 +1538,7 @@ activate() { ACT="$(env PATH="$TEX:$TSYS" MEMEX_PREFIX="$TPRE" bash -c '. "$1/to
 activate
 [ "$APATH" = "$SEL:$TEX:$TSYS" ] && ok "tools_activate prepends ONE selection directory to PATH" || bad "tools_activate prepends the selection dir" "$APATH"
 [ "$(readlink "$SEL/colima")" = "$TEX/colima" ] && [ "$(readlink "$SEL/kubectl")" = "$TEX/kubectl" ] && ok "every selection link points at the EXISTING copy when every tool is existing" || bad "selection links → existing" "$(ls -l "$SEL")"
-[ "$(ls "$SEL" | wc -l | tr -d ' ')" = "7" ] && ok "the selection holds exactly the 7 manifest tools" || bad "selection count" "$(ls "$SEL")"
+[ "$(ls "$SEL" | wc -l | tr -d ' ')" = "8" ] && [ ! -e "$SEL/openssl" ] && ok "the selection holds exactly the 8 manifest tools, and macOS's openssl is not replaced" || bad "selection count" "$(ls "$SEL")"
 rm -rf "$SEL"
 rm -f "$TEX/helm"
 resolve helm; case "$RC:$OUT" in 0:"helm	vendored	$TPRE/libexec/vendor/helm/bin/helm	4.3.1	3.16.0	ok	nothing existing") ok "one missing (helm) → the VENDORED copy, 'nothing existing'" ;; *) bad "one missing → vendored" "rc=$RC: $OUT" ;; esac
@@ -1719,16 +1720,29 @@ case "$req" in *[+/=]*) bad "fleet_request is URL-safe" "$req" ;; *) ok "fleet_r
 [ "$(fj_lib 'fleet_value_fingerprint abc')" = "sha256:$(printf abc | shasum -a 256 | cut -c1-12)" ] \
   && ok "fleet_value_fingerprint is the control instance's sha256:<12 hex>" || bad "fleet_value_fingerprint" "$(fj_lib 'fleet_value_fingerprint abc')"
 KEY="$FJ/home/.memex-local/enrol/studio-2.key.pem"
-( umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$KEY" 2>/dev/null )
-fp="$(fj_lib "fleet_key_fingerprint '$KEY'")"
-want="$(openssl pkey -in "$KEY" -pubout -outform DER 2>/dev/null | shasum -a 256 | cut -c1-32)"
+# The join's two keys, the way it makes them: <x>.key.pem (RSA-3072) and <x>.kem.pem (ML-KEM-768).
+PQ="$(fj_lib 'fleet_pq_openssl; printf %s "$FLEET_OPENSSL"')"
+[ -x "$PQ" ] && ok "an OpenSSL with ML-KEM-768 is found ($("$PQ" version | cut -d' ' -f1,2))" || bad "OpenSSL with ML-KEM" "none found: $PQ"
+kem_of() { printf '%s.kem.pem' "${1%.key.pem}"; }
+new_keys() { ( umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$1" 2>/dev/null; "$PQ" genpkey -algorithm ML-KEM-768 -out "$(kem_of "$1")" 2>/dev/null ); }
+new_keys "$KEY"
+fp="$(fj_lib "fleet_pq_openssl; fleet_key_fingerprint '$KEY' '$(kem_of "$KEY")'")"
+want="$({ openssl pkey -in "$KEY" -pubout -outform DER; "$PQ" pkey -in "$(kem_of "$KEY")" -pubout -outform DER; } 2>/dev/null | shasum -a 256 | cut -c1-32)"
 [ "$(printf '%s' "$fp" | tr -d ' ')" = "$want" ] && [ "$(printf '%s' "$fp" | awk '{print NF}')" = "8" ] \
-  && ok "the key fingerprint is the shasum of the DER key in eight groups of four (what the control page shows)" || bad "key fingerprint" "$fp vs $want"
-# Seal a payload exactly as the control instance does (RSA-OAEP, SHA-256 + MGF1-SHA-256) to the Mac's key.
+  && ok "the fingerprint is the shasum of both DER keys in eight groups of four (what the control page shows)" || bad "key fingerprint" "$fp vs $want"
+# Seal a payload exactly as the control instance does (EnrolmentSeal): RSA-OAEP-SHA256, then AES under an ML-KEM secret,
+# the ML-KEM ciphertext in front. seal_rsa is the block of before, which must no longer open.
 # (the public key goes through a file: bash 3.2's process substitution inside $(…) is not reliable)
-seal() { openssl pkey -in "$2" -pubout -out "$FJ/seal-pub.pem" 2>/dev/null
+seal_inner() { openssl pkey -in "$2" -pubout -out "$FJ/seal-pub.pem" 2>/dev/null
   printf '%s' "$1" | openssl pkeyutl -encrypt -pubin -inkey "$FJ/seal-pub.pem" \
-  -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 2>/dev/null | base64 | tr -d '\n'; }
+  -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 2>/dev/null; }
+seal_rsa() { seal_inner "$1" "$2" | base64 | tr -d '\n'; }
+seal() { seal_inner "$1" "$2" > "$FJ/seal.inner"
+  "$PQ" pkey -in "${3:-$(kem_of "$2")}" -pubout -out "$FJ/seal-kem.pem" 2>/dev/null
+  "$PQ" pkeyutl -encap -pubin -inkey "$FJ/seal-kem.pem" -out "$FJ/seal.ct" -secret "$FJ/seal.secret" 2>/dev/null
+  od -An -v -tx1 "$FJ/seal.secret" | tr -d ' \n' > "$FJ/seal.pass"
+  "$PQ" enc -aes-256-cbc -pbkdf2 -iter 10000 -md sha256 -salt -pass "file:$FJ/seal.pass" -in "$FJ/seal.inner" -out "$FJ/seal.outer" 2>/dev/null
+  cat "$FJ/seal.ct" "$FJ/seal.outer" | base64 | tr -d '\n'; }
 M="$(printf 'a%.0s' $(seq 64))"; C="$(printf 'b%.0s' $(seq 64))"
 # (payload built first: bash 3.2 splits escaped quotes nested inside "$(…)")
 P2='{"v":1,"d":"studio-2","m":"'"$M"'","c":"'"$C"'"}'; P9='{"v":1,"d":"studio-9","m":"'"$M"'","c":"'"$C"'"}'
@@ -1750,13 +1764,26 @@ grep -q "Hosting__ModuleReportSecret: \"$M\"" "$F" 2>/dev/null && grep -q "Hosti
 # (ls, not stat: GNU `stat -f` is the FILESYSTEM report and prints to stdout, so a BSD-then-GNU fallback mis-reads)
 fmode="$(ls -l "$F" 2>/dev/null | cut -c1-10)"
 [ "$fmode" = "-rw-------" ] && ok "the fleet layer is 0600" || bad "fleet layer mode" "$fmode"
-[ ! -e "$KEY" ] && ok "the throw-away key is deleted once the code is opened" || bad "throw-away key removed" "still at $KEY"
+[ ! -e "$KEY" ] && [ ! -e "$(kem_of "$KEY")" ] && ok "both throw-away keys are deleted once the code is opened" || bad "throw-away key removed" "still at $KEY"
 # A code sealed to ANOTHER key is refused by name; one issued for another id is refused by name.
-( umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$KEY" 2>/dev/null ); OTHER="$FJ/other.pem"
-( umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$OTHER" 2>/dev/null )
+new_keys "$KEY"; OTHER="$FJ/other.key.pem"; new_keys "$OTHER"
+# The shared vector: an item the operator's script sealed, opened by the same function; MeshWeaver.Plugins opens it too.
+VEC="$HERE/enrolment-seal-vector.json"; vec() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]], end="")' "$VEC" "$1"; }
+vec rsaPkcs8 | base64 -d | openssl pkey -inform DER -out "$FJ/vec.key.pem" 2>/dev/null
+vec kemPkcs8 | base64 -d | "$PQ" pkey -inform DER -out "$FJ/vec.kem.pem" 2>/dev/null
+vec sealed | base64 -d > "$FJ/vec.ct"
+fj_lib "fleet_unseal '$FJ/vec.ct' '$FJ/vec.key.pem' '$FJ/vec.kem.pem' '$FJ/vec.out'" >/dev/null 2>&1
+[ "$(cat "$FJ/vec.out" 2>/dev/null)" = "$(vec plain)" ] && ok "the shared vector (sealed by the operator) opens" || bad "shared seal vector" "got '$(cat "$FJ/vec.out" 2>/dev/null)'"
+[ "$(fj_lib "fleet_pq_openssl; fleet_key_fingerprint '$FJ/vec.key.pem' '$FJ/vec.kem.pem'")" = "$(vec fingerprint)" ] && ok "…and its keys show the vector's fingerprint" || bad "vector fingerprint" ""
+# Each half alone is not enough, and an RSA-only block (the format before ML-KEM) is refused.
+open_as() { fj_lib "fleet_open_code '$1' '$KEY' '$(kem_of "$KEY")' '$FJ/opened'" >/dev/null 2>&1 && [ "$(cat "$FJ/opened")" = "$P2" ]; }
+open_as "mwenrol1.$(seal "$P2" "$KEY")" && ok "a block sealed to both keys opens" || bad "both keys" "did not open"
+open_as "mwenrol1.$(seal "$P2" "$KEY" "$(kem_of "$OTHER")")" && bad "another ML-KEM key" "opened" || ok "a block sealed to another ML-KEM key does not open"
+open_as "mwenrol1.$(seal "$P2" "$OTHER" "$(kem_of "$KEY")")" && bad "another RSA key" "opened" || ok "a block sealed to another RSA key does not open"
+open_as "mwenrol1.$(seal_rsa "$P2" "$KEY")" && bad "an RSA-only block" "opened" || ok "a block sealed to the RSA key alone is refused"
 sealed="$(seal "$P2" "$OTHER")"; printf 'mwenrol1.%s\n' "$sealed" > "$FJ/wrong.txt"
 OUT="$(env PATH="$STUBS:$PATH" HOME="$FJ/home" MEMEX_LOCAL_HOME="$FJ/home/.memex-local" MEMEX_OWNER=owner1 MEMEX_OWNER_EMAIL=owner1@example.com "$CLI" fleet join --control https://control.example.test --id studio-2 --no-open --no-update --no-accept-jobs --no-accept-tokens --code-file "$FJ/wrong.txt" 2>&1)"; RC=$?
-case "$RC:$OUT" in 0:*) bad "a code for another key is refused" "exited 0" ;; *"does not open with this Mac's key"*) ok "a code sealed to another key is refused by name" ;; *) bad "wrong-key refusal" "$OUT" ;; esac
+case "$RC:$OUT" in 0:*) bad "a code for another key is refused" "exited 0" ;; *"does not open with this Mac's keys"*) ok "a code sealed to another key is refused by name" ;; *) bad "wrong-key refusal" "$OUT" ;; esac
 sealed="$(seal "$P9" "$KEY")"; printf 'mwenrol1.%s\n' "$sealed" > "$FJ/other-id.txt"
 OUT="$(env PATH="$STUBS:$PATH" HOME="$FJ/home" MEMEX_LOCAL_HOME="$FJ/home/.memex-local" MEMEX_OWNER=owner1 MEMEX_OWNER_EMAIL=owner1@example.com "$CLI" fleet join --control https://control.example.test --id studio-2 --no-open --no-update --no-accept-jobs --no-accept-tokens --code-file "$FJ/other-id.txt" 2>&1)"; RC=$?
 case "$RC:$OUT" in 0:*) bad "a code for another id is refused" "exited 0" ;; *"issued for 'studio-9'"*) ok "a code issued for another id is refused by name" ;; *) bad "other-id refusal" "$OUT" ;; esac
@@ -1783,7 +1810,7 @@ grep -qF "heartbeat key:    $SMFP" <<<"$OUT" && ! grep -q 'outranks' <<<"$OUT" \
   && ok "NEGATIVE CONTROL: fleet status with an overlay holding the SAME key keeps the plain fingerprint line" || bad "fleet status same key" "$OUT"
 if [ -e "$FJ/sov.before" ]; then mv "$FJ/sov.before" "$SOV"; else rm -f "$SOV"; fi
 # Unattended (a device-management run): no code yet → the link is printed and kept, exit 3, nothing joined.
-( umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$FJ/home/.memex-local/enrol/studio-3.key.pem" 2>/dev/null )
+new_keys "$FJ/home/.memex-local/enrol/studio-3.key.pem"
 OUT="$(env PATH="$STUBS:$PATH" HOME="$FJ/home" MEMEX_LOCAL_HOME="$FJ/home/.memex-local" MEMEX_OWNER=owner1 MEMEX_OWNER_EMAIL=owner1@example.com "$CLI" fleet join --control https://control.example.test --id studio-3 --no-open --no-update --no-accept-jobs --no-accept-tokens --wait 0 --code-file "$FJ/none.code" 2>&1)"; RC=$?
 case "$RC:$OUT" in 3:*"WAITING for the approval on control"*) ok "unattended: no code yet → polls within its wait, says what it waits for, exit 3" ;; *) bad "unattended join waits" "rc=$RC: $OUT" ;; esac
 grep -q '/Hosting/Heartbeats/Enrol/' "$FJ/home/.memex-local/enrol/studio-3.link" 2>/dev/null && ok "unattended: the approval link is kept in enrol/<id>.link" || bad "link kept" "$(cat "$FJ/home/.memex-local/enrol/studio-3.link" 2>/dev/null)"
@@ -1803,7 +1830,7 @@ grep -qF 'fleet_report_key_shadowed' <<<"$HDF" && grep -qF 'warn "  remedy: $(fl
 # (by fingerprint, never by value).
 FJ7="$FJ/home7"; mkdir -p "$FJ7/.memex-local/enrol"
 KEY7="$FJ7/.memex-local/enrol/studio-7.key.pem"
-( umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$KEY7" 2>/dev/null )
+new_keys "$KEY7"
 STALE="$(printf 's%.0s' $(seq 64))"
 OV7="$FJ7/.memex-local/values.local.yaml"
 printf 'secrets:\n  memex_portal:\n    Hosting__ModuleReportSecret: "%s"\nconfig:\n  memex_portal:\n    Portal__InstanceName: "Local"\ningress:\n  host: "memex.localhost"\n' "$STALE" > "$OV7"
@@ -1830,7 +1857,7 @@ esac
 # The negative control for the removal: an overlay with no report key is left alone, and no copy is written.
 FJ8="$FJ/home8"; mkdir -p "$FJ8/.memex-local/enrol"
 KEY8="$FJ8/.memex-local/enrol/studio-8.key.pem"
-( umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$KEY8" 2>/dev/null )
+new_keys "$KEY8"
 OV8="$FJ8/.memex-local/values.local.yaml"
 printf 'config:\n  memex_portal:\n    Portal__InstanceName: "Local"\ningress:\n  host: "memex.localhost"\n' > "$OV8"
 P8='{"v":1,"d":"studio-8","m":"'"$M"'","c":"'"$C"'"}'
@@ -1842,7 +1869,7 @@ OUT="$(env PATH="$STUBS:$PATH" HOME="$FJ8" MEMEX_LOCAL_HOME="$FJ8/.memex-local" 
 # key with it). It is written 'memex_portal: {}'.
 FJ9="$FJ/home9"; mkdir -p "$FJ9/.memex-local/enrol"
 KEY9="$FJ9/.memex-local/enrol/studio-9.key.pem"
-( umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$KEY9" 2>/dev/null )
+new_keys "$KEY9"
 OV9="$FJ9/.memex-local/values.local.yaml"
 printf 'secrets:\n    memex_portal:\n        Hosting__ModuleReportSecret: "%s"\nconfig:\n  memex_portal:\n    Portal__InstanceName: "Local"\n' "$STALE" > "$OV9"
 P9='{"v":1,"d":"studio-9","m":"'"$M"'","c":"'"$C"'"}'
@@ -1894,7 +1921,7 @@ case "$RC:$OUT" in 0:*|3:*) bad "an unanswered join is refused" "rc=$RC $OUT" ;;
 [ ! -e "$FJ/home4/.memex-local/enrol/studio-4.link" ] && ok "…and nothing was sent (no key, no link)" || bad "unanswered join sent a request" "link exists"
 # The POLL: pending, then issuing, then ready with an itemised code; every item opens, lands by file, and none is printed.
 KEY5="$FJ/home5/.memex-local/enrol/studio-5.key.pem"; mkdir -p "$(dirname "$KEY5")" "$FJ/poll"
-( umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$KEY5" 2>/dev/null )
+new_keys "$KEY5"
 openssl pkey -in "$KEY5" -pubout -out "$FJ/pub5.pem" 2>/dev/null
 TV="tskey-auth-$(printf 't%.0s' $(seq 20))"; EV="$(printf 'e%.0s' $(seq 40))"
 code2='{"v":2,"d":"studio-5","f":{"loginServer":"https://hs.example.test","tenant":"<tenant-id>","clientId":"c1"},"s":{"m":"'"$(seal "$M" "$KEY5")"'","c":"'"$(seal "$C" "$KEY5")"'","t":"'"$(seal "$TV" "$KEY5")"'","e":"'"$(seal "$EV" "$KEY5")"'"}}'
@@ -1908,7 +1935,7 @@ grep -q "Hosting__ModuleReportSecret: \"$M\"" "$FJ/home5/.memex-local/fleet.yaml
 PA="$FJ/home5/.memex-local/enrol/studio-5.preauth"
 [ "$(cat "$PA" 2>/dev/null)" = "$TV" ] && [ "$(ls -l "$PA" | cut -c1-10)" = "-rw-------" ] && [ "$(cat "$FJ/home5/.memex-local/enrol/studio-5.login-server")" = "https://hs.example.test" ] \
   && ok "not root: item t is handed to the device bootstrap as a 0600 file, with the login server beside it" || bad "pre-auth hand-off" "$(ls -l "$FJ/home5/.memex-local/enrol")"
-[ ! -e "$FJ/home5/.memex-local/enrol/studio-5.items" ] && [ ! -e "$KEY5" ] && ok "the opened items and the throw-away key are removed at the end" || bad "items/key cleanup" "$(ls "$FJ/home5/.memex-local/enrol")"
+[ ! -e "$FJ/home5/.memex-local/enrol/studio-5.items" ] && [ ! -e "$KEY5" ] && [ ! -e "$(kem_of "$KEY5")" ] && ok "the opened items and the throw-away key are removed at the end" || bad "items/key cleanup" "$(ls "$FJ/home5/.memex-local/enrol")"
 # Every poll is signed with the throw-away key over 'mwenrol-poll\n{fp}\n{ts}', fp = the full SHA-256 of the key's DER.
 B1="$FJ/poll/body.1"; pfp="$(sed -n 's/.*"fp":"\([0-9a-f]*\)".*/\1/p' "$B1")"; pts="$(sed -n 's/.*"ts":\([0-9]*\).*/\1/p' "$B1")"
 sed -n 's/.*"sig":"\([^"]*\)".*/\1/p' "$B1" | base64 -d > "$FJ/sig.bin" 2>/dev/null
@@ -1917,7 +1944,7 @@ printf 'mwenrol-poll\n%s\n%s' "$pfp" "$pts" | openssl dgst -sha256 -verify "$FJ/
   && [ "$pfp" = "$(openssl pkey -pubin -in "$FJ/pub5.pem" -outform DER 2>/dev/null | shasum -a 256 | cut -c1-64)" ] && ok "the poll signs exactly 'mwenrol-poll\\n{fp}\\n{ts}' with the throw-away key (RSA-SHA256)" || bad "poll signature shape" "missing"
 # A refused join stops loudly, naming why.
 printf '200 {"state":"refused","why":"superseded by a later approval"}\n' > "$FJ/poll/answers"; rm -f "$FJ/poll"/body.*
-( umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$FJ/home5/.memex-local/enrol/studio-6.key.pem" 2>/dev/null )
+new_keys "$FJ/home5/.memex-local/enrol/studio-6.key.pem"
 OUT="$(env PATH="$STUBS:$PATH" HOME="$FJ/home5" MEMEX_LOCAL_HOME="$FJ/home5/.memex-local" MEMEX_OWNER=owner1 MEMEX_OWNER_EMAIL=owner1@example.com FAKE_POLL_DIR="$FJ/poll" MEMEX_FLEET_POLL_EVERY=0 \
   "$CLI" fleet join --control https://control.example.test --id studio-6 --no-open --no-update --no-accept-jobs --no-accept-tokens --wait 1 2>&1 </dev/null)"; RC=$?
 case "$RC:$OUT" in 0:*|3:*) bad "a refused join stops" "rc=$RC" ;; *"REFUSED this join: superseded by a later approval"*) ok "a refused join stops, naming control's reason" ;; *) bad "refused join" "rc=$RC $OUT" ;; esac
@@ -4202,7 +4229,7 @@ cp "$KR/old.yaml" "$KR/colima/default/colima.yaml"
 OUT="$(kr bash -c '. "$0"; kubelet_root_check' "$CLI" 2>&1)"
 case "$OUT" in *"ROOT disk"*"memex-local kubelet-root apply"*) ok "an existing profile without root-dir is warned about, naming 'kubelet-root apply'" ;; *) bad "kubelet root warn" "$OUT" ;; esac
 for f in cmd_doctor cmd_verify; do fn_body "$f" | grep -q kubelet_root_check && ok "$f reports where kubelet's root is" || bad "$f kubelet check" "missing"; done
-sed -n '/^cmd_fleet() {/,/^}/p' "$CLI" | sed -n '/Preflight (MacStudioFleet/,/throw-away key for this join/p' | grep -q kubelet_root_check \
+sed -n '/^cmd_fleet() {/,/^}/p' "$CLI" | sed -n '/Preflight (MacStudioFleet/,/step "Throw-away keys for this join/p' | grep -q kubelet_root_check \
   && ok "fleet join's preflight reports where kubelet's root is" || bad "fleet join preflight kubelet" "missing"
 # the repair refuses unattended without --yes, and changes nothing
 OUT="$(kr bash -c '. "$0"; cmd_kubelet_root apply' "$CLI" </dev/null 2>&1)"; RC=$?

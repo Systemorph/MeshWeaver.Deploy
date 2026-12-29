@@ -309,14 +309,14 @@ memex-local fleet join --control https://<control-instance> --id studio-2
 ```
 
 1. The command runs preflight and reads the macOS account (it never assumes one).
-2. It makes a throw-away RSA-3072 key under `~/.memex-local/enrol/` (0600), prints the key's
-   **fingerprint**, and opens the control instance's approval page `Hosting/Heartbeats/Enrol/<request>`.
+2. It makes two throw-away keys, RSA-3072 and ML-KEM-768 (post-quantum), under `~/.memex-local/enrol/` (0600), prints
+   their **fingerprint**, and opens the control instance's approval page `Hosting/Heartbeats/Enrol/<request>`.
 3. A global administrator of the control instance checks that the page shows the same fingerprint and
    presses **Approve**. The page shows an **enrolment code**: the machine's heartbeat key and
-   announcement key, sealed to this Mac's throw-away key (RSA-OAEP-SHA256). The code is ciphertext,
+   announcement key, sealed to both of this Mac's throw-away keys. The code is ciphertext,
    so it is safe to copy.
-4. Paste the code into the terminal. The command opens it with macOS's own `openssl`, deletes the
-   throw-away key and writes `~/.memex-local/fleet.yaml` (0600). It never prints a key value, only the
+4. Paste the code into the terminal. The command opens it with Homebrew's `openssl@3` (macOS's own has no ML-KEM),
+   deletes the throw-away keys and writes `~/.memex-local/fleet.yaml` (0600). It never prints a key value, only the
    `sha256:` fingerprints, which the control instance's enrolment record shows too.
 5. It runs `backlease enroll`, starts Ollama under launchd (`com.memex.local.ollama`, bound to every
    interface so the VM reaches it, restarted after a reboot), and runs `update`. In registry mode,

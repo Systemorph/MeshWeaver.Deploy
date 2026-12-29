@@ -507,8 +507,8 @@ hosting::find_drift_dir() {
 
 # ── sealing a value to an enrolling Mac's throw-away key (Hosting/MacStudioFleet §2b, enrolment v2) ──
 #
-# An enrolment code carries each secret SEALED SEPARATELY to the request's public key (RSA-3072+,
-# OAEP-SHA256 with MGF1-SHA256, one block per item), so a value minted HERE — a tailnet key, an Entra
+# An enrolment code carries each secret SEALED SEPARATELY to the request's two public keys, RSA-3072+ and
+# ML-KEM-768 (MeshWeaver.Plugins Hosting/MachineEnrolment EnrolmentSeal), so a value minted HERE — a tailnet key, an Entra
 # client secret, a vault object — is sealed where it exists and leaves this job as ciphertext only.
 # The one machine line a sealed item produces (MeshWeaver.Plugins OperatorOutput.ReadSealedItem):
 #
@@ -522,19 +522,27 @@ hosting::find_drift_dir() {
 #
 # Both helpers set globals and die in place — call them directly, NEVER inside $(…) (see hosting::safe_name).
 
-# hosting::seal_key <spki base64> <private work dir> — validate the recipient key and leave
-# <dir>/seal.pem behind. Sets HOSTING_SEAL_LIMIT (the largest plaintext one OAEP-SHA256 block holds:
-# modulus bytes − 66) and HOSTING_SEAL_BITS. Refuses anything but an RSA key of at least 3072 bits.
+# hosting::seal_key <recipient> <private work dir> — validate the Mac's two public keys, `<RSA>.<ML-KEM-768>`
+# (base64 SubjectPublicKeyInfo DER each), and leave <dir>/seal.pem and <dir>/kem.der behind. Sets
+# HOSTING_SEAL_LIMIT (the largest plaintext one OAEP-SHA256 block holds: modulus bytes − 66), HOSTING_SEAL_BITS and
+# HOSTING_KEM_PYTHON. Refuses an RSA key alone (nothing is sealed classically) and an RSA key under 3072 bits. It
+# encapsulates once, so a job that cannot use ML-KEM fails HERE, before the caller mints anything.
 # shellcheck disable=SC2034  # HOSTING_SEAL_BITS/HOSTING_SEAL_LIMIT are read by the sourcing command
-HOSTING_SEAL_LIMIT="" HOSTING_SEAL_BITS=""
+HOSTING_SEAL_LIMIT="" HOSTING_SEAL_BITS="" HOSTING_KEM_PYTHON=""
 hosting::seal_key() {
-  local spki="$1" dir="$2" text bits
+  local spki="${1%%.*}" kem="${1#*.}" dir="$2" text bits
+  [ "$1" != "$spki" ] \
+    || hosting::die "seal-to carries no ML-KEM-768 key (<RSA>.<ML-KEM>, base64 SubjectPublicKeyInfo DER) — a value is never sealed to an RSA key alone; update memex-local on the Mac and join again"
   # Length apart from the alphabet: bash's ERE caps a {m,n} bound at 255.
   [ "${#spki}" -ge 200 ] && [ "${#spki}" -le 2400 ] && [[ "$spki" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] \
     || hosting::die "seal-to is not the base64 of a public key (SubjectPublicKeyInfo DER, standard alphabet) — refusing"
+  [ "${#kem}" -eq 1608 ] && [[ "$kem" =~ ^MIIEsjALBglghkgBZQMEBAIDggSh[A-Za-z0-9+/]+$ ]] \
+    || hosting::die "seal-to's second key is not an ML-KEM-768 public key (SubjectPublicKeyInfo DER, base64) — refusing"
   command -v openssl >/dev/null 2>&1 || hosting::die "openssl is not installed here — a value cannot be sealed, so nothing is minted"
   printf '%s' "$spki" | base64 -d > "$dir/seal.der" 2>/dev/null \
     || hosting::die "seal-to does not decode as base64 — refusing"
+  printf '%s' "$kem" | base64 -d > "$dir/kem.der" 2>/dev/null \
+    || hosting::die "seal-to's ML-KEM key does not decode as base64 — refusing"
   text="$(openssl rsa -pubin -inform DER -in "$dir/seal.der" -noout -text 2>/dev/null | head -n1)"
   [[ "$text" =~ \(([0-9]+)\ bit\) ]] \
     || hosting::die "seal-to is not an RSA public key (SubjectPublicKeyInfo DER) — refusing to seal to it"
@@ -543,8 +551,44 @@ hosting::seal_key() {
     || hosting::die "seal-to is an RSA-${bits} key — an enrolment seals only to RSA-3072 to RSA-8192"
   openssl rsa -pubin -inform DER -in "$dir/seal.der" -outform PEM -out "$dir/seal.pem" >/dev/null 2>&1 \
     || hosting::die "seal-to could not be converted for openssl — refusing"
+  hosting::kem_python "$dir"
+  hosting::kem_encapsulate "$dir" \
+    || hosting::die "ML-KEM-768 could not be used with seal-to's second key — nothing is minted"
+  rm -f "$dir/kem.ct" "$dir/kem.pass"
   HOSTING_SEAL_BITS="$bits"
   HOSTING_SEAL_LIMIT=$(( bits / 8 - 66 ))
+}
+
+# hosting::kem_python <dir> — set HOSTING_KEM_PYTHON to a python with ML-KEM. The openssl of this image and of the
+# runners predates it (3.5), so it comes from the `cryptography` package, pinned by hash in _seal-requirements.txt: the
+# operator image carries it at /opt/hosting/seal; a runner that has none builds it in the job's private directory.
+hosting::kem_python() {
+  local dir="$1" req baked=/opt/hosting/seal/bin/python3
+  if [ -x "$baked" ]; then HOSTING_KEM_PYTHON="$baked"; return 0; fi
+  req="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)/_seal-requirements.txt"
+  command -v python3 >/dev/null 2>&1 || hosting::die "python3 is not installed here — ML-KEM is unavailable, so nothing is minted"
+  { python3 -m venv "$dir/venv" && "$dir/venv/bin/python3" -m pip install --quiet --disable-pip-version-check \
+      --only-binary :all: --require-hashes -r "$req"; } >&2 \
+    || hosting::die "the ML-KEM package could not be installed (pinned in _seal-requirements.txt) — nothing is minted"
+  HOSTING_KEM_PYTHON="$dir/venv/bin/python3"
+}
+
+# hosting::kem_encapsulate <dir> — a fresh ML-KEM-768 secret for <dir>/kem.der: its ciphertext in <dir>/kem.ct and the
+# secret itself, lower hex, in <dir>/kem.pass (0600), never on an argv.
+hosting::kem_encapsulate() {
+  "$HOSTING_KEM_PYTHON" -I - "$1" <<'PY'
+import os, sys
+from cryptography.hazmat.primitives.serialization import load_der_public_key
+d = sys.argv[1]
+with open(os.path.join(d, "kem.der"), "rb") as f:
+    secret, ciphertext = load_der_public_key(f.read()).encapsulate()
+if len(secret) != 32 or len(ciphertext) != 1088:
+    sys.exit("not ML-KEM-768")
+for name, data in (("kem.ct", ciphertext), ("kem.pass", secret.hex().encode())):
+    fd = os.open(os.path.join(d, name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+PY
 }
 
 # hosting::safe_item <item> — one lower-case letter, the enrolment code's item alphabet (`t`, `e`, `n`, …).
@@ -567,13 +611,20 @@ hosting::seal_item() {
     HOSTING_SEAL_ERR="the value for item ${item} is ${size} bytes — one RSA-${HOSTING_SEAL_BITS} OAEP-SHA256 block holds at most ${HOSTING_SEAL_LIMIT}"
     return 1
   fi
-  if ! openssl pkeyutl -encrypt -pubin -inkey "$dir/seal.pem" -in "$file" -out "$dir/sealed.${item}" \
-        -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 >/dev/null 2>&1; then
-    HOSTING_SEAL_ERR="openssl could not seal item ${item} to the given key"
+  # The RSA-OAEP block, encrypted again under a fresh ML-KEM secret; the ML-KEM ciphertext goes in front. Opening it
+  # needs both of the Mac's private keys.
+  if ! { openssl pkeyutl -encrypt -pubin -inkey "$dir/seal.pem" -in "$file" -out "$dir/inner.${item}" \
+           -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 \
+         && hosting::kem_encapsulate "$dir" \
+         && openssl enc -aes-256-cbc -pbkdf2 -iter 10000 -md sha256 -salt -pass "file:$dir/kem.pass" \
+              -in "$dir/inner.${item}" -out "$dir/outer.${item}" \
+         && cat "$dir/kem.ct" "$dir/outer.${item}" > "$dir/sealed.${item}"; } >/dev/null 2>&1; then
+    rm -f "$dir/kem.pass" "$dir/kem.ct" "$dir/inner.${item}" "$dir/outer.${item}" "$dir/sealed.${item}"
+    HOSTING_SEAL_ERR="item ${item} could not be sealed to the given keys (openssl, or ML-KEM from the pinned python package)"
     return 1
   fi
   b64="$(base64 < "$dir/sealed.${item}" | tr -d '\n')"
-  rm -f "$dir/sealed.${item}"
+  rm -f "$dir/kem.pass" "$dir/kem.ct" "$dir/inner.${item}" "$dir/outer.${item}" "$dir/sealed.${item}"
   [ -n "$b64" ] || { HOSTING_SEAL_ERR="sealing item ${item} produced no ciphertext"; return 1; }
   fp="$(hosting::fingerprint "$file")"
   printf '%s sealed_item item=%s fp=%s b64=%s\n' "$HOSTING_MARKER" "$item" "$fp" "$b64"

@@ -46,8 +46,9 @@ ARG TARGETARCH=amd64
 # declared keys without touching a kept value — YAML block scalars (a PEM key) are not something to
 # rewrite in bash. The az CLI's own PyYAML lives in its private site-packages; this is the system one.
 # openssl: hosting-tailnet-key --seal-to, hosting-signin-app --per-machine and hosting-seal-secret seal a value to an
-# enrolling Mac's throw-away RSA key (pkeyutl, OAEP-SHA256) inside the job — named, not assumed from the base.
-RUN tdnf install -y --refresh postgresql tar shadow-utils ca-certificates jq python3 PyYAML openssl \
+# enrolling Mac's throw-away keys inside the job — named, not assumed from the base. ML-KEM comes from the hash-pinned
+# python package below, because this openssl (3.3) has none.
+RUN tdnf install -y --refresh postgresql tar shadow-utils ca-certificates jq python3 python3-pip PyYAML openssl \
  && tdnf clean all \
  && curl -fsSLo /usr/local/bin/kubectl \
       "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl" \
@@ -62,6 +63,10 @@ RUN tdnf install -y --refresh postgresql tar shadow-utils ca-certificates jq pyt
  && chmod +x /usr/local/bin/crane
 
 COPY aks/operator/bin/ /opt/hosting/bin/
+RUN python3 -m venv /opt/hosting/seal \
+ && /opt/hosting/seal/bin/python3 -m pip install --quiet --disable-pip-version-check --no-cache-dir --only-binary :all: \
+      --require-hashes -r /opt/hosting/bin/_seal-requirements.txt \
+ && /opt/hosting/seal/bin/python3 -c 'from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey; MLKEM768PrivateKey.generate()'
 RUN chmod +x /opt/hosting/bin/* && ln -s /opt/hosting/bin/hosting-* /usr/local/bin/
 
 # The Chart Drift comparison (hosting-chart-drift, the second step of an Audit — Systemorph/Memex#647):

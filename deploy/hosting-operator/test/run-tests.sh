@@ -7231,18 +7231,29 @@ refuses_hard "tailnet key: a namespace with a metacharacter is refused" "not a p
 unset _tk_out _tk_rc _tk_kube _tk_az _tk_st
 
 echo "── sealing for an enrolling Mac: tailnet key, per-machine sign-in app, vault objects — ciphertext only ──"
-# Hosting/MacStudioFleet §2b (enrolment v2): each value is sealed INSIDE the job to the Mac's throw-away RSA key
-# (OAEP-SHA256, one block) and only `::hosting:: sealed_item item=<x> fp=… b64=…` leaves. These cases DECRYPT what the
-# scripts emit with the private half and compare it byte for byte — a round trip, not a shape check — and hold that
+# Hosting/MacStudioFleet §2b (enrolment v2): each value is sealed INSIDE the job to the Mac's two throw-away
+# keys (RSA-OAEP-SHA256 inside AES under an ML-KEM-768 secret) and only `::hosting:: sealed_item item=<x> fp=… b64=…` leaves. These cases DECRYPT what the
+# scripts emit with the private halves and compare it byte for byte — a round trip, not a shape check — and hold that
 # no plaintext reaches stdout, stderr or any argv a stub recorded.
 if command -v openssl >/dev/null 2>&1; then
   SEAL_DIR="$(mktemp -d)"
   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$SEAL_DIR/k.pem" >/dev/null 2>&1
-  SEAL_SPKI="$(openssl pkey -in "$SEAL_DIR/k.pem" -pubout -outform DER 2>/dev/null | base64 | tr -d '\n')"
+  SEAL_RSA="$(openssl pkey -in "$SEAL_DIR/k.pem" -pubout -outform DER 2>/dev/null | base64 | tr -d '\n')"
+  # The ML-KEM half, by the python the scripts themselves use (this image's openssl has no ML-KEM).
+  SEAL_PY="$(. "$BIN/_common.sh" >/dev/null 2>&1; hosting::kem_python "$SEAL_DIR" >/dev/null 2>&1; printf '%s' "$HOSTING_KEM_PYTHON")"
+  SEAL_KEM="$("$SEAL_PY" -I -c '
+import base64, sys
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey
+from cryptography.hazmat.primitives import serialization as s
+k = MLKEM768PrivateKey.generate()
+open(sys.argv[1], "wb").write(k.private_bytes_raw())
+print(base64.b64encode(k.public_key().public_bytes(s.Encoding.DER, s.PublicFormat.SubjectPublicKeyInfo)).decode())' "$SEAL_DIR/kem.seed")"
+  [ "${#SEAL_KEM}" = 1608 ] && ok "ML-KEM-768 is available to the sealing scripts" || bad "ML-KEM for sealing" "python '${SEAL_PY}', key of ${#SEAL_KEM} characters"
+  SEAL_SPKI="${SEAL_RSA}.${SEAL_KEM}"
   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$SEAL_DIR/small.pem" >/dev/null 2>&1
-  SEAL_SMALL="$(openssl pkey -in "$SEAL_DIR/small.pem" -pubout -outform DER 2>/dev/null | base64 | tr -d '\n')"
+  SEAL_SMALL="$(openssl pkey -in "$SEAL_DIR/small.pem" -pubout -outform DER 2>/dev/null | base64 | tr -d '\n').${SEAL_KEM}"
   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$SEAL_DIR/ec.pem" >/dev/null 2>&1
-  SEAL_EC="$(openssl pkey -in "$SEAL_DIR/ec.pem" -pubout -outform DER 2>/dev/null | base64 | tr -d '\n')"
+  SEAL_EC="$(openssl pkey -in "$SEAL_DIR/ec.pem" -pubout -outform DER 2>/dev/null | base64 | tr -d '\n').${SEAL_KEM}"
   # An openssl that refuses to ENCRYPT (everything else passes through): the "minted but could not be sealed" branch.
   mkdir -p "$SEAL_DIR/broken"
   printf '#!/usr/bin/env bash\n[ "${1:-}" = pkeyutl ] && { echo "pkeyutl: refused" >&2; exit 1; }\nexec %q "$@"\n' "$(command -v openssl)" > "$SEAL_DIR/broken/openssl"
@@ -7254,7 +7265,15 @@ if command -v openssl >/dev/null 2>&1; then
     b64="${line##* b64=}"
     [ -n "$line" ] && [ -n "$b64" ] || return 1
     printf '%s' "$b64" | base64 -d 2>/dev/null > "$SEAL_DIR/ct" || return 1
-    openssl pkeyutl -decrypt -inkey "$SEAL_DIR/k.pem" -in "$SEAL_DIR/ct" \
+    head -c 1088 "$SEAL_DIR/ct" > "$SEAL_DIR/ct.kem"; tail -c +1089 "$SEAL_DIR/ct" > "$SEAL_DIR/ct.outer"
+    "$SEAL_PY" -I -c '
+import sys
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey
+print(MLKEM768PrivateKey.from_seed_bytes(open(sys.argv[1], "rb").read()).decapsulate(open(sys.argv[2], "rb").read()).hex(), end="")' \
+      "$SEAL_DIR/kem.seed" "$SEAL_DIR/ct.kem" > "$SEAL_DIR/ct.pass" || return 1
+    openssl enc -d -aes-256-cbc -pbkdf2 -iter 10000 -md sha256 -pass "file:$SEAL_DIR/ct.pass" \
+      -in "$SEAL_DIR/ct.outer" -out "$SEAL_DIR/ct.inner" 2>/dev/null || return 1
+    openssl pkeyutl -decrypt -inkey "$SEAL_DIR/k.pem" -in "$SEAL_DIR/ct.inner" \
       -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 2>/dev/null
   }
   seal_fp() { local line; line="$(grep -E "^::hosting:: sealed_item item=$2 " <<< "$1" | tail -n1)"; line="${line#* fp=}"; printf '%s' "${line%% *}"; }
@@ -7298,8 +7317,9 @@ if command -v openssl >/dev/null 2>&1; then
   else
     bad "sealed tailnet key tests need jq and python3" "missing"
   fi
+  SEAL_BAD="not;base64.${SEAL_KEM}"
   refuses_hard "sealed tailnet key: a seal-to that is not base64 is refused" "is not the base64" \
-    hosting-tailnet-key "${TK_SEAL[@]/$SEAL_SPKI/'not;base64'}"
+    hosting-tailnet-key "${TK_SEAL[@]/$SEAL_SPKI/$SEAL_BAD}"
   refuses_hard "sealed tailnet key: --seal-to with --vault/--object is refused (one destination)" "two destinations" \
     hosting-tailnet-key "${TK_SEAL[@]}" --vault kv-example --object o
   refuses_hard "sealed tailnet key: --seal-to needs --item" "missing required flag --item" \
@@ -7414,6 +7434,10 @@ if command -v openssl >/dev/null 2>&1; then
   [ "$_ss_rc" -eq 0 ] && case "$_ss_log" in *"--query value"*) false ;; *) true ;; esac && ok "seal-secret: a dry run reads no value" || bad "dry run" "rc ${_ss_rc}: ${_ss_log}"
   ss -- "${SS_ARGS[@]/$SEAL_SPKI/$SEAL_SMALL}"
   [ "$_ss_rc" -ne 0 ] && case "$_ss_log" in *"keyvault"*) false ;; *) true ;; esac && ok "seal-secret: an RSA-2048 recipient is refused before the vault is touched" || bad "small key" "rc ${_ss_rc}: ${_ss_log}"
+  refuses_hard "🚨 seal-secret refuses an RSA key alone: nothing is sealed classically" "carries no ML-KEM-768 key" \
+    hosting-seal-secret --vault kv-example --object dns01-ClientSecret --seal-to "$SEAL_RSA" --item n
+  refuses_hard "seal-secret refuses a second half that is not an ML-KEM-768 key" "is not an ML-KEM-768 public key" \
+    hosting-seal-secret --vault kv-example --object dns01-ClientSecret --seal-to "${SEAL_RSA}.${SEAL_RSA}" --item n
   refuses_hard "seal-secret needs --seal-to"            "missing required flag --seal-to" hosting-seal-secret --vault V --object o --item n
   refuses_hard "seal-secret needs --object"             "missing required flag --object"  hosting-seal-secret --vault V --seal-to "$SEAL_SPKI" --item n
   refuses_hard "seal-secret refuses an object with a metacharacter" "is not a plain name"  hosting-seal-secret --vault V --object 'o;id' --seal-to "$SEAL_SPKI" --item n

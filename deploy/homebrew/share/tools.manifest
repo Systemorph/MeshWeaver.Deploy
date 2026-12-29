@@ -25,6 +25,9 @@ tool  kubectl       kubectl   kubernetes-cli  direct    1.31.0  1.37.1  version 
 tool  helm          helm      helm            direct    3.16.0  4.3.1   version --short
 tool  mkcert        mkcert    mkcert          direct    1.4.0   1.4.4   -version
 tool  ollama        ollama    ollama          direct    0.5.0   -       --version
+# openssl@3: ML-KEM (3.5+) for `fleet join`. Its first candidate is deliberately NOT `openssl`: activation links that name, and
+# macOS's own openssl stays the one everything else runs.
+tool  openssl@3     openssl@3:/opt/homebrew/opt/openssl@3/bin/openssl:/usr/local/opt/openssl@3/bin/openssl  openssl@3  direct  3.5.0  -  version
 tool  socket_vmnet  socket_vmnet:/opt/homebrew/opt/socket_vmnet/bin/socket_vmnet:/usr/local/opt/socket_vmnet/bin/socket_vmnet  socket_vmnet  direct  -  -  -
 #
 # asset <name>  <arch>  <kind>  <member>  <sha256>  <url>

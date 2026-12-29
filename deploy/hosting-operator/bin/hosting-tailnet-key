@@ -2,7 +2,7 @@
 # hosting-tailnet-key --namespace <ns> --release <headscale release> --vault <vault> --object <vault object>
 #                     --tags <tag:a[,tag:b]> --expiration <N>m|<N>h [--set-by <principal>]
 # hosting-tailnet-key --namespace <ns> --release <headscale release> --tags <…> --expiration <N>m
-#                     --seal-to <base64 SPKI of an RSA-3072+ key> --item <x> [--set-by <principal>]
+#                     --seal-to <RSA-3072+ SPKI>.<ML-KEM-768 SPKI> --item <x> [--set-by <principal>]
 #
 # MINT a one-time Headscale PRE-AUTH KEY for a server that joins the private network, and store it
 # straight into Key Vault without anyone seeing it (deploy/headscale/README.md → "Keys for servers").
