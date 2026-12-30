@@ -69,6 +69,9 @@ env:
   # "whatever version the runner image happens to carry".
   SHELLCHECK_VERSION: v0.10.0
   SHELLCHECK_SHA256: 6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87
+  # promtool, which executes the alert rules: the Prometheus the pinned loki-stack chart installs.
+  PROMETHEUS_VERSION: 2.41.0
+  PROMETHEUS_SHA256: 9c1486f5f3e03d56433112594740ca84c6e59db061d096eeb3ea971ba25441c9
   # Which core the bundle-registry harness executes the PUBLISHER from — DECLARED, never defaulted
   # at the point of use (MeshWeaver#3259). The publisher (`.github/scripts/push-bundle-publication.sh`)
   # is what main-cd.yml and every satellite's bake lane run against the fleet registry TODAY, i.e.
@@ -425,6 +428,20 @@ jobs:
       - run: pip install pyyaml
       - name: Assert every observability config key survives the render, and Loki accepts it
         run: deploy/aks/scripts/check-observability-values.sh
+      # The rules above are only shown to ARRIVE. This one executes the certificate rules: they fire,
+      # stay quiet, and say so when nothing collects their metrics (Deploy #793).
+      - name: Install promtool (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 6 --retry-all-errors --retry-delay 20 --connect-timeout 20 --max-time 300 \
+            -o "$RUNNER_TEMP/prometheus.tar.gz" "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+          echo "${PROMETHEUS_SHA256}  $RUNNER_TEMP/prometheus.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/prometheus.tar.gz" -C "$RUNNER_TEMP/bin" --strip-components=1 \
+            "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Execute the certificate alert rules
+        run: python3 deploy/aks/scripts/test-observability-rules.py
 
   bundle-registry:
     name: Bundle registry scripts (executed)

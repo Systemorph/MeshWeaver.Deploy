@@ -410,6 +410,60 @@ prometheus:
                   Linear projection of the last six hours of free space on storage-loki-0 reaches zero
                   within 48 hours. Retention is age-based only, so this will not resolve by itself.
 
+        # 🚨 ALERT ON A CERTIFICATE BEFORE IT EXPIRES (Deploy #793). A renewal that fails leaves the old
+        # certificate Ready until its last day, so nothing looks wrong until the site is down.
+        # The metrics are cert-manager's own (controller, port 9402). Its chart annotates the pods
+        # `prometheus.io/scrape` by default and tls.sh changes nothing there, so the `kubernetes-pods`
+        # job below collects them, and `honor_labels` keeps `namespace` and `name` the certificate's.
+        # 🚨 NOT VERIFIED AGAINST A LIVE PROMETHEUS: whether they arrive is read by querying
+        # certmanager_certificate_ready_status. CertificateMetricsMissing is what says they do not.
+        # Executed by test-observability-rules.py (promtool).
+        - name: certificates
+          rules:
+            - alert: CertificateNotReady
+              # A never-issued certificate has expiry 0 and belongs here, not to the rule below.
+              expr: max by (namespace, name) (certmanager_certificate_ready_status{condition="True"}) == 0
+              for: 1h
+              labels:
+                severity: critical
+              annotations:
+                summary: Certificate {{ $labels.namespace }}/{{ $labels.name }} has not been Ready for an hour
+                description: >-
+                  It was never issued, has expired, or no longer matches its spec. Read the Certificate's
+                  conditions, then its CertificateRequest, Order and Challenge.
+            - alert: CertificateExpiresSoon
+              # `unless`: some certificates renew by design with less than 21 days left (a 90-day one
+              # with renewBefore 360h), and would fire in every healthy cycle. One whose renewal lies
+              # ahead stays quiet; an unknown renewal time (0, or no series) still fires.
+              expr: >-
+                (max by (namespace, name) (certmanager_certificate_expiration_timestamp_seconds > 0)
+                - time() < 21 * 86400)
+                unless on (namespace, name)
+                max by (namespace, name) (certmanager_certificate_renewal_timestamp_seconds > time())
+              for: 1h
+              labels:
+                severity: warning
+              annotations:
+                summary: Certificate {{ $labels.namespace }}/{{ $labels.name }} expires in {{ $value | humanizeDuration }} and its renewal is overdue
+                description: >-
+                  Less than 21 days are left and the planned renewal time has passed, so renewal is
+                  failing. Read the Certificate's Issuing condition, then its CertificateRequest, Order
+                  and Challenge.
+            - alert: CertificateMetricsMissing
+              # Without this the two rules above are silent when nothing collects their metrics.
+              expr: >-
+                absent(certmanager_certificate_ready_status)
+                or absent(certmanager_certificate_expiration_timestamp_seconds)
+              for: 1h
+              labels:
+                severity: warning
+              annotations:
+                summary: No certificate metrics — a failing renewal would go unnoticed
+                description: >-
+                  Prometheus holds no cert-manager certificate series. Either cert-manager is down, its
+                  pods lost the prometheus.io/scrape annotation or cannot be reached, or the cluster has
+                  no Certificate at all (then remove this group from the installed values).
+
         # 🚨 ALERT ON A REPLICA THAT DEGRADES WHILE STAYING READY (MeshWeaver#2194, items 4-5).
         # 2026-08-25, ns memex-cloud: two portal pods climbed 2.7 GB → 17.2 and 20.4 GB over four
         # hours of sync/bake recompile waves, pegged ~4 cores in GC, and served hung pages for THREE

@@ -1778,3 +1778,7 @@ back at `/health` OR at `/alive` — the first re-creates the 2026-07-21 probe d
 second rebuilt it out of the containment. See `Doc/Architecture/ProbeSemantics`.
 
 ## Known gaps / follow-ups
+
+- **The Prometheus alerts notify nobody.** `values.observability.yaml` configures no Alertmanager
+  receiver, so the chart's empty `default-receiver` takes every alert: a firing rule, the certificate
+  rules included, is visible only to someone who opens Prometheus or Alertmanager.
