@@ -83,6 +83,12 @@ jobs:
       # …and so does the bench host (share/bench-host.py, Plugins Hosting/BackLease §5.2a), run by the same interpreter.
       - name: bench-host.py parses (Python 3.9 grammar)
         run: python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read(), feature_version=(3, 9))" deploy/homebrew/share/bench-host.py
+      # A queue job's work directory (share/job-workspace.py, Plugins Hosting/FleetMonitoring §5f): it removes files, so its tests
+      # run here, each in a temporary home of its own.
+      - name: job-workspace.py parses (Python 3.9 grammar)
+        run: python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read(), feature_version=(3, 9))" deploy/homebrew/share/job-workspace.py
+      - name: job-workspace.py (what it removes, and what it does not)
+        run: python3 deploy/homebrew/test/test_job_workspace.py -v
       # This runner is bash 5 and has no colima/kubectl/helm, so what it CAN prove is asserted by
       # running the CLI against stub tools and by static assertions for the two traps a Linux runner
       # can never reach by execution — the heredoc backtick and macOS bash 3.2's empty-array abort.
