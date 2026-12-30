@@ -3221,6 +3221,8 @@ assert v["pluginCatalog"]["registryUrl"] == "https://registry.example.com"
 assert v["ingress"]["host"] == "proof.mac-1.net.example.com" and v["ingress"]["tlsSecret"] == "memex-proof-tls"
 assert [c["PluginCatalog__InstallByDefault__%d" % i] for i in range(2)] == ["Plugins/Hosting", "Plugins/Notes"]
 assert c["PluginCatalog__InstallPreInstalledPackages"] == "true"
+# the installer's own lines are readable, as `memex-local up` makes them on the first instance (MeshWeaver#9485)
+assert c.get("Logging__LogLevel__MeshWeaver.PluginCatalog") == "Information", c
 # requests BELOW limits: the surge-first roll schedules the old and the new pod together (half each = the spec)
 assert v["resources"]["portal"]["limits"] == {"cpu": "2", "memory": "6Gi"}, v["resources"]
 assert v["resources"]["portal"]["requests"] == {"cpu": "1", "memory": "3072Mi"}, v["resources"]

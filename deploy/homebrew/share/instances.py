@@ -564,6 +564,9 @@ def build_layers(name, spec, first_cfg, client_secret, portal_image, migration_i
     portal_cfg = {
         "Portal__InstanceName": spec["displayName"] or name,
         "PluginCatalog__InstallPreInstalledPackages": "true",
+        # the image caps `MeshWeaver` at Warning, which hides the installer's own lines (what was installed or updated);
+        # the first instance raises the same category (`apply_logging`)
+        "Logging__LogLevel__MeshWeaver.PluginCatalog": "Information",
         "Auth__GlobalAdmins__0": spec["owner"]["id"],
         "Instance__Owner__Id": spec["owner"]["id"],
         "Instance__Owner__Email": spec["owner"]["email"],
