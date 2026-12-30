@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# hosting-failed-pods check  --namespace <ns> [--pod <name>/<uid> …]
+# hosting-failed-pods remove --namespace <ns>  --pod <name>/<uid> [--pod <name>/<uid> …]
+#
+# Remove the FAILED pods a retired generation left behind (MeshWeaver.Plugins Hosting/InstanceAction, kind
+# `RemoveFailedPods`; MeshWeaver.Plugins#8800).
+#
+# WHY THIS EXISTS. A pod whose node went away ends in phase `Failed` and stays as a pod OBJECT. Kubernetes
+# does not remove it on its own (the terminated-pod collector starts at thousands of them), and nothing
+# governed could, so such a pod stayed on an instance's pod list for days.
+#
+# A pod is REMOVABLE only when every one of these holds, read together from one set of listings:
+#   * its phase is `Failed` and it is not already being deleted;
+#   * its controller is a ReplicaSet of this namespace (same uid), whose controller is a Deployment (same uid);
+#   * that ReplicaSet is SUPERSEDED: the Deployment's controller has caught up (observedGeneration), the
+#     ReplicaSet's `deployment.kubernetes.io/revision` is not the Deployment's current one, and it wants 0
+#     replicas. A ReplicaSet of a roll still in progress wants pods, so its pods are never removable.
+# Anything that cannot be read or proved keeps the pod.
+#
+# check   READ-ONLY (it reads for real in a dry run too — that is the preview). Every removable pod, and every
+#         Failed pod that is kept with the reason. With --pod, also refuses unless each named pod is removable
+#         or already gone.
+#
+#   ::hosting:: failed_pods_removable=<n>
+#   ::hosting:: failed_pod=<name>/<uid>        one line per removable pod: copy it into the request's failedPods
+#
+# remove  The approved step. It names its pods, never "whatever has failed now". It re-reads everything, refuses
+#         the WHOLE run before the first removal when one named pod is not removable, and deletes each pod with
+#         the uid AND the resourceVersion it just read as preconditions: when the pod changed in between, the API
+#         server itself refuses. It then reads each one back as gone.
+#
+#   ::hosting:: failed_pod_removed=<name>/<uid>
+#   ::hosting:: failed_pods_removed=<n>
+#
+# 🚨 WHAT IT NEVER DOES: remove a pod in any phase but Failed, a pod of the current generation, a pod nobody
+# named, or a ReplicaSet, a Deployment or a volume.
+
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_common.sh"
+# shellcheck disable=SC2034  # read by hosting::die in _common.sh
+HOSTING_CMD="hosting-failed-pods"
+
+MAX_PODS=20
+GONE_WAIT="${HOSTING_FAILED_PODS_WAIT:-60}"
+GONE_INTERVAL="${HOSTING_FAILED_PODS_INTERVAL:-3}"
+
+mode="${1:-}"
+[ $# -gt 0 ] && shift
+case "$mode" in
+  check|remove) ;;
+  *) hosting::die "the first argument is check or remove, not '${mode}'" ;;
+esac
+namespace=""
+named=()
+needs_value() { [ $# -ge 2 ] || hosting::die "$1 needs a value"; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --namespace) needs_value "$@"; namespace="$2"; shift 2 ;;
+    --pod)       needs_value "$@"; named+=("$2"); shift 2 ;;
+    *) hosting::die "unknown argument '$1'" ;;
+  esac
+done
+hosting::need_flag namespace "$namespace"
+[[ "$namespace" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || hosting::die "namespace '$namespace' is not a Kubernetes name"
+[ "$mode" = check ] || [ "${#named[@]}" -gt 0 ] \
+  || hosting::die "remove names the pods it removes (--pod <name>/<uid>) — it never removes 'whatever has failed now'"
+[ "${#named[@]}" -le "$MAX_PODS" ] || hosting::die "at most ${MAX_PODS} pods in one run — this one names ${#named[@]}"
+for p in ${named[@]+"${named[@]}"}; do
+  [[ "$p" =~ ^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] \
+    || hosting::die "pod '$p' is not <name>/<uid> as the check prints it"
+done
+command -v jq >/dev/null 2>&1 || hosting::die "jq is not installed here"
+command -v kubectl >/dev/null 2>&1 || hosting::die "kubectl is not installed here"
+
+tmp="$(mktemp -d)" || hosting::die "could not create a working directory"
+trap 'hosting::on_exit; rm -rf "$tmp"' EXIT
+
+# Every Failed pod of the listing, with `keep` = why it is not removable, or null when it is. Pure jq.
+# shellcheck disable=SC2016  # jq program, not shell
+VERDICT_JQ='
+def controller: [ .metadata.ownerReferences[]? | select(.controller == true) ] | first;
+def revision: .metadata.annotations["deployment.kubernetes.io/revision"] // "";
+($rs[0].items | map({key: .metadata.uid, value: .}) | from_entries) as $sets
+| ($deployments[0].items | map({key: .metadata.uid, value: .}) | from_entries) as $owners
+| [ $pods[0].items[] | select(.status.phase == "Failed")
+    | . as $pod | controller as $c
+    | (if $c.kind == "ReplicaSet" then $sets[$c.uid] else null end) as $set
+    | (if $set == null then null else ($set | controller) end) as $sc
+    | (if $sc.kind == "Deployment" then $owners[$sc.uid] else null end) as $d
+    | { id: "\(.metadata.name)/\(.metadata.uid)", name: .metadata.name, uid: .metadata.uid,
+        resourceVersion: .metadata.resourceVersion, replicaSet: ($set.metadata.name // ""),
+        why: (.status.reason // ([ .status.containerStatuses[]? | .state.terminated | select(. != null)
+                                   | "\(.reason // "exited") (exit \(.exitCode))" ] | first) // "no reason recorded"),
+        createdAt: .metadata.creationTimestamp,
+        keep: (if $pod.metadata.deletionTimestamp != null then "it is already being deleted"
+          elif $set == null then "it belongs to no ReplicaSet of this namespace"
+          elif $d == null then "its ReplicaSet \($set.metadata.name) belongs to no Deployment"
+          elif ($d.metadata.generation == null) or (($d.status.observedGeneration // -1) < $d.metadata.generation)
+            then "the Deployment \($d.metadata.name) has a change its controller has not processed yet"
+          elif ($set | revision) == "" or ($d | revision) == "" then "the revision of its ReplicaSet or Deployment is not recorded"
+          elif ($set | revision) == ($d | revision) then "it is of the CURRENT generation (\($set.metadata.name))"
+          elif $set.spec.replicas != 0 then "its ReplicaSet \($set.metadata.name) still wants pods — a roll is in progress"
+          else null end) } ]'
+
+read_verdicts() {   # writes $tmp/failed.json
+  kubectl -n "$namespace" get deployments -o json > "$tmp/deployments.json" \
+    || hosting::die "could not read the deployments of $namespace — nothing can be proved superseded"
+  kubectl -n "$namespace" get replicasets -o json > "$tmp/rs.json" \
+    || hosting::die "could not read the replicasets of $namespace — nothing can be proved superseded"
+  kubectl -n "$namespace" get pods -o json > "$tmp/pods.json" \
+    || hosting::die "could not read the pods of $namespace — an unreadable list is never an empty one"
+  jq -n --slurpfile pods "$tmp/pods.json" --slurpfile rs "$tmp/rs.json" --slurpfile deployments "$tmp/deployments.json" \
+     "$VERDICT_JQ" > "$tmp/failed.json" \
+    || hosting::die "the pods of $namespace could not be judged (a listing of an unexpected shape)"
+}
+
+read_verdicts
+jq -r '.[] | select(.keep == null) | "removable \(.id) — ReplicaSet \(.replicaSet), created \(.createdAt), failed: \(.why)"' "$tmp/failed.json" \
+  | while IFS= read -r line; do hosting::log "$line"; done
+jq -r '.[] | select(.keep != null) | "kept      \(.id) — \(.keep)"' "$tmp/failed.json" \
+  | while IFS= read -r line; do hosting::log "$line"; done
+hosting::say failed_pods_removable "$(jq '[ .[] | select(.keep == null) ] | length' "$tmp/failed.json")"
+jq -r '.[] | select(.keep == null) | .id' "$tmp/failed.json" > "$tmp/removable"
+while IFS= read -r id; do hosting::say failed_pod "$id"; done < "$tmp/removable"
+
+# Every named pod is removable or already gone; one that is not refuses the run BEFORE anything is removed.
+: > "$tmp/targets"
+refused=""
+for p in ${named[@]+"${named[@]}"}; do
+  if grep -qxF -- "$p" "$tmp/removable"; then
+    grep -qxF -- "$p" "$tmp/targets" || printf '%s\n' "$p" >> "$tmp/targets"
+    continue
+  fi
+  phase="$(jq -r --arg uid "${p#*/}" '[ .items[] | select(.metadata.uid == $uid) | .status.phase // "unknown" ] | first // ""' "$tmp/pods.json")" \
+    || hosting::die "the pods of $namespace could not be read"
+  if [ -z "$phase" ]; then
+    hosting::log "gone      $p — no pod of $namespace has this uid any more"
+  else
+    keep="$(jq -r --arg uid "${p#*/}" '[ .[] | select(.uid == $uid) | .keep // "its name does not match its uid" ] | first // ""' "$tmp/failed.json")"
+    refused="${refused:+${refused}; }${p}: ${keep:-its phase is ${phase}, not Failed}"
+  fi
+done
+[ -z "$refused" ] || hosting::die "not removable, so nothing was removed: ${refused}"
+
+[ "$mode" = remove ] || exit 0
+
+removed=0
+while IFS= read -r p; do
+  name="${p%%/*}" uid="${p#*/}"
+  jq --arg uid "$uid" '[ .[] | select(.uid == $uid) ] | first
+      | {apiVersion: "v1", kind: "DeleteOptions", preconditions: {uid: .uid, resourceVersion: .resourceVersion}}' \
+    "$tmp/failed.json" > "$tmp/delete.json" || hosting::die "could not compose the removal of $p"
+  # --raw, because `kubectl delete pod` carries no precondition: it would remove whatever holds the name by then.
+  hosting::do kubectl delete --raw "/api/v1/namespaces/${namespace}/pods/${name}" -f "$tmp/delete.json" > "$tmp/answer" \
+    || hosting::die "kubectl delete pods was refused for $p (the line above says why; a Conflict means the pod changed since it was read). ${removed} pod(s) were removed before it."
+  hosting::dry && continue
+  waited=0
+  while :; do
+    kubectl -n "$namespace" get pods -o json > "$tmp/after.json" \
+      || hosting::die "could not read the pods of $namespace back after the removal of $p"
+    left="$(jq --arg uid "$uid" '[ .items[] | select(.metadata.uid == $uid) ] | length' "$tmp/after.json")" \
+      || hosting::die "the pods of $namespace could not be read back"
+    [ "$left" -gt 0 ] && [ "$waited" -lt "$GONE_WAIT" ] || break
+    sleep "$GONE_INTERVAL"; waited=$((waited + GONE_INTERVAL))
+  done
+  [ "$left" -eq 0 ] || hosting::die "$p is still listed ${waited}s after its removal was accepted (a finalizer?). ${removed} pod(s) were removed before it."
+  removed=$((removed + 1))
+  hosting::say failed_pod_removed "$p"
+done < "$tmp/targets"
+hosting::say failed_pods_removed "$removed"

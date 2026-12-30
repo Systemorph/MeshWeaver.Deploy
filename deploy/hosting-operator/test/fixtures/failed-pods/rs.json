@@ -1,0 +1,111 @@
+{
+ "apiVersion": "v1",
+ "kind": "List",
+ "items": [
+  {
+   "metadata": {
+    "name": "portal-old",
+    "uid": "00000000-0000-4000-8000-000000000011",
+    "annotations": {
+     "deployment.kubernetes.io/revision": "6"
+    },
+    "ownerReferences": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "name": "portal",
+      "uid": "00000000-0000-4000-8000-000000000001",
+      "controller": true
+     }
+    ]
+   },
+   "spec": {
+    "replicas": 0
+   }
+  },
+  {
+   "metadata": {
+    "name": "portal-new",
+    "uid": "00000000-0000-4000-8000-000000000012",
+    "annotations": {
+     "deployment.kubernetes.io/revision": "7"
+    },
+    "ownerReferences": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "name": "portal",
+      "uid": "00000000-0000-4000-8000-000000000001",
+      "controller": true
+     }
+    ]
+   },
+   "spec": {
+    "replicas": 1
+   }
+  },
+  {
+   "metadata": {
+    "name": "rolling-old",
+    "uid": "00000000-0000-4000-8000-000000000013",
+    "annotations": {
+     "deployment.kubernetes.io/revision": "3"
+    },
+    "ownerReferences": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "name": "rolling",
+      "uid": "00000000-0000-4000-8000-000000000002",
+      "controller": true
+     }
+    ]
+   },
+   "spec": {
+    "replicas": 1
+   }
+  },
+  {
+   "metadata": {
+    "name": "rolling-new",
+    "uid": "00000000-0000-4000-8000-000000000014",
+    "annotations": {
+     "deployment.kubernetes.io/revision": "4"
+    },
+    "ownerReferences": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "name": "rolling",
+      "uid": "00000000-0000-4000-8000-000000000002",
+      "controller": true
+     }
+    ]
+   },
+   "spec": {
+    "replicas": 1
+   }
+  },
+  {
+   "metadata": {
+    "name": "lagging-old",
+    "uid": "00000000-0000-4000-8000-000000000015",
+    "annotations": {
+     "deployment.kubernetes.io/revision": "2"
+    },
+    "ownerReferences": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "name": "lagging",
+      "uid": "00000000-0000-4000-8000-000000000003",
+      "controller": true
+     }
+    ]
+   },
+   "spec": {
+    "replicas": 0
+   }
+  }
+ ]
+}

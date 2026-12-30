@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# A stand-in `kubectl` for hosting-failed-pods' behaviour tests. What is tested is what the SCRIPT does with the
+# answers: which pods it calls removable, what it refuses, which preconditions it sends, and what it reads back.
+#
+#   HOSTING_FP_FIXTURE       directory: deployments.json, rs.json, pods.json
+#   HOSTING_FP_STATE         directory: kubectl.log (one argv per call), delete-*.json (each body sent)
+#   HOSTING_FP_FORBID=<res>  `get <res>` answers Forbidden
+#   HOSTING_FP_CONFLICT=1    the API server refuses the delete: the pod changed since it was read
+#   HOSTING_FP_STUCK=1       the delete is accepted and the pod stays listed (a finalizer)
+set -uo pipefail
+fixture="${HOSTING_FP_FIXTURE:?the failed-pods kubectl stub needs HOSTING_FP_FIXTURE}"
+state="${HOSTING_FP_STATE:?the failed-pods kubectl stub needs HOSTING_FP_STATE}"
+printf '%s\n' "$*" >> "$state/kubectl.log"
+[ -f "$state/pods.json" ] || cp "$fixture/pods.json" "$state/pods.json"
+case "$*" in
+  "-n acme get "*" -o json")
+    res="$4"
+    if [ "${HOSTING_FP_FORBID:-}" = "$res" ]; then echo "Error from server (Forbidden): ${res} is forbidden" >&2; exit 1; fi
+    case "$res" in
+      deployments) cat "$fixture/deployments.json" ;;
+      replicasets) cat "$fixture/rs.json" ;;
+      pods) cat "$state/pods.json" ;;
+      *) echo "kubectl stub (failed-pods): unexpected resource: $res" >&2; exit 1 ;;
+    esac ;;
+  "delete --raw /api/v1/namespaces/acme/pods/"*" -f "*)
+    name="${3##*/}"
+    cp "$5" "$state/delete-${name}.json"
+    if [ "${HOSTING_FP_CONFLICT:-0}" = 1 ]; then
+      echo "Error from server (Conflict): Operation cannot be fulfilled on pods \"${name}\": the ResourceVersion in the precondition does not match" >&2; exit 1
+    fi
+    [ "${HOSTING_FP_STUCK:-0}" = 1 ] \
+      || { jq --arg n "$name" '.items |= map(select(.metadata.name != $n))' "$state/pods.json" > "$state/next.json" && mv "$state/next.json" "$state/pods.json"; }
+    echo '{"kind":"Status","status":"Success"}' ;;
+  *) echo "kubectl stub (failed-pods): unexpected invocation: $*" >&2; exit 1 ;;
+esac
