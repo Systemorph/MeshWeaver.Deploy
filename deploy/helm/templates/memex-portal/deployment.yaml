@@ -224,7 +224,8 @@ spec:
         # byte for byte. The credential is the pod's imagePullSecret, mounted as a docker config:
         # the key that pulls the platform image pulls the bundles. A missing tag is an UNSEALED
         # publication: the container logs it, writes nothing for that source and exits 0 — the
-        # pre-warm compiles as it does today; any other failure exits 1 and holds the pod, because a
+        # pre-warm compiles as it does today. So does a source the licence does not cover (NOT GRANTED,
+        # as a warning); any other failure exits 1 and holds the pod, because a
         # fetch that could not complete must never read as "no bundles".
 {{- if $bundles.fromImage }}
         # MeshWeaver#6052 ask 3 — the framework identity the fetch pulls for is READ FROM THE PORTAL

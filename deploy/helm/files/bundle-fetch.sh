@@ -17,7 +17,11 @@
 #   * the tag is absent (`not found` on resolve)  → UNSEALED: log it, write nothing for that
 #     source, keep going, exit 0 at the end. The pre-warm then reports the source absent and the
 #     sweep compiles, exactly as it does today for a source CI has not published.
-#   * anything else fails (a denied pull, a network error, a torn pull, a listed-but-missing
+#   * the source is NOT GRANTED to this instance (see below) → a WARNING that says so, nothing
+#     written for that source, keep going. A package never holds the platform's roll (policy
+#     platform-rolls-independently-of-packages), and the registry's answer is complete: nothing was
+#     half-fetched. bundle-fetch-http.py does the same.
+#   * anything else fails (a refused credential, a network error, a torn pull, a listed-but-missing
 #     bundle) → exit 1 with the reason. The kubelet restarts this container and the portal does not
 #     start on a half-fetched shelf; a fetch that cannot complete must never read as "no bundles".
 #     A DENIED source is named for what it is. The registry edge answers 401 both for a key it does
@@ -84,7 +88,7 @@ mkdir -p "$staging_root" || die "cannot create $staging_root"
 errlog="$staging_root/oras.err"
 
 # refusal <repository> — after a failed oras call: names a denied pull (see "Outcomes"), or says
-# nothing when the failure was not a denial. Reads $errlog; "$@" of the caller is passed on.
+# nothing when the failure was not a denial. Only a sentence starting "NOT GRANTED" may be skipped. Reads $errlog; "$@" of the caller is passed on.
 refusal() {
   repository="$1"; shift
   grep -Eqi 'status code 40[13]|unauthorized|denied|forbidden' "$errlog" || return 0
@@ -100,6 +104,7 @@ refusal() {
 
 fetched=0
 unsealed=0
+ungranted=0
 for source in $sources; do
   # Registry names are lowercase by the OCI grammar; the on-disk source directory keeps the
   # name as configured, which is the name the publisher wrote it under on the share.
@@ -117,6 +122,12 @@ for source in $sources; do
     fi
     printf '%s\n' "$(cat "$errlog")" >&2
     why=$(refusal "plugins/$repo_source" "$@")
+    case "$why" in
+      'NOT GRANTED'*)
+        printf 'bundle-fetch: WARNING: %s\n' "$why. Nothing written for '$source'; the portal starts without its bundles" >&2
+        ungranted=$((ungranted + 1))
+        continue ;;
+    esac
     die "could not resolve $ref${why:+ — $why}"
   fi
   case "$digest" in
@@ -157,5 +168,5 @@ for source in $sources; do
 done
 
 rm -rf "$staging_root"
-log "done: $fetched source(s) materialised, $unsealed unsealed, under $root/$identity"
+log "done: $fetched source(s) materialised, $unsealed unsealed, $ungranted not granted, under $root/$identity"
 exit 0
