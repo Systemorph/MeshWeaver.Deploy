@@ -28,6 +28,17 @@ spec:
       - http01:
           ingress:
             ingressClassName: webapprouting.kubernetes.azure.com
+            # The solver pod prefers a node outside the system pool: a system node that cannot start pods
+            # would hold every renewal. Preferred, not required, so a one-pool cluster still issues.
+            podTemplate:
+              spec:
+                affinity:
+                  nodeAffinity:
+                    preferredDuringSchedulingIgnoredDuringExecution:
+                      - weight: 100
+                        preference:
+                          matchExpressions:
+                            - { key: kubernetes.azure.com/mode, operator: NotIn, values: [system] }
 EOF
 
 kubectl -n "$NS" annotate ingress memex-portal cert-manager.io/cluster-issuer=letsencrypt-prod --overwrite
