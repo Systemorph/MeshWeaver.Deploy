@@ -458,7 +458,7 @@ memex-local instances remove proof --confirm proof   # helm uninstall + the name
 `llm.yaml`), registry mode, the fleet-host template, then the instance's own two layers in
 `~/.memex-local/instance-state/<name>/` — `values.json` (registry id `<machine>-<name>` at the SAME registry as
 the first instance, OPEN registration; `PluginCatalog__InstallByDefault__N` = `Plugins/Hosting` then the spec's
-packages, with `InstallPreInstalledPackages`, and one NAMED registry `pluginCatalog.registries[{name, url, ref}]` per
+packages, with `InstallPreInstalledPackages`, the installer's own log lines at Information, and one NAMED registry `pluginCatalog.registries[{name, url, ref}]` per
 `<Source>` those entries use (`Plugins` first), each at the registry URL — the platform matches an entry's `<Source>`
 against the registries' NAMES, so `registryUrl` alone (one source named by its URL) installed nothing; the owner as `Auth__GlobalAdmins__0` + `Instance__Owner__Id/Email`;
 `Portal__InstanceName`; the resources: LIMITS = the spec, clamped to the VM's allocatable size, REQUESTS = half
