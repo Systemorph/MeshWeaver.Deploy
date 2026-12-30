@@ -92,12 +92,16 @@ oidc:
       identityClientId: ""   # the CSI add-on's user-assigned identity (clientId)
       objectName: ""         # the vault secret's name
 
-# The network policy (who reaches whom), HuJSON, headscale's `policy.mode: file`. The default lets every
-# member reach every member's machines and nothing else; tighten it in the overlay.
+# The network policy (who reaches whom), HuJSON, headscale's `policy.mode: file`. The default lets a
+# member reach another member's machines on TCP 443 and on nothing else: 443 is the one way into a Mac's
+# published portal (deploy/homebrew/README.md, `memex-local publish`), and that Mac's other ports (8443,
+# 8444, 8446) are never a member's to reach. An estate that needs more between its members (SSH, screen
+# sharing) adds those ports in ITS overlay, one rule per purpose and never `*`.
+# test/MeshWeaver.Deploy.ChartGuards/HeadscaleDefaultPolicyGuard.cs holds this default to that.
 policy: |
   {
     "acls": [
-      { "action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:member:*"] }
+      { "action": "accept", "proto": "tcp", "src": ["autogroup:member"], "dst": ["autogroup:member:443"] }
     ]
   }
 

@@ -1,9 +1,10 @@
-// The smoke's policy: the chart's default (helm/values.yaml → policy), every member reaches every
-// member, plus a tag owner so test/keys.sh can mint a TAGGED key. The smoke checks that headscale ACCEPTS
-// it, not what it allows.
+// The smoke's policy: the chart's default (helm/values.yaml → policy), a member reaches another member's
+// machines on TCP 443 only, plus a tag owner so test/keys.sh can mint a TAGGED key. The smoke checks that
+// headscale ACCEPTS it, not what it allows; test/MeshWeaver.Deploy.ChartGuards/HeadscaleDefaultPolicyGuard.cs
+// holds this member rule to the chart's default.
 {
   "tagOwners": { "tag:bridge": ["tailnet-bridge@", "tailnet-bridge-2@"] },
   "acls": [
-    { "action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:member:*"] }
+    { "action": "accept", "proto": "tcp", "src": ["autogroup:member"], "dst": ["autogroup:member:443"] }
   ]
 }
