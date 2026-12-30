@@ -532,6 +532,11 @@ capped. An estate that takes the chart from `main` declares `portalNodeSelector`
 record, and `portal.nodeSelector` in its overlay, to get the bound. A top-level
 `nodeSelector` in an overlay is not read by the chart.
 
+From Kubernetes 1.27 on the bound counts pods of ONE revision (`matchLabelKeys:
+pod-template-hash`), so a surge pod may use a node where a pod of the old revision runs.
+During a roll a node can therefore hold one pod of each revision, and draining that node
+in that window waits for two pods instead of one.
+
 > **Secrets**: never commit a real password. The CSI Secrets Store add-on is
 > enabled in `aks.bicep` — wire `secrets.memex_*` to Key Vault via a
 > `SecretProviderClass` for production rather than `--set`.
