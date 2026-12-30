@@ -43,10 +43,15 @@ spec:
       metricType: Utilization
       metadata:
         value: "{{ .Values.keda.cpuTarget | default 70 }}"
+    {{- /* MEMORY is opt-in, and off by default: a portal pod's memory does not fall when a pod is added, so
+           the trigger drives an idle portal to maxReplicas and keeps it there. Design and measurements:
+           deploy/aks/README.md → "Scale on load, not on memory". */}}
+    {{- if .Values.keda.memoryTarget }}
     - type: memory
       metricType: Utilization
       metadata:
-        value: "{{ .Values.keda.memoryTarget | default 80 }}"
+        value: "{{ .Values.keda.memoryTarget }}"
+    {{- end }}
     {{- /* QUEUE DEPTH (Doc/Architecture/RunnerPoolsAndDispatchQueues; MeshWeaver.Plugins
            Hosting/CiDispatchQueue.md → "Scaling the executors"): on the control instance the agent
            threads the work queues dispatch run on these pods, so the WAITING jobs are load the CPU

@@ -493,7 +493,7 @@ keda:
   minReplicas: 2        # baseline floor (HA + Orleans cluster seed); bursts to max under load
   maxReplicas: 8
   cpuTarget: 70
-  memoryTarget: 80
+  memoryTarget: 0       # no memory trigger — README.md → "Scale on load, not on memory"
 
 # --- Persistence (Azure Files CSI for ReadWriteMany) ------------------------
 # Blazor Server portal replicas share every /data + /mnt/* path, so those PVCs
