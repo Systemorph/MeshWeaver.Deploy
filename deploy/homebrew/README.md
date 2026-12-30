@@ -588,6 +588,29 @@ timings are overridable for a test: `MEMEX_IDLE_INTERVAL`, `MEMEX_IDLE_GIVEBACK`
 **Not covered:** a headless host (no GUI login session) gets no agent — it says so and serves no idle-only model; the
 release follower's helm calls against the stopped build VM fail and retry until it is back.
 
+## A queue job's work directory
+
+A queue job that writes on its machine gets one directory, `~/.memex-local/jobs/<job-id>`, and declares which files in it stay
+(`outputs`) and which may go (`scratch`).
+The contract is MeshWeaver.Plugins `Hosting/FleetMonitoring` §5f. `share/job-workspace.py` is the machine's half:
+
+```bash
+job-workspace.py prepare job.json            # dry run: says what it would create
+job-workspace.py clean   job.json            # dry run: says what it would remove
+job-workspace.py clean   job.json --apply    # removes it, and answers with the bytes freed and kept
+```
+
+- It removes only declared scratch. An output inside it stays. What is neither is left and named in `failure` (exit 1).
+- Without `--apply` nothing is created or removed, and the answer carries `"dryRun": true`.
+- It works only inside the job's own directory, and only when it created that directory itself. The path is derived from the job's
+  id. Links are removed, never followed. Another volume mounted inside is not entered.
+- It refuses (exit 2, nothing touched) a job that still runs, another attempt's directory, a path that is not the job's own, and
+  an entry that leaves the directory or names everything. What it could not remove is named in `failure` (exit 1).
+- The directory itself stays, with the outputs in it.
+
+**Nothing calls it yet.** The queue's record has no `scratch` field, so today every cleanup would
+remove nothing. No queue job runs on a machine today, and there is no route that reports a cleanup back.
+
 ## Auto-update of the CLI and its chart — on by default
 
 A Homebrew install keeps **itself** current: `memex-local up` and `memex-local update` arm a
@@ -772,6 +795,7 @@ strings from it).
 | `share/buildhost-idle.py` | the idle-only models governor — CI first, a large model only while the build VM is stopped for it — see *Idle-only models* |
 | `share/com.memex.local.buildhost-idle.plist` | its launchd login-agent template |
 | `share/bench-host.py` | the Mac half of control's `harness-sync` and `bench` host commands — see *Join the fleet* (BackLease §5.2a) |
+| `share/job-workspace.py` | a queue job's one work directory: creates it, and after the job removes what the job declared as scratch — see *A queue job's work directory* |
 
 State lives in `~/.memex-local/` (overlay, mkcert cert/key, port-forward script +
 log, ollama log, grafana password) — exactly the paths the doc uses.
