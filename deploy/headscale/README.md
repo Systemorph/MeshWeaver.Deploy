@@ -88,8 +88,39 @@ sequenceDiagram
   patch goes from a file (`curl --data-binary @file`), and the consumer mounts the Secret as a file.
 - The image `headscale-keys:<line>-<sha>` is the SAME headscale binary with a shell, curl and jq (the
   server image stays the upstream distroless bytes); both are published from one commit. `test/keys.sh`
-  runs the loop in the build against a real server and a stand-in API server (`test/kube-stub.py`): 20
-  assertions, including a changed declaration, a refused Secret write, and no key in the log.
+  runs the loop in the build against a real server and a stand-in API server (`test/kube-stub.py`), among the cases a
+  changed declaration, a withdrawn key, a refused expiry, Secret write or delete, and no key in the log.
+
+### Withdrawing a key
+
+Removing a key from `preauthKeys.keys`, or switching `preauthKeys.enabled` off, only stops its renewal: the chart keeps each
+key's Secret (`helm.sh/resource-policy: keep`), so helm never deletes it, and the minted key stays valid in headscale until
+its own expiry. To withdraw a key, name it in `preauthKeys.withdrawn` in the SAME overlay change (one approval):
+
+```yaml
+preauthKeys:
+  withdrawn: [tailnet-bridge]   # removed from `keys` in the same change
+```
+
+The sidecar then, every pass, reads the Secret, expires the key id and any `pending-expire` id in headscale (each confirmed
+against `preauthkeys list`; an id that is already expired or unknown counts as done), and only then deletes the Secret. A
+failed expire or delete fails the pass and is logged; the next pass repeats it.
+
+The Secret is the only record of the key, so the pass keeps it, expires nothing and says why when the Secret holds a key
+without a usable key id, when headscale cannot list its keys, or when the id is still valid there with another expiry than the
+Secret recorded: that is another key, which happens after the control server's database was started afresh. Such a key
+needs a person: expire it in headscale, then remove the Secret.
+
+- The Role gains a second rule, get and delete on exactly the withdrawn Secrets, only while the list is non-empty.
+- The sidecar keeps running with `preauthKeys.enabled: false`; it then only withdraws, and its image is still required.
+- The keys image must be from the commit that added this list or a later one. An older sidecar does not read the list, and
+  nothing reports it: look for the `withdrawn, Secret … deleted` line of the pass.
+- A name that is also declared in `keys` is refused.
+- Once the pass has logged the deletion, remove the name from `withdrawn`; a name without a Secret is a no-op. The log then
+  says there is no such Secret, which is also what a misspelled name gives.
+- Machines that already joined with the key keep their registration; remove a machine in headscale itself.
+- A key removed from `keys` WITHOUT being named in `withdrawn` is not expired: it lapses at its own expiry (at most
+  `validHours` after its last renewal).
 
 ## Declared names — `dns.extraRecords`
 
