@@ -480,6 +480,16 @@ not complete fails the operation and nothing is restarted. `memex-local update`,
 `instances follow-images`: the same migrate-then-restart for every running instance (a stopped one migrates at its
 `start`).
 
+**A slow first start is not a failed one.** `create`, `update` and `start` look at the portal after 900 s (`start`:
+600 s). One that is still starting, including one the startup probe ended and started again, is waited for, up to
+60 minutes in all (`MEMEX_INSTANCES_READY_MAX_S`). One that cannot be scheduled, cannot pull its image or keeps
+crashing fails at that point, and the result names why.
+
+**The restart that loads landed modules.** The default install lands package modules that load only at the next start,
+and what lets a portal restart itself ships in Hosting — which that very pass may just have landed. So after the portal
+is ready the executor waits for the install to finish (up to 20 minutes, `MEMEX_INSTANCES_ACTIVATE_MAX_S`) and restarts
+the portal once when modules wait for it. A portal that restarts itself within a minute is left to it.
+
 **The instances follow the first instance.** The first instance also moves by itself: its in-pod self-update rolls it
 onto an explicit version tag, and nothing used to re-render the further instances. One of them kept running an older
 build behind a `:latest` that `IfNotPresent` never re-pulls, until the package catalogue refused every package for its
@@ -587,6 +597,12 @@ timings are overridable for a test: `MEMEX_IDLE_INTERVAL`, `MEMEX_IDLE_GIVEBACK`
 
 **Not covered:** a headless host (no GUI login session) gets no agent — it says so and serves no idle-only model; the
 release follower's helm calls against the stopped build VM fail and retry until it is back.
+
+**Why a build VM is off.** The host sampler reports `health.buildvm`, and beside it `health.buildvmPause`: `ok` when nobody
+paused the builds, else why. A pause is an owner who takes no build jobs, a VM the governor stopped for an idle-only model,
+or a marker of the job that paused them: `~/.<job>-builds-paused` or `~/.<job>-colima-<profile>-stopped`, created before
+the pause and removed when the builds are given back. Control keeps a pause a warning and may page for a VM that is off
+without one, so a job that stops the build VM must leave a marker.
 
 ## Auto-update of the CLI and its chart — on by default
 
