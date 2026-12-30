@@ -828,22 +828,29 @@ auth:
     expect("mwi_" not in auth_log,
            "no instance key appears in docker_auth's log (keys are presented, never logged)")
 
-    # The init container's script through the edge: denied → exit 1, nothing written; allowed → identical.
+    # The init container's script through the edge: not granted → skipped with a warning, nothing written;
+    # a refused credential → exit 1; allowed → identical.
     root = work / "root-authz"
     fenv = dict(os.environ, BUNDLES_REGISTRY=host, BUNDLES_SOURCES="Plugins", BUNDLES_ROOT=str(root), BUNDLES_IDENTITY=IDENTITY,
                 BUNDLES_PLAIN_HTTP="true", ORAS=oras)
     r = run(["sh", str(FETCH)], env=dict(fenv, BUNDLES_REGISTRY_CONFIG=str(cfgs["edu"])))
-    expect(r.returncode == 1 and not (root / IDENTITY).exists(), f"bundle-fetch with a licence that does not cover the source exits 1 and writes nothing (exit {r.returncode})")
+    expect(r.returncode == 0 and not (root / IDENTITY).exists(), f"bundle-fetch with a licence that does not cover the source writes nothing and does not hold the pod (exit {r.returncode})")
     r = run(["sh", str(FETCH)], env=dict(fenv, BUNDLES_REGISTRY_CONFIG=str(cfgs["pro"])))
-    expect(r.returncode == 1 and not (root / IDENTITY).exists(), f"bundle-fetch with a plan-scoped licence cannot take the publication whole (exit {r.returncode})")
+    expect(r.returncode == 0 and not (root / IDENTITY).exists(), f"bundle-fetch with a plan-scoped licence cannot take the publication whole, and does not hold the pod (exit {r.returncode})")
     # …and it says WHICH refusal: the edge answers 401 for an ungranted source and for a bad key alike.
     for account, source, want in (("pro", "Plugins", "NOT GRANTED"), ("edu", "Plugins", "NOT GRANTED"),
                                   ("full", "no-such-source", "NOT GRANTED"), ("none", "Plugins", "CREDENTIAL REFUSED"),
                                   ("publisher-wrong", "Plugins", "CREDENTIAL REFUSED")):
-        other = "CREDENTIAL REFUSED" if want == "NOT GRANTED" else "NOT GRANTED"
+        other, code = ("CREDENTIAL REFUSED", 0) if want == "NOT GRANTED" else ("NOT GRANTED", 1)
         r = run(["sh", str(FETCH)], env=dict(fenv, BUNDLES_REGISTRY_CONFIG=str(cfgs[account]), BUNDLES_SOURCES=source))
-        expect(r.returncode == 1 and want in r.stderr and other not in r.stderr and not (root / IDENTITY).exists(),
-               f"bundle-fetch as {account} for {source} exits 1 saying {want} (exit {r.returncode}, stderr: {r.stderr.strip()[-300:]})")
+        expect(r.returncode == code and want in r.stderr and other not in r.stderr and not (root / IDENTITY).exists(),
+               f"bundle-fetch as {account} for {source} exits {code} saying {want} (exit {r.returncode}, stderr: {r.stderr.strip()[-300:]})")
+    # A source that is not granted does not cost the instance the one that is.
+    beside = work / "root-beside"
+    r = run(["sh", str(FETCH)], env=dict(fenv, BUNDLES_REGISTRY_CONFIG=str(cfgs["full"]), BUNDLES_SOURCES="no-such-source Plugins",
+                                          BUNDLES_ROOT=str(beside)))
+    expect(r.returncode == 0 and "NOT GRANTED" in r.stderr and tree(beside / IDENTITY / "Plugins") == tree(pub),
+           f"a granted source beside one that is not granted still lands whole (exit {r.returncode}, stderr: {r.stderr.strip()[-300:]})")
     r = run(["sh", str(FETCH)], env=dict(fenv, BUNDLES_REGISTRY_CONFIG=str(cfgs["full"])))
     expect(r.returncode == 0 and tree(root / IDENTITY / "Plugins") == tree(pub), f"bundle-fetch with the pod's credential materialises the publication byte for byte (exit {r.returncode}, stderr: {r.stderr.strip()[:200]})")
     r = run(["sh", str(FETCH)], env=dict(fenv, BUNDLES_ROOT=str(work / "root-anon")))
